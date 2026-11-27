@@ -10,7 +10,8 @@
     "aero-report": "vite-node scripts/aero-report.ts",
     "e2e": "playwright test",
     "convergence": "vite-node scripts/convergence-report.ts",
-    "sensitivity": "vite-node scripts/material-sensitivity.ts"
+    "sensitivity": "vite-node scripts/material-sensitivity.ts",
+    "flight3d-validate": "vite-node scripts/flight3d-validation.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",
