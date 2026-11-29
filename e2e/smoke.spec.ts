@@ -5,6 +5,11 @@
  * `sessionStorage('fly-rate')` 为记录在案的测试钩子:回放倍速,正常用户恒为 1。
  */
 import {test, expect, type Page} from '@playwright/test';
+import {foldDraftKey} from '../src/game/fold-draft';
+import {resolveInteractiveTarget} from '../src/fold/interact';
+import {planes} from '../src/fold/planes';
+import {papers} from '../src/paper/papers';
+import {foldViewport} from '../src/render/fold2d';
 
 const BASE = 'http://localhost:4173/';
 
@@ -66,6 +71,7 @@ test.describe('FoldFly 端到端冒烟', () => {
   test('路径5:分享链接生成且重开后复现', async ({page}) => {
     await gotoWorkshop(page);
     await quickFoldAndFly(page);
+    await page.locator('#crosswind').fill('3');
     await page.locator('#throw').click();
     await expect(page.locator('.flight-status')).toContainText('试飞完成', {timeout: 15000});
     await page.locator('#share').click();
@@ -74,6 +80,7 @@ test.describe('FoldFly 端到端冒烟', () => {
     await page.goto(BASE + hash, {waitUntil: 'domcontentloaded'});
     await page.reload({waitUntil: 'domcontentloaded'});
     await expect(page.locator('h2')).toContainText('给它一次飞行');
+    await expect(page.locator('#crosswind')).toHaveValue('3');
     await expect(page.locator('.shared-result')).toContainText('当前模型可复现');
   });
 
@@ -141,6 +148,113 @@ test.describe('FoldFly 端到端冒烟', () => {
     await expect(page.locator('.flight-status .mono')).not.toContainText('—');
   });
 
+  test('配置选项刷新蓝图与纸张参数，损坏的设计链接仍可进入工坊', async ({page}) => {
+    await page.goto(BASE + '#design=%');
+    await expect(page.getByRole('status')).toHaveText('设计链接无效或来自不兼容版本。');
+    const blueprint = page.locator('.blueprint-board');
+    await expect(blueprint).toContainText('4.99');
+    await page.locator('[data-weight="100"]').click();
+    await expect(blueprint).toContainText('6.24');
+    await page.locator('[data-plane="suzanne"]').click();
+    await expect(blueprint).toContainText('Suzanne');
+    await expect(page.locator('[data-plane="suzanne"]')).toBeFocused();
+    await page.locator('#plane-detail summary').click();
+    await page.locator('#paper-grade').selectOption('news');
+    await expect(page.locator('#plane-detail')).toHaveAttribute('open', '');
+    await expect(page.locator('#plane-detail table')).toContainText('新闻纸');
+    await page.locator('#continue-fold').click();
+    expect(new URL(page.url()).hash).toBe('');
+    await expect(page.locator('.progress-nav [aria-current]')).toContainText('折纸');
+    await expect(page.locator('h2')).toBeFocused();
+  });
+
+  test('正式赛使用标准机翼并在重赛时保留材质', async ({page}) => {
+    await gotoWorkshop(page);
+    await quickFoldAndFly(page);
+    await page.locator('#trim-panel summary').click();
+    await page.locator('#trim-left').fill('20');
+    await expect(page.locator('#trim-left')).toHaveValue('20');
+    await page.locator('#aero-deep-panel summary').click();
+    const span = page.locator('.physics-grid span').filter({hasText: /^翼展/});
+    const trimmedSpan = (await span.textContent())?.trim();
+    await page.locator('#mode-comp').click();
+    await page.locator('[data-comp-grade="news"]').click();
+    await page.locator('#comp-start').click();
+    await expect(page.locator('#trim-panel')).toHaveCount(0);
+    await page.locator('#aero-deep-panel summary').click();
+    await expect(span).not.toHaveText(trimmedSpan!);
+    for (let i = 0; i < 3; i++) {
+      await page.locator('#throw').click();
+      await waitThrowCommitted(page);
+      await page.locator('#comp-next-turn').click();
+    }
+    await expect(page.locator('h2')).toContainText('正式比赛排行榜');
+    await page.locator('#comp-rematch').click();
+    await expect(page.locator('.section-head')).toContainText('新闻纸');
+  });
+
+  test('折叠预览可以拖回起点，手折进度刷新后可继续撤销与重做', async ({page}) => {
+    await page.setViewportSize({width: 390, height: 850});
+    await gotoWorkshop(page);
+    await page.emulateMedia({reducedMotion: 'reduce'});
+    await page.locator('[data-paper="1"]').click();
+    await page.locator('[data-weight="100"]').click();
+    await page.locator('#start').click();
+
+    const scrubbed = await page.locator('#fold').evaluate(canvas => {
+      const drawing = canvas as HTMLCanvasElement;
+      const slider = document.querySelector<HTMLInputElement>('#fold-preview')!;
+      const initial = drawing.toDataURL();
+      slider.value = '60';
+      slider.dispatchEvent(new Event('input'));
+      const middle = drawing.toDataURL();
+      slider.value = '0';
+      slider.dispatchEvent(new Event('input'));
+      return {changed: initial !== middle, reverted: drawing.toDataURL() === initial};
+    });
+    expect(scrubbed).toEqual({changed: true, reverted: true});
+    await expect(page.locator('h2')).toContainText('第 1 步');
+
+    await page.locator('[data-jump-step="2"]').click();
+    const canvas = page.locator('#fold');
+    await canvas.scrollIntoViewIfNeeded();
+    const box = (await canvas.boundingBox())!;
+    const sheet = papers[1];
+    const viewport = foldViewport(sheet);
+    const target = resolveInteractiveTarget(sheet, planes.dart.steps, {step: 2, subOp: 0})!;
+    const screen = (point: {x: number; y: number}) => {
+      const pixel = viewport.toCanvas(point.x, point.y);
+      return {x: box.x + pixel.x * box.width / 960, y: box.y + pixel.y * box.height / 600};
+    };
+    const grab = screen(target.grabPoint);
+    const land = screen({x: target.targetPoint.x + 0.002, y: target.targetPoint.y + 0.002});
+    await page.mouse.move(grab.x, grab.y);
+    await page.mouse.down();
+    await page.mouse.move(land.x, land.y, {steps: 5});
+    await page.mouse.up();
+    await expect(page.locator('h2')).toContainText('第 2/2 侧');
+    const draft = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)!), foldDraftKey);
+    const beforeReload = (await draft()).history.cursor;
+    expect(beforeReload.edits['2:0'].offset).toBeDefined();
+
+    await page.locator('#fold-workshop').click();
+    await page.reload({waitUntil: 'domcontentloaded'});
+    await page.locator('#resume-fold').click();
+    await expect(page.locator('h2')).toContainText('第 2/2 侧');
+    expect((await draft()).history.cursor).toEqual(beforeReload);
+    await page.locator('#back').click();
+    await expect(page.locator('h2')).toContainText('第 1/2 侧');
+    expect((await draft()).history.cursor.edits).toEqual({});
+    await page.locator('#redo').click();
+    await expect(page.locator('h2')).toContainText('第 2/2 侧');
+    expect((await draft()).history.cursor.edits['2:0'].offset).toBeDefined();
+
+    await page.locator('#finish-fold').click();
+    await page.locator('#next').click();
+    await expect(page.locator('.section-head')).toContainText('US Letter · 100 gsm');
+    await expect(page.locator('#throw')).toBeVisible();
+  });
+
   test('路径10:320px 窄屏基本流程可用', async ({page}) => {
     await page.setViewportSize({width: 320, height: 700});
     await gotoWorkshop(page);
@@ -148,6 +262,7 @@ test.describe('FoldFly 端到端冒烟', () => {
     await page.locator('#finish-fold').click();
     await page.locator('#next').click();
     await page.locator('#throw').click();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     await expect(page.locator('.flight-status')).toContainText('试飞完成', {timeout: 20000});
   });
 });

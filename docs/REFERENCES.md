@@ -97,3 +97,8 @@
 - **Stengel 纸飞机纵向模态方程**：Robert F. Stengel, *Flight Dynamics* (Princeton University Press) 及 `PaperPlane_Sim.m`。由纵向静稳定力矩刚度 $M_\alpha$、俯仰阻尼导数 $M_q$ 与最大滑翔比 $(L/D)_{\max}$ 解析短周期俯仰周期 $T_{\text{sp}}$ 与 Lanchester-Prandtl 长周期波状 Phugoid 周期 $T_{\text{ph}} = \pi\sqrt{2} V_{\text{eq}} / g$。
 - **McCormick 近地效应诱导阻力折减**：Barnes W. McCormick, *Aerodynamics, Aeronautics, and Flight Mechanics* (1979)。当飞行高度 $h$ 进入翼展 $b$ 尺度内（$h < b$）时，地面限制下洗流使诱导阻力按 $\phi_{\text{GE}}(h/b) = (16h/b)^2 / [1 + (16h/b)^2]$ 衰减，解释纸飞机贴地阶段的“飘浮垫升（Ground Float）”现象。
 - **折痕图平折定理（Maekawa & Kawasaki-Justin Theorems）**：Erik D. Demaine & Joseph O'Rourke, *Geometric Folding Algorithms* (Cambridge University Press)。平折内交点满足前川定理 $|M - V| = 2$（偶度数顶点）与川崎定理 $\sum (-1)^i \alpha_i = 0$，用于 `src/fold/crease-pattern.ts` 的 `analyzeCreaseTopology` 折痕图拓扑校验。
+
+## 九、折纸教学交互
+
+- [OrigamiSimulator](https://github.com/amandaghassaei/OrigamiSimulator#instructions) 用滑杆控制折叠程度，[Paper Plane Atlas](https://github.com/thesupersupersigma/plane/blob/master/README.md) 允许随滚动前后查看折叠动作。FoldFly 将这一交互应用到当前折纸步骤，预览复用已有 Canvas 关键帧。
+- [Paperfold Lab](https://github.com/TaoweNlin/paperfold-lab/blob/main/README.en.md#highlights) 支持恢复本地教学进度和操作历史。FoldFly 在设定纸张、提交折痕或撤销重做时保存一份本机草稿，记录纸张、机型和手折偏差。

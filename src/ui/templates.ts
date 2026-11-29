@@ -7,9 +7,8 @@ import type {Aero} from '../aero/extract';
 import type {Flight, Throw} from '../aero/integrator';
 import {planes, type PlaneId} from '../fold/planes';
 import {FREESTYLE_PLANE_ID} from '../fold/freestyle';
-import type {FoldStep} from '../fold/planes/dart';
 import {papers, weights} from '../paper/papers';
-import {paperGrade, materialProfile, grades, type PaperGradeId} from '../paper/material';
+import {paperGrade, materialProfile, type PaperGradeId} from '../paper/material';
 import {escapeHtml} from './safe';
 import {ghostStorageKey, decodeGhost} from '../game/ghost';
 import {achievements, collectAchievementContext, evaluateAchievements} from '../game/achievements';
@@ -120,19 +119,19 @@ export function planeBest(planeId: PlaneId): {distance: number | null; duration:
   return out;
 }
 /** 图鉴详情:折序列表 + 纸张克重×成绩对照(当前材质)+ 本机 PB。 */
-export function renderPlaneDetail(planeId: PlaneId, gsmValue: (typeof weights)[number], grade: PaperGradeId): string {
+export function renderPlaneDetail(planeId: PlaneId, grade: PaperGradeId): string {
   const def = planes[planeId];
   const best = planeBest(planeId);
   const rows = weights
     .map(w => {
       try {
         const a = extract(replay(papers[0], def.steps.length, def.steps), w);
-        const f = simulate(a, {angle: def.recommendation.angle, speed: def.recommendation.speed, wind: 0});
+        const f = simulate(a, {angle: def.recommendation.angle, speed: def.recommendation.speed, wind: 0}, {material: materialProfile(grade, w)});
         return `<tr><td class="mono">A4 · ${w}g</td><td class="mono">${f.landed ? f.distance.toFixed(1) + ' m' : '未落地'}</td><td class="mono">${f.landed ? f.duration.toFixed(1) + ' s' : '—'}</td></tr>`;
       } catch {
         return `<tr><td class="mono">A4 · ${w}g</td><td colspan="2" class="mono">折序无法完成</td></tr>`;
       }
     })
     .join('');
-  return `<details class="plane-detail"><summary>详情 · 折序清单与克重对照</summary><ol class="plane-steps">${def.steps.map(st => `<li>${st.title}</li>`).join('')}</ol><table class="detail-table"><thead><tr><th>纸张（${paperGrade(grade as PaperGradeId).name}）</th><th>距离</th><th>滞空</th></tr></thead><tbody>${rows}</tbody></table><p class="mono detail-pb">本机最佳：${best.distance !== null ? `距离 ${best.distance.toFixed(1)} m` : '距离 —'} · ${best.duration !== null ? `滞空 ${best.duration.toFixed(1)} s` : '滞空 —'} <small>（对照为示例投掷 ${def.recommendation.angle}°/${def.recommendation.speed} m/s，非实测纪录条件）</small></p></details>`;
+  return `<ol class="plane-steps">${def.steps.map(st => `<li>${st.title}</li>`).join('')}</ol><table class="detail-table"><thead><tr><th>纸张（${paperGrade(grade).name}）</th><th>距离</th><th>滞空</th></tr></thead><tbody>${rows}</tbody></table><p class="mono detail-pb">本机最佳：${best.distance !== null ? `距离 ${best.distance.toFixed(1)} m` : '距离 —'} · ${best.duration !== null ? `滞空 ${best.duration.toFixed(1)} s` : '滞空 —'} <small>（对照为示例投掷 ${def.recommendation.angle}°/${def.recommendation.speed} m/s，非实测纪录条件）</small></p>`;
 }

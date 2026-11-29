@@ -41,7 +41,7 @@ export type Flight3DController = {
   /** 展示折叠完成态纸面网格(米制凸面片)。 */
   setPlane(faces: readonly (readonly Point3[])[]): void;
   /** 展示弹道与姿态:actual 为 null 时展示预演虚线;elapsed 驱动飞机标记。 */
-  setTrajectory(actual: Flight | null, preview: Flight, ghost: Flight | null, elapsed: number): void;
+  setTrajectory(actual: Flight | null, preview: Flight | null, ghost: Flight | null, elapsed: number): void;
   resize(): void;
   dispose(): void;
 };
@@ -180,11 +180,10 @@ export function createFlight3DView(canvas: HTMLCanvasElement): Flight3DControlle
     },
     setTrajectory(actual, preview, ghost, elapsed) {
       if (!actual) {
-        setLine(previewLine, samplesToPoints(preview));
+        setLine(previewLine, preview ? samplesToPoints(preview) : []);
         setLine(actualLine, []);
-        const end = preview.samples[preview.samples.length - 1];
-        marker.position.set(...toThree(end));
-        marker.visible = true;
+        marker.visible = preview !== null;
+        if (preview) marker.position.set(...toThree(preview.samples[preview.samples.length - 1]));
       } else {
         setLine(previewLine, []);
         const points = samplesToPoints(actual, elapsed);

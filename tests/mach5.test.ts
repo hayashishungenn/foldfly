@@ -76,13 +76,14 @@ describe('Mach 5 折序与气动特征', () => {
 
   it('派生无量纲气动指标与蓝图预览、叠层明度衰减及纪录预设一致', () => {
     const sheet = papers[0];
-    const machAero = extract(replay(sheet, mach5.length, mach5), 100);
+    const folded = replay(sheet, mach5.length, mach5);
+    const machAero = extract(folded, 100);
     const metrics = aeroMetrics(machAero);
     expect(metrics.staticMargin).toBeGreaterThan(0.1);
     expect(metrics.wingLoading).toBeGreaterThan(2);
     expect(metrics.nominalGlideSpeed).toBeGreaterThan(3);
 
-    const svg = renderPlaneBlueprintSvg(sheet, mach5, 100);
+    const svg = renderPlaneBlueprintSvg(folded, machAero, sheet);
     expect(svg).toContain('<svg class="plane-blueprint"');
     expect(svg).toContain('<polygon');
     expect(svg).toContain('#D9482B');

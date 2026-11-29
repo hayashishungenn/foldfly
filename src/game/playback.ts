@@ -4,7 +4,11 @@ export function playback(flight:Flight,time:number):{sample:Sample;finished:bool
  const end=flight.samples.findIndex(p=>p.t>=t);
  const b=flight.samples[end<0?flight.samples.length-1:end],a=flight.samples[Math.max(0,end-1)];
  const u=b.t===a.t?0:(t-a.t)/(b.t-a.t);
- const sample={t,x:a.x+(b.x-a.x)*u,y:a.y+(b.y-a.y)*u,pitch:a.pitch+(b.pitch-a.pitch)*u};
+ const sample: Sample = {t,x:a.x+(b.x-a.x)*u,y:a.y+(b.y-a.y)*u,pitch:a.pitch+(b.pitch-a.pitch)*u};
+ if (a.z !== undefined || b.z !== undefined) {
+  const startZ = a.z ?? 0;
+  sample.z = startZ + ((b.z ?? 0) - startZ) * u;
+ }
  const finished=t>=flight.duration;
  return {sample,finished,height:finished?flight.height:Math.max(sample.y,...flight.samples.filter(p=>p.t<=t).map(p=>p.y))};
 }

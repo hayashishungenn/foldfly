@@ -33,10 +33,10 @@ export type DragEvaluation = {
   status: DragStatus;
 };
 
-export type FoldHistory = {
-  cursor: FoldCursor;
-  undoStack: FoldCursor[];
-  redoStack: FoldCursor[];
+export type FoldHistory<Snapshot extends FoldCursor = FoldCursor> = {
+  cursor: Snapshot;
+  undoStack: Snapshot[];
+  redoStack: Snapshot[];
 };
 
 export function createFoldHistory(step = 0, subOp = 0): FoldHistory {
@@ -68,7 +68,7 @@ export function nextCursor(cursor: FoldCursor, program: readonly FoldStep[]): Fo
 }
 
 /** Push a new cursor onto history, clearing the redo stack. */
-export function pushHistory(history: FoldHistory, next: FoldCursor): FoldHistory {
+export function pushHistory<Snapshot extends FoldCursor>(history: FoldHistory<Snapshot>, next: Snapshot): FoldHistory<Snapshot> {
   if (cursorsEqual(history.cursor, next)) return history;
   return {
     cursor: next,
@@ -78,7 +78,7 @@ export function pushHistory(history: FoldHistory, next: FoldCursor): FoldHistory
 }
 
 /** Undo to the previous cursor (or previous full step if undo stack is empty). */
-export function undoHistory(history: FoldHistory): FoldHistory {
+export function undoHistory<Snapshot extends FoldCursor>(history: FoldHistory<Snapshot>): FoldHistory<Snapshot> {
   if (history.undoStack.length > 0) {
     const prev = history.undoStack[history.undoStack.length - 1];
     return {
@@ -89,14 +89,14 @@ export function undoHistory(history: FoldHistory): FoldHistory {
   }
   if (history.cursor.subOp > 0) {
     return {
-      cursor: {step: history.cursor.step, subOp: history.cursor.subOp - 1},
+      cursor: {...history.cursor, subOp: history.cursor.subOp - 1},
       undoStack: [],
       redoStack: [...history.redoStack, history.cursor],
     };
   }
   if (history.cursor.step > 0) {
     return {
-      cursor: {step: history.cursor.step - 1, subOp: 0},
+      cursor: {...history.cursor, step: history.cursor.step - 1, subOp: 0},
       undoStack: [],
       redoStack: [...history.redoStack, history.cursor],
     };
@@ -105,7 +105,7 @@ export function undoHistory(history: FoldHistory): FoldHistory {
 }
 
 /** Redo a previously undone cursor. */
-export function redoHistory(history: FoldHistory): FoldHistory {
+export function redoHistory<Snapshot extends FoldCursor>(history: FoldHistory<Snapshot>): FoldHistory<Snapshot> {
   if (history.redoStack.length === 0) return history;
   const next = history.redoStack[history.redoStack.length - 1];
   return {

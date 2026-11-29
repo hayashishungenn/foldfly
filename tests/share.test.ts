@@ -73,3 +73,10 @@ it('材质字段随链接保存并往返复现,旧链接缺省材质仍可读取
  expect(decodeFlight(withGrade)?.grade).toBe('news');
  for(const grade of ['unknown','copy ',80,null])expect(decodeFlight(raw({...f,grade}))).toBeNull();
 });
+
+it('分享时保留诊断用折痕质量且拒绝超出范围的值', () => {
+  expect(decodeFlight(encodeFlight({...f, foldQuality: 0.83}))?.foldQuality).toBe(0.83);
+  for (const foldQuality of [-0.1, 1.1, NaN]) {
+    expect(decodeFlight(encodeFlight({...f, foldQuality}))).toBeNull();
+  }
+});

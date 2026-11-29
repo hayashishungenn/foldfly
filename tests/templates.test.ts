@@ -32,8 +32,8 @@ describe('UI 模板模块(治理 1.9 拆分保护)', () => {
   });
 
   it('renderPlaneDetail 输出折序清单、克重对照与本机最佳', () => {
-    const html = renderPlaneDetail('dart', 80, 'copy');
-    expect(html).toContain('详情 · 折序清单与克重对照');
+    const html = renderPlaneDetail('dart', 'copy');
+    expect(html).toContain('普通复印纸');
     expect(html).toContain('折出中线');
     expect(html).toContain('本机最佳');
     expect(html).toContain('非实测纪录条件');

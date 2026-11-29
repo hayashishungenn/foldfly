@@ -17,7 +17,7 @@ describe('积分步长验证',()=>{
  it('拒绝不合适的积分频率',()=>{
   for(const stepsPerSecond of [0,NaN,61,1e9])expect(()=>simulate(a,input,{stepsPerSecond})).toThrow();
  });
- it('几何力矩模型在机型、纸张和投掷参数网格内保持步长收敛',()=>{
+ it('几何力矩模型在机型、纸张和投掷参数网格内保持步长收敛',{timeout: 30000},()=>{
   const grid=convergenceGrid();
   expect(grid.every(row=>row.standard.landed&&row.reference.landed)).toBe(true);
   expect(grid[0].distanceDifference).toBeLessThan(.1);

@@ -7,7 +7,7 @@ import type {Flight} from '../aero/integrator';
 import {FOLD_ENGINE_VERSION} from '../fold/engine';
 import type {TrimConfig} from '../paper/trim';
 export type SharedResult={distance:number;duration:number;height:number};
-export type SharedFlight = {version:1;plane:PlaneId;paper:Paper['id'];gsm:typeof weights[number];angle:number;speed:number;wind:number;crosswind?:number;step:number;grade?:PaperGradeId;creases?:Record<string,{ax:number;ay:number;bx:number;by:number}>;trim?:TrimConfig;foldSignature?:string;foldEngineVersion?:number;modelVersion?:number;challenge?:'distance'|'duration';result?:SharedResult};
+export type SharedFlight = {version:1;plane:PlaneId;paper:Paper['id'];gsm:typeof weights[number];angle:number;speed:number;wind:number;crosswind?:number;step:number;grade?:PaperGradeId;foldQuality?:number;creases?:Record<string,{ax:number;ay:number;bx:number;by:number}>;trim?:TrimConfig;foldSignature?:string;foldEngineVersion?:number;modelVersion?:number;challenge?:'distance'|'duration';result?:SharedResult};
 /** FNV-1a over the program; detects edits even when the step count is unchanged. */
 function hashProgram(value:unknown):string {
  let hash=2166136261;
@@ -39,6 +39,7 @@ export function decodeFlight(hash:string):SharedFlight|null {
   for(const [key,min,max] of [['angle',0,75],['speed',6,28],['wind',-4,4]] as const)if(typeof x[key]!=='number'||!Number.isFinite(x[key])||x[key]<min||x[key]>max)return null;
   // 侧风为可选字段(v5):缺省 0,非法值拒绝
   if(x.crosswind!==undefined&&(typeof x.crosswind!=='number'||!Number.isFinite(x.crosswind)||Math.abs(x.crosswind)>4))return null;
+  if(x.foldQuality!==undefined&&(!Number.isFinite(x.foldQuality)||x.foldQuality<0||x.foldQuality>1))return null;
   // Phase 04:折痕偏移与调校为可选字段,逐项验证
   if(x.creases!==undefined){
    if(typeof x.creases!=='object'||x.creases===null||Array.isArray(x.creases))return null;

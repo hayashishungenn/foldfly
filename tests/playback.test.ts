@@ -21,3 +21,9 @@ it('积分轨迹保存最高点，播放到峰值时高度与最终结算一致'
   expect(flight.samples.every((p,i)=>i===0||p.t>flight.samples[i-1].t)).toBe(true);
  }
 });
+
+it('回放插值保留侧向漂移', () => {
+  const withCrosswind = {...f, samples: f.samples.map(sample => ({...sample, z: -3 * sample.t}))};
+  expect(playback(withCrosswind, 0.5).sample.z).toBe(-1.5);
+  expect(playback(withCrosswind, 2).sample.z).toBe(-6);
+});

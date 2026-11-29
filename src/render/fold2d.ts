@@ -1,7 +1,7 @@
-import {extract, aeroMetrics} from '../aero/extract';
+import {extract, aeroMetrics, type Aero} from '../aero/extract';
 import {foldFrame, unfoldFrame, wingOpeningFrame} from '../fold/animate';
 import {analyzeCreaseTopology, extractCreasePattern, foldStackStats} from '../fold/crease-pattern';
-import {line, replay, type Sheet} from '../fold/engine';
+import {line, replay, type FoldState, type Sheet} from '../fold/engine';
 import type {Point, Polygon} from '../fold/geometry';
 import {
   interactiveFoldFrame,
@@ -54,11 +54,9 @@ export function layerFillColor(back: boolean, layerIndex: number): string {
 
 /**
  * Generate an inline SVG blueprint preview of a plane's folded top-view planform
- * and CG / AC locations for the Stage 1 plane selector cards.
+ * and CG / AC locations for the workshop’s selected plane.
  */
-export function renderPlaneBlueprintSvg(sheet: Sheet, program: readonly FoldStep[], gsm = 80): string {
-  const state = replay(sheet, program.length, program);
-  const aero = extract(state, gsm);
+export function renderPlaneBlueprintSvg(state: FoldState, aero: Aero, sheet: Sheet): string {
   const layers = state.wingLayers ?? state.layers;
   const pad = 0.018;
   const vbW = sheet.width + pad * 2;
@@ -220,13 +218,11 @@ export function renderFoldCanvas(
   }
 
   const operations = op?.operations ?? (op ? [op] : []);
-  const marker = interaction?.target && !interaction.target.isFlip
-    ? interaction.target.op
-    : operations.length
-      ? operations[Math.min(operations.length - 1, subOp)] ??
-        operations.find(o => !o.flip && progress === 0) ??
-        operations[Math.min(operations.length - 1, Math.floor(Math.max(0, Math.min(1, progress)) * operations.length))]
-      : undefined;
+  const wholeStepPreview = progress > 0 && !interaction?.manualMode && subOp === 0;
+  const activeOp = wholeStepPreview
+    ? Math.min(operations.length - 1, Math.floor(progress * operations.length))
+    : subOp;
+  const marker = op?.unfold ? interaction?.target?.op ?? op : operations[activeOp];
   if (marker && !marker.flip) {
     const [a, b] = line(marker, sheet);
     const dx = b.x - a.x;

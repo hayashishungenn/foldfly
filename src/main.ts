@@ -1,11 +1,14 @@
 import {encodeFlight, decodeFlight, matchesSharedResult, resultForShare, type SharedResult} from './game/share';
 import {playback, airSpeedAt} from './game/playback';
+import {
+  createWorkshopHistory, decodeWorkshopDraft, encodeWorkshopDraft, foldDraftKey,
+  snapshotAdjustments, snapshotAt, snapshotQuality, type FoldEdit, type WorkshopDraft,
+} from './game/fold-draft';
 import {Sound} from './audio/sound';
 import {challengeResult, type Challenge} from './game/challenge';
 import {bestFlight, decodeGhost, encodeGhost, ghostStorageKey} from './game/ghost';
 import {mapDragToThrow, type CanvasPoint, type DragThrowResult} from './game/throw-control';
 import {accuracyMiss, accuracyTargetFromSeed} from './game/accuracy';
-import {achievements, collectAchievementContext, evaluateAchievements} from './game/achievements';
 import {
   careerChallenges,
   careerChallengeById,
@@ -39,11 +42,12 @@ import {
   type ThrowRecord,
 } from './game/competition';
 import {escapeHtml} from './ui/safe';
-import {slider, renderMaterialInfo, renderPlaneDetail, renderRecordsWall, renderAeroDeepHtml} from './ui/templates';
+import {slider, renderRecordsWall, renderAeroDeepHtml} from './ui/templates';
+import {populatePlaneDetail, renderWorkshop} from './ui/workshop';
 import './style.css';
-import {papers, weights, weightHints} from './paper/papers';
+import {papers, weights} from './paper/papers';
 import {grades, materialProfile, paperGrade, isPaperGradeId, type PaperGradeId} from './paper/material';
-import {trimAero, DEFAULT_TRIM, validateTrim, type TrimConfig} from './paper/trim';
+import {trimAero, DEFAULT_TRIM, TRIM_LIMITS, validateTrim, type TrimConfig} from './paper/trim';
 import {adjustProgram, offsetFromMiss, type FoldAdjustments} from './fold/adjustments';
 import {wingSideAnalysis} from './paper/analysis';
 import {structuralStiffness} from './paper/stack';
@@ -61,24 +65,21 @@ import {
   type FreestyleDesign,
 } from './fold/freestyle';
 import {
-  createFoldHistory,
   evaluateDrag,
   foldAccuracy,
   isGrabHit,
   nextCursor,
-  programFoldQuality,
   pushHistory,
   redoHistory,
   resolveInteractiveTarget,
   undoHistory,
   type DragStatus,
-  type FoldHistory,
+  type FoldCursor,
 } from './fold/interact';
 import {extract, aeroMetrics, type Aero} from './aero/extract';
 import {analyzeFlight} from './aero/diagnostics';
-import {analyzeTrajectoryPhases, computeAeroPolar, sweepLaunchAngles} from './aero/polar';
-import {simulate, FLIGHT_MODEL_VERSION, type Flight, type SimulationOptions, type Throw} from './aero/integrator';
-import {foldViewport, renderFoldCanvas, renderPlaneBlueprintSvg, type FoldViewMode} from './render/fold2d';
+import {simulate, FLIGHT_MODEL_VERSION, type Flight, type SimulationOptions} from './aero/integrator';
+import {foldViewport, renderFoldCanvas, type FoldViewMode} from './render/fold2d';
 import {
   flightLaunchAnchor,
   renderComparisonCanvas,
@@ -100,16 +101,23 @@ let grade: PaperGradeId = 'copy';
 let trim: TrimConfig = {...DEFAULT_TRIM};
 let creaseAdjustments: FoldAdjustments = {};
 let step = 0;
-let foldHistory: FoldHistory = createFoldHistory(0, 0);
-/** 手动折叠每条子操作的折痕精度(v4 折痕质量通道);自动/跳过的子操作视为按设计完成。 */
-let foldScores = new Map<string, number>();
+let foldHistory = createWorkshopHistory();
+let workshopDraft: WorkshopDraft | null = null;
+let workshopDraftSaved = true;
+try {
+  workshopDraft = decodeWorkshopDraft(localStorage.getItem(foldDraftKey));
+} catch {
+  workshopDraftSaved = false;
+}
+let sharedFoldQuality: number | undefined;
 let manualFoldMode = true;
 let foldHint = false;
 let dragStatus: DragStatus = 'idle';
 let dragProgress = 0;
-let stage: 'paper' | 'fold' | 'design' | 'career' | 'flight' | 'settlement' = 'paper';
+let stage: Stage = 'paper';
 let foldViewMode: FoldViewMode = 'folded';
 let auto = false;
+let autoTimer: number | undefined;
 let animating = false;
 let flight: Flight | null = null;
 let previousFlight: Flight | null = null;
@@ -229,15 +237,18 @@ function saveCompetitionPbIfBetter(match: CompetitionMatch): boolean {
   };
   try {
     localStorage.setItem(competitionPbKey(match.event), encodeCompetitionPb(pb));
-  } catch {}
-  return true;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 游戏阶段(治理 1.8):进入条件与出口清理集中于此,禁止散落赋值。 */
 type Stage = 'paper' | 'fold' | 'design' | 'career' | 'flight' | 'settlement';
-function gotoStage(next: Stage, renderNow = true) {
+function gotoStage(next: Stage) {
   // 统一出口清理:终止动画链与风声,复位瞬态交互状态
   cancelAnimationFrame(animation);
+  clearTimeout(autoTimer);
   auto = false;
   animating = false;
   flightPaused = false;
@@ -245,11 +256,68 @@ function gotoStage(next: Stage, renderNow = true) {
   chargeState = null;
   sound.wind(0);
   // 上一投回看与成绩提交标志属于比赛流程,由比赛控制器显式管理,不在此清
+  if (next !== 'flight') {
+    view3d?.ctrl.dispose();
+    view3d = null;
+  }
   stage = next;
-  if (renderNow) render();
 }
 
 const currentPlane = () => planes[plane];
+const currentFoldProgram = () => adjustProgram(currentPlane().steps, snapshotAdjustments(foldHistory.cursor));
+
+function saveWorkshopProgress() {
+  workshopDraft = {paper: papers[paper].id, gsm, grade, plane, angle, speed, challenge, manualMode: manualFoldMode, history: foldHistory};
+  try {
+    localStorage.setItem(foldDraftKey, encodeWorkshopDraft(workshopDraft));
+    workshopDraftSaved = true;
+  } catch {
+    workshopDraftSaved = false;
+  }
+}
+
+function commitWorkshopFold(next: FoldCursor, edit?: FoldEdit) {
+  let snapshot = snapshotAt(foldHistory.cursor, next, edit);
+  if (edit?.offset) {
+    try {
+      const program = adjustProgram(currentPlane().steps, snapshotAdjustments(snapshot));
+      replay(papers[paper], program.length, program);
+    } catch {
+      // A valid drag can still produce an offset that conflicts with a later fold.
+      snapshot = snapshotAt(foldHistory.cursor, next, {score: edit.score});
+    }
+  }
+  foldHistory = pushHistory(foldHistory, snapshot);
+  saveWorkshopProgress();
+}
+
+function enterFolding(draft?: WorkshopDraft) {
+  gotoStage('fold');
+  if (location.hash.startsWith('#flight=') || location.hash.startsWith('#design=')) {
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+  if (draft) {
+    paper = papers.findIndex(sheet => sheet.id === draft.paper);
+    ({gsm, grade, plane, angle, speed, challenge} = draft);
+    manualFoldMode = draft.manualMode;
+  }
+  flightMode = 'free';
+  flightDesign = null;
+  flight = null;
+  previousFlight = null;
+  sharedResult = undefined;
+  legacyMessage = '';
+  sharedFoldQuality = undefined;
+  creaseAdjustments = {};
+  trim = {...DEFAULT_TRIM};
+  foldHistory = draft?.history ?? createWorkshopHistory();
+  foldHint = false;
+  dragStatus = 'idle';
+  dragProgress = 0;
+  foldViewMode = 'folded';
+  saveWorkshopProgress();
+  render();
+}
 /** v4 模拟选项:材质定形通道 + 折痕质量通道(正式比赛用预设折序 = 完美折痕)。 */
 function simOptions(gradeId: PaperGradeId, gsmValue: number, quality: number): SimulationOptions {
   return {material: materialProfile(gradeId, gsmValue), foldQuality: quality};
@@ -276,7 +344,16 @@ function bestLabel(): string {
 }
 
 // 自由设计分享链接(#design=)优先于成绩分享链接解析
-const sharedDesign = location.hash.startsWith('#design=') ? decodeDesign(decodeURIComponent(location.hash.slice(8))) : null;
+function readSharedDesign(hash: string) {
+  if (!hash.startsWith('#design=')) return null;
+  try {
+    return decodeDesign(decodeURIComponent(hash.slice(8)));
+  } catch {
+    return null;
+  }
+}
+
+const sharedDesign = readSharedDesign(location.hash);
 const invalidDesign = location.hash.startsWith('#design=') && !sharedDesign;
 if (sharedDesign) {
   design = sharedDesign;
@@ -296,6 +373,8 @@ if (shared) {
   angle = shared.angle;
   speed = shared.speed;
   wind = shared.wind;
+  crosswind = shared.crosswind ?? 0;
+  sharedFoldQuality = shared.foldQuality;
   plane = shared.plane;
   step = currentPlane().steps.length;
   stage = 'flight'; // 启动初始化:与 #design= 同理,直接赋值(此时 render 尚不可调用)
@@ -322,76 +401,57 @@ let legacyMessage = shared
 
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
+let renderedStage: Stage | undefined;
 function shell(content: string) {
-  const workshopActive = stage === 'paper' || stage === 'fold' || stage === 'design' || stage === 'career';
-  app.innerHTML = `<main><header><span class="stamp">一纸冲天</span><h1>FoldFly <small>纸飞机工坊</small></h1><p>一张纸，一次认真折叠，一段自己的飞行。</p><button class="sound-toggle" id="sound-toggle" aria-pressed="${sound.enabled}">${sound.enabled ? '声音开启' : '声音关闭'}</button></header><nav aria-label="进度"><span class="${workshopActive ? 'active' : ''}">① 折纸工坊</span><span class="${stage === 'flight' ? 'active' : ''}">② 飞行赛场</span><span class="${stage === 'settlement' ? 'active' : ''}">③ 比赛结算</span></nav>${content}</main>`;
-  document.querySelector<HTMLButtonElement>('#sound-toggle')!.onclick = () => {
+  const previousStage = renderedStage;
+  renderedStage = stage;
+  const focusId = document.activeElement?.id;
+  const openDetails = Array.from(app.querySelectorAll<HTMLDetailsElement>('details[id][open]'), el => el.id);
+  const phaseList = [
+    {label: '配置', current: stage === 'paper' || stage === 'career'},
+    {label: '折纸', current: stage === 'fold' || stage === 'design'},
+    {label: stage === 'settlement' ? '赛后结算' : '试飞', current: stage === 'flight' || stage === 'settlement'},
+  ];
+  app.innerHTML = `<main class="app-shell" data-stage="${stage}">
+    <header class="masthead">
+      <div class="brand">
+        <svg viewBox="0 0 36 36" class="brand-icon" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16 30 6l-8 24-6-10-10-4ZM16 20 30 6M16 20l-2 8 5-4"/></svg>
+        <h1>一纸冲天 <small>FoldFly</small></h1>
+      </div>
+      <button class="sound-toggle" id="sound-toggle" type="button" aria-pressed="${sound.enabled}">${sound.enabled ? '声音开启' : '声音关闭'}</button>
+    </header>
+    <nav class="progress-nav" aria-label="游戏进度"><ol>${phaseList.map(({label, current}, i) => `<li${current ? ' aria-current="step"' : ''}><span class="progress-number">${i + 1}</span>${label}</li>`).join('')}</ol></nav>
+    ${content}
+  </main>`;
+  const soundButton = document.querySelector<HTMLButtonElement>('#sound-toggle')!;
+  soundButton.onclick = () => {
     const enabled = sound.toggle();
-    const button = document.querySelector<HTMLButtonElement>('#sound-toggle')!;
-    button.textContent = enabled ? '声音开启' : '声音关闭';
-    button.setAttribute('aria-pressed', String(enabled));
+    soundButton.textContent = enabled ? '声音开启' : '声音关闭';
+    soundButton.setAttribute('aria-pressed', String(enabled));
   };
+  if (previousStage === stage) {
+    for (const id of openDetails) {
+      const details = document.getElementById(id) as HTMLDetailsElement | null;
+      if (details) details.open = true;
+    }
+    if (focusId) document.getElementById(focusId)?.focus({preventScroll: true});
+  } else if (previousStage !== undefined) {
+    const title = app.querySelector('h2');
+    if (title) {
+      title.tabIndex = -1;
+      title.focus({preventScroll: true});
+      window.scrollTo(0, 0);
+    }
+  }
 }
-
-
-
 
 function render() {
   cancelAnimationFrame(animation);
   if (stage === 'paper') {
-    const activeSheet = papers[paper];
-    const planeCardsHtml = Object.values(planes)
-      .map(p => {
-        const folded = replay(activeSheet, p.steps.length, p.steps);
-        const aero = extract(folded, gsm);
-        const m = aeroMetrics(aero);
-        const svg = renderPlaneBlueprintSvg(activeSheet, p.steps, gsm);
-        return `<div class="plane-block"><button class="plane-choice ${plane === p.id ? 'selected' : ''}" data-plane="${p.id}" aria-pressed="${plane === p.id}">
-          <div class="plane-choice-top">
-            ${svg}
-            <div class="plane-choice-copy">
-              <strong>${p.name}</strong>
-              <small>${p.description}</small>
-            </div>
-          </div>
-          <div class="plane-choice-specs mono">
-            <span>${p.steps.length} 步</span>
-            <span>翼展 ${(aero.span * 100).toFixed(1)} cm</span>
-            <span>AR ${aero.aspectRatio.toFixed(2)}</span>
-            <span>SM ${(m.staticMargin * 100).toFixed(0)}%</span>
-          </div>
-        </button>${renderPlaneDetail(p.id, gsm, grade)}</div>`;
-      })
-      .join('');
-
-    const archiveCardsHtml = archives
-      .map(
-        a => `<article class="record-card">
-          <div class="rc-head">
-            <span class="badge mono record-badge">${a.badge} · ${a.record}</span>
-            <h4>${a.name}</h4>
-            <div class="sub">${a.designer}</div>
-          </div>
-          <div class="rc-body">
-            <div class="stats">
-              <div><span class="lbl">纪录成绩</span><span class="val mono">${a.score}</span></div>
-              <div><span class="lbl">推荐用纸</span><span class="val mono">${a.recommendedPaper}</span></div>
-              <div><span class="lbl">最佳投掷</span><span class="val mono">${a.optimalAngle}</span></div>
-            </div>
-            <small>${a.story}</small>
-            <small>投掷策略：${a.strategy}</small>
-            <div class="rc-foot">
-              <a href="${a.source}" target="_blank" rel="noopener noreferrer">${a.sourceLabel} ↗</a>
-              <button type="button" class="preset-btn" data-preset="${a.id}">选用纪录配置</button>
-            </div>
-          </div>
-        </article>`,
-      )
-      .join('');
-
-    shell(
-      `<section><div class="section-head"><div><p class="eyebrow">01 / 选择纸张</p><h2>从一张纸开始</h2><p>纸张的大小、克重和材质，会改变飞机的几何比例、翼载荷与飞行表现。</p></div></div>${invalidShare ? '<p role="status">分享链接无效或来自旧版折序，请重新选择配置。</p>' : ''}${invalidDesign ? '<p role="status">设计链接无效或来自不兼容版本。</p>' : ''}<h3>纸张规格</h3><div class="cards">${papers.map((p, i) => `<button class="card ${paper === i ? 'selected' : ''}" data-paper="${i}" aria-pressed="${paper === i}"><span class="paper-icon ${p.id}"></span><strong>${p.name}</strong><span class="mono">${Number((p.width * 1000).toFixed(1))} × ${Number((p.height * 1000).toFixed(1))} mm</span><small>${p.hint}</small></button>`).join('')}</div><h3>纸张克重 <small>g / m²</small></h3><div class="weights">${weights.map(w => `<button class="${gsm === w ? 'selected' : ''}" data-weight="${w}" aria-pressed="${gsm === w}">${w} gsm</button>`).join('')}</div><p class="weight-hint">${weightHints[gsm]}</p><h3>纸张材质</h3><div class="weights">${grades.map(g => `<button class="${grade === g.id ? 'selected' : ''}" data-grade="${g.id}" aria-pressed="${grade === g.id}">${g.name}</button>`).join('')}</div>${renderMaterialInfo(grade, gsm)}<h3>选择机型 <small>（下方蓝图与参数随当前所选纸张实时重算）</small></h3><div class="plane-choices">${planeCardsHtml}</div><div class="archive"><h3>经典机型图鉴</h3><p>从童年的尖头机开始，认识人类纸飞机纪录史上的三座里程碑。</p><div class="archive-grid">${archiveCardsHtml}</div><p class="archive-note">注：气动参数（质量、重心、翼面积、展弦比、静稳定度）全部由折后纸层几何实时计算；材料厚度、挺度等为经验参数库估算，非实测。</p></div><div class="actions"><span>已选 ${papers[paper].name} · ${gsm} gsm · ${paperGrade(grade).name} · ${currentPlane().name}</span><button id="design-start">自由设计 →</button><button id="career-start">生涯模式 →</button><button class="primary" id="start">开始折纸 →</button></div></section>`,
-    );
+    shell(renderWorkshop({paper, gsm, grade, plane, invalidShare, invalidDesign, draft: workshopDraft}));
+    const planeDetails = document.querySelector<HTMLDetailsElement>('#plane-detail')!;
+    planeDetails.ontoggle = () => populatePlaneDetail(planeDetails, plane, grade);
+    populatePlaneDetail(planeDetails, plane, grade);
     document.querySelectorAll<HTMLButtonElement>('[data-paper]').forEach(
       el =>
         (el.onclick = () => {
@@ -408,23 +468,18 @@ function render() {
           document.querySelector<HTMLButtonElement>(`[data-weight="${gsm}"]`)?.focus();
         }),
     );
-    document.querySelectorAll<HTMLButtonElement>('[data-grade]').forEach(
-      el =>
-        (el.onclick = () => {
-          const id = el.dataset.grade;
-          if (!isPaperGradeId(id)) return;
-          grade = id;
-          render();
-          document.querySelector<HTMLButtonElement>(`[data-grade="${grade}"]`)?.focus();
-        }),
-    );
+    const gradeSelect = document.querySelector<HTMLSelectElement>('#paper-grade')!;
+    gradeSelect.onchange = () => {
+      if (!isPaperGradeId(gradeSelect.value)) return;
+      grade = gradeSelect.value;
+      render();
+    };
     document.querySelectorAll<HTMLButtonElement>('[data-plane]').forEach(
       el =>
         (el.onclick = () => {
           plane = el.dataset.plane as PlaneId;
           angle = planes[plane].recommendation.angle;
           speed = planes[plane].recommendation.speed;
-          foldScores = new Map();
           render();
           document.querySelector<HTMLButtonElement>(`[data-plane="${plane}"]`)?.focus();
         }),
@@ -444,17 +499,10 @@ function render() {
           document.querySelector<HTMLButtonElement>('#start')?.focus();
         }),
     );
-    document.querySelector<HTMLButtonElement>('#start')!.onclick = () => {
-      gotoStage('fold');
-      foldHistory = createFoldHistory(0, 0);
-      foldScores = new Map();
-      step = 0;
-      foldHint = false;
-      dragStatus = 'idle';
-      dragProgress = 0;
-      foldViewMode = 'folded';
-      render();
-    };
+    document.querySelector<HTMLButtonElement>('#start')!.onclick = () => enterFolding();
+    document.querySelector<HTMLButtonElement>('#continue-fold')!.onclick = () => enterFolding();
+    const resume = document.querySelector<HTMLButtonElement>('#resume-fold');
+    if (resume) resume.onclick = () => { if (workshopDraft) enterFolding(workshopDraft); };
     document.querySelector<HTMLButtonElement>('#career-start')!.onclick = () => {
       gotoStage('career');
       render();
@@ -513,6 +561,7 @@ function render() {
           const challenge = careerChallengeById(el.dataset.careerPlay ?? '');
           if (!challenge || !isChallengeUnlocked(careerState, challenge.id)) return;
           careerActive = challenge;
+          flightMode = 'free';
           paper = Math.max(0, papers.findIndex(p => p.id === challenge.paper));
           gsm = challenge.gsm;
           grade = challenge.grade ?? 'copy';
@@ -523,7 +572,6 @@ function render() {
           flight = null;
           previousFlight = null;
           flightDesign = null;
-          foldScores = new Map();
           gotoStage('flight');
           render();
         }),
@@ -535,7 +583,7 @@ function render() {
     const sheet = papers[paper];
     const program = designToSteps(design);
     shell(
-      `<section><div class="section-head"><div><p class="eyebrow">02 / 自由设计台 · ${paperGrade(grade).name}</p><h2>${escapeHtml(design.name)}</h2><p>${design.creases.length} 道折痕 · ${sheet.name} ${gsm} gsm · 在画布上点两点定一道折痕${designError ? `<span class="invalid-score"> · ${designError}</span>` : ''}</p></div><div class="fold-head-tools"><button type="button" id="design-kind" class="${designKind === 'mountain' ? 'selected' : ''}">${designKind === 'valley' ? '谷折' : '山折'}</button><button type="button" id="design-layer" class="${designLayer === 'top' ? 'selected' : ''}">${designLayer === 'all' ? '全部纸层' : '仅顶层'}</button><button type="button" id="design-open" class="${designOpen ? 'selected' : ''}" aria-pressed="${designOpen}">折后展翼：${designOpen ? '开' : '关'}</button></div></div><div class="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="自由设计台"></canvas></div><p class="ghost-note">第一点为折痕起点，第二点为终点；山折将标记侧向背面折。引擎无法表达的折序会被明确拒绝，不会被静默近似。</p><div class="actions"><button id="design-undo" ${design.creases.length ? '' : 'disabled'}>撤销上一道</button><button id="design-clear" ${design.creases.length ? '' : 'disabled'}>清空重折</button><button id="design-save">保存到本地</button><button id="design-load">载入本地</button><button id="design-share">复制设计链接</button><button id="design-back">← 换纸重选</button><span class="spacer"></span><button class="primary" id="design-fly" ${design.creases.length ? '' : 'disabled'}>试飞这架 →</button></div></section>`,
+      `<section><div class="section-head"><div><p class="eyebrow">02 / 自由设计台 · ${paperGrade(grade).name}</p><h2>${escapeHtml(design.name)}</h2><p>${design.creases.length} 道折痕 · ${sheet.name} ${gsm} gsm · 在画布上点两点定一道折痕${designError ? `<span class="invalid-score"> · ${escapeHtml(designError)}</span>` : ''}</p></div><div class="fold-head-tools"><button type="button" id="design-kind" class="${designKind === 'mountain' ? 'selected' : ''}">${designKind === 'valley' ? '谷折' : '山折'}</button><button type="button" id="design-layer" class="${designLayer === 'top' ? 'selected' : ''}">${designLayer === 'all' ? '全部纸层' : '仅顶层'}</button><button type="button" id="design-open" class="${designOpen ? 'selected' : ''}" aria-pressed="${designOpen}">折后展翼：${designOpen ? '开' : '关'}</button></div></div><div class="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="自由设计台"></canvas></div><p class="ghost-note">第一点为折痕起点，第二点为终点；山折将标记侧向背面折。引擎无法表达的折序会被明确拒绝，不会被静默近似。</p><div class="actions"><button id="design-undo" ${design.creases.length ? '' : 'disabled'}>撤销上一道</button><button id="design-clear" ${design.creases.length ? '' : 'disabled'}>清空重折</button><button id="design-save">保存到本地</button><button id="design-load">载入本地</button><button id="design-share">复制设计链接</button><button id="design-back">← 换纸重选</button><span class="spacer"></span><button class="primary" id="design-fly" ${design.creases.length ? '' : 'disabled'}>试飞这架 →</button></div></section>`,
     );
     drawDesignCanvas();
 
@@ -610,7 +658,14 @@ function render() {
       }
     };
     document.querySelector<HTMLButtonElement>('#design-load')!.onclick = () => {
-      const loaded = decodeDesign(localStorage.getItem(designStorageKey));
+      let loaded: FreestyleDesign | null = null;
+      try {
+        loaded = decodeDesign(localStorage.getItem(designStorageKey));
+      } catch {
+        designError = '浏览器无法读取本地设计存档';
+        render();
+        return;
+      }
       if (!loaded) {
         designError = '本地没有有效设计存档';
       } else {
@@ -638,7 +693,8 @@ function render() {
     document.querySelector<HTMLButtonElement>('#design-fly')!.onclick = () => {
       if (!design) return;
       flightDesign = design;
-      foldScores = new Map();
+      flightMode = 'free';
+      trim = {...DEFAULT_TRIM};
       flight = null;
       previousFlight = null;
       gotoStage('flight');
@@ -648,7 +704,7 @@ function render() {
   }
 
   if (stage === 'fold') {
-    const program = currentPlane().steps;
+    const program = currentFoldProgram();
     const n = program.length;
     step = foldHistory.cursor.step;
     const subOp = foldHistory.cursor.subOp;
@@ -658,16 +714,51 @@ function render() {
     const canRedo = foldHistory.redoStack.length > 0;
     const timelineHtml = Array.from({length: n + 1}, (_, idx) => {
       const label = idx === 0 ? '展开' : idx === n ? '完成' : `${idx}`;
-      return `<button type="button" class="step-pill mono ${step === idx ? 'selected' : ''}" data-jump-step="${idx}" ${animating ? 'disabled' : ''}>${label}</button>`;
+      return `<button type="button" class="step-pill mono ${step === idx ? 'selected' : ''}" data-jump-step="${idx}"${step === idx ? ' aria-current="step"' : ''} ${animating ? 'disabled' : ''}>${label}</button>`;
     }).join('');
     const subBadge = target && target.subOpCount > 1 ? ` · 第 ${subOp + 1}/${target.subOpCount} 侧` : '';
+    const canPreview = foldViewMode === 'folded' && step < n;
+    const previewOneSide = subOp > 0;
 
     shell(
-      `<section><div class="section-head"><div><p class="eyebrow">02 / ${currentPlane().name}</p><h2>${step === n ? '折好了，准备试飞' : `第 ${step + 1} 步 · ${current.title}${subBadge}`}</h2><p>${step === n ? '轻轻压平折痕，让机翼保持对称；画布已标出重心 CG、气动焦点 AC 与龙骨剖面。' : current.description}</p></div><div class="fold-head-tools"><button type="button" id="toggle-fold-mode" class="${manualFoldMode ? 'selected' : ''}" aria-pressed="${manualFoldMode}" ${animating ? 'disabled' : ''}>${manualFoldMode ? '手动折纸' : '自动教学'}</button><button type="button" id="toggle-cp" class="${foldViewMode === 'cp' ? 'selected' : ''}" aria-pressed="${foldViewMode === 'cp'}" ${animating ? 'disabled' : ''}>${foldViewMode === 'cp' ? '返回折叠态' : '折痕图 CP'}</button><span class="step-count mono">${step} / ${n}</span><span class="step-count mono">${papers[paper].name} ${gsm} g · ${paperGrade(grade).name}</span></div></div><div class="canvas-wrap"><canvas id="fold" class="${manualFoldMode && foldViewMode === 'folded' && step < n ? 'interactive-fold' : ''}" width="960" height="600" aria-label="折纸工作台"></canvas></div><div class="step-timeline" aria-label="步骤时间轴">${timelineHtml}</div><div class="legend"><span>┄┄ 谷折 · 空心箭头</span><span class="red">━ · ━ 山折 · 实心箭头</span><span>◎ 金圈吸附目标</span><span>⊕ 重心 CG · ◎ 焦点 AC</span></div><div class="actions"><button id="back" ${!canUndo || animating ? 'disabled' : ''}>← 上一步</button><button id="redo" ${!canRedo || animating ? 'disabled' : ''}>重做 ↻</button>${step < n ? `<button id="fold-hint" class="${foldHint ? 'selected' : ''}" aria-pressed="${foldHint}" ${animating ? 'disabled' : ''}>提示</button>` : ''}<button id="auto" ${step === n || (animating && !auto) ? 'disabled' : ''}>${auto ? '停止演示' : '自动演示'}</button>${step < n ? `<button id="finish-fold" ${animating ? 'disabled' : ''}>跳过教学</button>` : ''}<span class="spacer"></span>${step === n ? '<button class="primary" id="next">前往试飞 →</button>' : `<button class="primary" id="next" ${animating ? 'disabled' : ''}>完成这一步 →</button>`}</div></section>`,
+      `<section class="play-panel fold-panel">
+        <div class="section-head"><div><p class="eyebrow">${currentPlane().name}</p><h2>${step === n ? '折好了，准备试飞' : `第 ${step + 1} 步 · ${current.title}${subBadge}`}</h2><p>${step === n ? '轻轻压平折痕，让机翼保持对称；画布已标出重心 CG、气动焦点 AC 与龙骨剖面。' : current.description}</p></div>
+        <div class="fold-head-tools"><button type="button" id="fold-workshop" ${animating ? 'disabled' : ''}>返回工坊</button><button type="button" id="toggle-fold-mode" class="${manualFoldMode ? 'selected' : ''}" aria-pressed="${manualFoldMode}" ${animating ? 'disabled' : ''}>${manualFoldMode ? '手动折纸' : '自动教学'}</button><button type="button" id="toggle-cp" class="${foldViewMode === 'cp' ? 'selected' : ''}" aria-pressed="${foldViewMode === 'cp'}" ${animating ? 'disabled' : ''}>${foldViewMode === 'cp' ? '返回折叠态' : '折痕图 CP'}</button><span class="step-count mono">${step} / ${n} 步</span></div></div>
+        <div class="canvas-wrap fold-canvas"><canvas id="fold" class="${manualFoldMode && foldViewMode === 'folded' && step < n ? 'interactive-fold' : ''}" width="960" height="600" aria-label="折纸工作台"></canvas></div>
+        ${canPreview ? `<div class="fold-preview">
+          <label for="fold-preview">当前动作预览</label>
+          <input id="fold-preview" type="range" min="0" max="100" step="1" value="0" aria-valuetext="0%" ${auto || animating ? 'disabled' : ''}>
+          <output class="mono" id="fold-preview-value" for="fold-preview" aria-live="off">0%</output>
+        </div>` : ''}
+        ${workshopDraftSaved ? '' : '<p class="workshop-notice" role="status">浏览器无法保存折纸进度。</p>'}
+        <div class="step-timeline" role="group" aria-label="步骤时间轴">${timelineHtml}</div>
+        <div class="legend"><span><i class="legend-valley" aria-hidden="true"></i>谷折</span><span><i class="legend-mountain" aria-hidden="true"></i>山折</span>${step === n ? '<span>⊕ 重心 CG · ◎ 焦点 AC</span>' : '<span>◎ 金圈吸附目标</span>'}</div>
+        <div class="actions"><button id="back" ${!canUndo || animating ? 'disabled' : ''}>← 上一步</button><button id="redo" ${!canRedo || animating ? 'disabled' : ''}>重做 ↻</button>${step < n ? `<button id="fold-hint" class="${foldHint ? 'selected' : ''}" aria-pressed="${foldHint}" ${animating ? 'disabled' : ''}>提示</button>` : ''}<button id="auto" ${step === n || (animating && !auto) ? 'disabled' : ''}>${auto ? '停止演示' : '自动演示'}</button>${step < n ? `<button id="finish-fold" ${animating ? 'disabled' : ''}>跳过教学</button>` : ''}<span class="spacer"></span>${step === n ? '<button class="primary" id="next">前往试飞 →</button>' : `<button class="primary" id="next" aria-disabled="${animating}">完成这一步 →</button>`}</div>
+        </section>`,
     );
-    drawFold(dragProgress);
+    drawFold(dragProgress, false, program);
 
     const canvas = document.querySelector<HTMLCanvasElement>('#fold')!;
+    const previewSlider = document.querySelector<HTMLInputElement>('#fold-preview');
+    if (previewSlider) {
+      const value = document.querySelector<HTMLOutputElement>('#fold-preview-value')!;
+      previewSlider.oninput = () => {
+        if (previewSlider.disabled) return;
+        cancelAnimationFrame(animation);
+        dragProgress = 0;
+        dragStatus = 'idle';
+        const percent = previewSlider.valueAsNumber;
+        value.value = `${percent}%`;
+        previewSlider.setAttribute('aria-valuetext', value.value);
+        canvas.classList.toggle('interactive-fold', manualFoldMode && percent === 0);
+        drawFold(percent / 100, percent > 0 && !previewOneSide, program);
+      };
+    }
+    document.querySelector<HTMLButtonElement>('#fold-workshop')!.onclick = () => {
+      gotoStage('paper');
+      render();
+    };
+
     if (manualFoldMode && foldViewMode === 'folded' && step < n && target && !animating) {
       let draggingId: number | null = null;
       let dragStart = target.grabPoint;
@@ -680,17 +771,18 @@ function render() {
       };
 
       canvas.onpointerdown = e => {
-        if (animating || draggingId !== null) return;
+        if (animating || auto || draggingId !== null || (previewSlider && previewSlider.valueAsNumber > 0)) return;
         const pt = toSheet(e);
         if (!isGrabHit(target, pt)) return;
         sound.activate();
         draggingId = e.pointerId;
+        if (previewSlider) previewSlider.disabled = true;
         dragStart = pt;
         dragStatus = 'dragging';
         dragProgress = 0;
         canvas.classList.add('dragging');
         canvas.setPointerCapture?.(e.pointerId);
-        drawFold(0);
+        drawFold(0, false, program);
       };
 
       canvas.onpointermove = e => {
@@ -699,7 +791,7 @@ function render() {
         const ev = evaluateDrag(target, dragStart, pt);
         dragProgress = ev.progress;
         dragStatus = ev.status;
-        drawFold(dragProgress);
+        drawFold(dragProgress, false, program);
       };
 
       const endDrag = (e: PointerEvent, cancelled: boolean) => {
@@ -715,7 +807,6 @@ function render() {
             foldHistory.cursor.step, foldHistory.cursor.subOp,
             {ax: pt.x - target.targetPoint.x, ay: pt.y - target.targetPoint.y, bx: pt.x - target.targetPoint.x, by: pt.y - target.targetPoint.y},
           );
-          if (miss) creaseAdjustments = {...creaseAdjustments, [miss.key]: miss.offset};
           animating = true;
           const startP = ev.progress;
           const t0 = performance.now();
@@ -723,13 +814,15 @@ function render() {
           const snapTick = (now: number) => {
             const k = dur ? Math.min(1, (now - t0) / dur) : 1;
             const p = startP + (1 - startP) * k;
-            drawFold(p);
+            drawFold(p, false, program);
             if (k < 1) {
               animation = requestAnimationFrame(snapTick);
             } else {
               sound.fold();
-              foldScores.set(`${foldHistory.cursor.step}:${foldHistory.cursor.subOp}`, foldAccuracy(target, dragStart, pt));
-              foldHistory = pushHistory(foldHistory, nextCursor(foldHistory.cursor, program));
+              const edit = target.isFlip || target.isUnfold
+                ? undefined
+                : {score: foldAccuracy(target, dragStart, pt), offset: miss?.offset};
+              commitWorkshopFold(nextCursor(foldHistory.cursor, program), edit);
               step = foldHistory.cursor.step;
               foldHint = false;
               dragStatus = 'idle';
@@ -740,6 +833,7 @@ function render() {
           };
           animation = requestAnimationFrame(snapTick);
         } else {
+          if (previewSlider) previewSlider.disabled = false;
           const startP = dragProgress;
           const finalStatus: DragStatus = ev.status === 'wrong-direction' ? 'wrong-direction' : 'idle';
           const t0 = performance.now();
@@ -748,7 +842,7 @@ function render() {
             const k = dur ? Math.min(1, (now - t0) / dur) : 1;
             dragProgress = startP * (1 - k);
             dragStatus = k < 1 ? 'dragging' : finalStatus;
-            drawFold(dragProgress);
+            drawFold(dragProgress, false, program);
             if (k < 1) {
               animation = requestAnimationFrame(revertTick);
             } else {
@@ -766,6 +860,7 @@ function render() {
     document.querySelector<HTMLButtonElement>('#toggle-fold-mode')!.onclick = () => {
       auto = false;
       manualFoldMode = !manualFoldMode;
+      saveWorkshopProgress();
       dragStatus = 'idle';
       dragProgress = 0;
       render();
@@ -781,7 +876,7 @@ function render() {
         (el.onclick = () => {
           auto = false;
           const targetStep = Number(el.dataset.jumpStep);
-          foldHistory = pushHistory(foldHistory, {step: targetStep, subOp: 0});
+          commitWorkshopFold({step: targetStep, subOp: 0});
           step = targetStep;
           foldHint = false;
           dragStatus = 'idle';
@@ -791,7 +886,11 @@ function render() {
     );
     document.querySelector<HTMLButtonElement>('#back')!.onclick = () => {
       auto = false;
-      foldHistory = undoHistory(foldHistory);
+      const previous = undoHistory(foldHistory);
+      foldHistory = foldHistory.undoStack.length
+        ? previous
+        : {...previous, cursor: snapshotAt(foldHistory.cursor, previous.cursor)};
+      saveWorkshopProgress();
       step = foldHistory.cursor.step;
       foldHint = false;
       dragStatus = 'idle';
@@ -801,6 +900,7 @@ function render() {
     document.querySelector<HTMLButtonElement>('#redo')!.onclick = () => {
       auto = false;
       foldHistory = redoHistory(foldHistory);
+      saveWorkshopProgress();
       step = foldHistory.cursor.step;
       foldHint = false;
       dragStatus = 'idle';
@@ -817,6 +917,7 @@ function render() {
     }
     document.querySelector<HTMLButtonElement>('#auto')!.onclick = () => {
       auto = !auto;
+      clearTimeout(autoTimer);
       foldViewMode = 'folded';
       if (auto) advance();
       else if (!animating) render();
@@ -826,7 +927,7 @@ function render() {
     if (finishBtn) {
       finishBtn.onclick = () => {
         auto = false;
-        foldHistory = pushHistory(foldHistory, {step: n, subOp: 0});
+        commitWorkshopFold({step: n, subOp: 0});
         step = n;
         foldHint = false;
         dragStatus = 'idle';
@@ -835,8 +936,10 @@ function render() {
       };
     }
     document.querySelector<HTMLButtonElement>('#next')!.onclick = () => {
+      if (animating) return;
       if (step === n) {
         auto = false;
+        creaseAdjustments = snapshotAdjustments(foldHistory.cursor);
         gotoStage('flight');
         render();
       } else {
@@ -906,6 +1009,7 @@ function render() {
         event: activeMatch!.event,
         paper: activeMatch!.paper,
         gsm: activeMatch!.gsm,
+        grade: activeMatch!.grade,
         seed: compSeed,
         players: activeMatch!.players,
       });
@@ -915,6 +1019,9 @@ function render() {
       compNewPb = false;
       flight = null;
       flightMode = 'competition';
+      const firstPlane = planes[activeMatch.players[0].plane];
+      angle = firstPlane.recommendation.angle;
+      speed = firstPlane.recommendation.speed;
       gotoStage('flight');
       render();
     };
@@ -1099,18 +1206,21 @@ function render() {
       }
     : planes[activePlaneId];
   // Phase 04:手折误差以折痕偏移进入真实几何;调校以翼面投影进入气动
-  const adjustedSteps = isOfficialActive ? activePlaneDef.steps : adjustProgram(activePlaneDef.steps, creaseAdjustments);
+  const usesWorkshopFolds = !isOfficialActive && !career && !designProgram;
+  const adjustedSteps = usesWorkshopFolds ? adjustProgram(activePlaneDef.steps, creaseAdjustments) : activePlaneDef.steps;
   const foldState = replay(activeSheet, adjustedSteps.length, adjustedSteps);
-  const aero = trimAero(extract(foldState, activeGsm), trim);
+  const baseAero = extract(foldState, activeGsm);
+  const aero = isOfficialActive || career ? baseAero : trimAero(baseAero, trim);
   lastViewFaces = foldState.viewFaces3d ?? foldState.massFaces3d ?? null;
   const metrics = aeroMetrics(aero);
   const wingSides = wingSideAnalysis(foldState);
   const stackInfo = foldStackStats(activeSheet, adjustedSteps, adjustedSteps.length);
   const structural = structuralStiffness(materialProfile(activeGrade, activeGsm), stackInfo.maxStackLayers);
   // v4:自由模式携带玩家手折的折痕质量;正式比赛用预设折序(完美折痕)。
-  const foldQuality = isOfficialActive ? 1 : programFoldQuality(activePlaneDef.steps, foldScores);
+  const foldQuality = usesWorkshopFolds ? sharedFoldQuality ?? snapshotQuality(activePlaneDef.steps, foldHistory.cursor) : 1;
   const options = simOptions(activeGrade, activeGsm, foldQuality);
   const launchConfig: ThrowConfig = buildThrowConfig();
+  const lockedLaunch = career?.angle !== undefined || career?.speed !== undefined;
   let preview = simulate(aero, {angle: launchConfig.angle, speed: launchConfig.speed, wind: launchConfig.wind, crosswind: launchConfig.crosswind}, options);
   const analysis = analyzeFlight(flight ?? preview, aero, launchConfig, previousFlight);
   const sharedMessage =
@@ -1141,9 +1251,44 @@ function render() {
       : `<button class="primary" id="throw">${flight ? (isOfficialActive ? '飞行中…' : '再次投掷 →') : '投掷纸飞机 →'}</button>`;
 
   shell(
-    `<section><div class="section-head"><div><p class="eyebrow">02 / 飞行赛场${isOfficialActive ? ' · 正式比赛' : career ? ' · 生涯挑战' : ''}</p><h2>${isOfficialActive ? (activeTurn ? `${escapeHtml(activeTurn.player.name)} 上场投掷` : '本场比赛投掷结束') : career ? `生涯挑战 · ${career.title}` : '给它一次飞行'}</h2><p>${activeSheet.name} · ${activeGsm} gsm · ${paperGrade(activeGrade).name} · ${activePlaneDef.name}</p></div><div class="flight-head-tools"><button type="button" id="toggle-topview" class="${topView ? 'selected' : ''}" aria-pressed="${topView}">${topView ? '俯视：开' : '俯视：关'}</button><button type="button" id="toggle-3d" class="${use3D ? 'selected' : ''}" aria-pressed="${use3D}">${use3D ? '三维视图：开' : '三维视图：关'}</button><button type="button" id="toggle-camera" class="${followCamera ? 'selected' : ''}" aria-pressed="${followCamera}">${followCamera ? '跟随相机：开' : '跟随相机：关'}</button>${isOfficialActive ? '' : designProgram ? '<button id="design-return">返回设计台</button>' : '<button id="change">换纸重折</button>'}</div></div>${!isOfficialActive && !designProgram && !career ? `<div class="mode-switch"><button type="button" id="mode-free" class="selected" aria-pressed="true">自由实验模式</button><button type="button" id="mode-comp">正式比赛模式（1–4 人）</button></div>` : ''}${career ? `<div class="comp-banner"><div><strong>${career.title}</strong><br><span>${career.description} 目标：${career.event === 'accuracy' ? `距靶 ≤ ${career.target} m(靶线 ${career.targetLine} m)` : `${career.event === 'distance' ? '距离' : '滞空'} ≥ ${career.target}${career.event === 'duration' ? ' s' : ' m'}`} · ${planes[career.plane].name} · ${career.wind !== 0 ? `逆风 ${career.wind} m/s · ` : ''}${career.crosswind !== 0 ? `侧风 ${career.crosswind} m/s · ` : ''}${career.event === 'accuracy' && career.angle === undefined ? '角度与力度由你调整' : `投掷 ${career.angle}°/${career.speed} m/s`}</span></div><button type="button" id="career-exit">退出挑战</button></div>` : ''}${compBannerHtml}${!isOfficialActive && legacyMessage ? `<p class="legacy-share" role="status">${legacyMessage}</p>` : ''}${sharedMessage ? `<p class="shared-result">${sharedMessage}</p>` : ''}<div class="canvas-wrap"><canvas id="flight" class="${!flight ? 'interactive-fold' : ''} ${use3D ? 'hidden-canvas' : ''}" width="960" height="600" aria-label="飞行轨迹与试飞场"></canvas><canvas id="flight3d" class="${use3D ? '' : 'hidden-canvas'}" aria-label="三维飞行视图"></canvas><div class="confetti" aria-hidden="true">${Array.from({length: 24}, (_, i) => `<i style="--x:${(i * 41) % 100}%;--delay:${(i % 6) * 0.08}s;--colour:${['var(--paper)', 'var(--mark-red)', 'var(--ink)'][i % 3]}"></i>`).join('')}</div></div><p class="ghost-note">${isOfficialActive ? '正式比赛已隐藏落地预演虚线：在画布上向后下方拖动蓄力，松手即投掷。' : '在画布上向后下方拖动蓄力，松手即投掷；下方滑块可供精确实验微调。'}</p>${!isOfficialActive ? `<div class="challenge"><span>选择挑战</span><button id="distance-challenge" class="${challenge === 'distance' ? 'selected' : ''}" aria-pressed="${challenge === 'distance'}">距离赛 · 88.3 m 里程碑 / 98.4 m WR</button><button id="duration-challenge" class="${challenge === 'duration' ? 'selected' : ''}" aria-pressed="${challenge === 'duration'}">滞空赛 · 29.2 s 里程碑 / 31.2 s WR</button><p id="challenge-result">${flight ? '挑战结算将在落地后显示' : '调整投掷，挑战历史里程碑与世界纪录'}</p></div>` : `<p id="challenge-result" class="ghost-note">${compLastRecord ? (compLastRecord.valid ? `本投有效成绩：${compLastRecord.score!.toFixed(2)} ${activeMatch!.event === 'duration' ? 's' : 'm'}${activeMatch!.event === 'accuracy' ? '（距靶）' : ''}` : `本投无效：${compLastRecord.invalidReason}`) : activeMatch!.event === 'accuracy' ? `将落点投到朱红靶线（${activeMatch!.accuracyTarget?.toFixed(1) ?? '?'} m）附近，越近越好` : '请拖动蓄力或调整角度与力度后投掷'}</p>`}<div class="flight-status">${flight ? '试飞完成' : '准备起飞 · 拖动蓄力或调整滑块'} <span class="mono">${isOfficialActive ? (activeTurn ? `第 ${activeTurn.round}/${activeMatch!.rounds} 轮` : `全部 ${activeMatch!.rounds} 轮完成`) : designProgram ? `自由设计 · ${escapeHtml(flightDesign!.name)}` : `个人最佳 ${bestLabel()}`}</span></div><div class="results" aria-live="polite"><div><small>飞行距离</small><strong>${flight ? flight.distance.toFixed(1) : '—'} <em>m</em></strong></div><div><small>滞空时间</small><strong>${flight ? flight.duration.toFixed(1) : '—'} <em>s</em></strong></div><div><small>最高高度</small><strong>${flight ? flight.height.toFixed(1) : '—'} <em>m</em></strong></div></div>${liveStandingsHtml}${!isOfficialActive ? `<div class="controls trim-controls">${slider('trim-left', '左上反角', -10, 10, trim.dihedralLeft, '°')}${slider('trim-right', '右上反角', -10, 10, trim.dihedralRight, '°')}${slider('trim-te', '后缘上翘', -8, 8, trim.trailingEdge, '°')}</div>` : ''}<div class="controls">${slider('angle', '投掷角度', 0, 75, angle, '°', career?.angle !== undefined)}${slider('speed', '投掷力度', 6, 28, speed, ' m/s', career?.speed !== undefined)}${isOfficialActive || career ? `<label><span>锁定风速 <b class="mono">${activeWind >= 0 ? '+' : ''}${activeWind.toFixed(1)} m/s · 侧风 ${activeCross >= 0 ? '+' : ''}${activeCross.toFixed(1)} m/s</b></span><input id="wind" type="range" min="-4" max="4" step="0.5" value="${activeWind}" disabled></label>` : `${slider('wind', '风速（顺风为正）', -4, 4, wind, ' m/s')}${slider('crosswind', '侧风（右为正）', -4, 4, crosswind, ' m/s')}`}</div>${!isOfficialActive ? `<div class="wind-presets"><span>风场速设：</span>${[-3, 0, 3].map(w => `<button type="button" class="wind-preset ${wind === w ? 'selected' : ''}" data-wind="${w}">${w < 0 ? `逆风 ${w}` : w === 0 ? '无风 0' : `顺风 +${w}`} m/s</button>`).join('')}</div><div class="recommendation"><p><b>投掷起点：</b>${activePlaneDef.recommendation.note}</p><button id="apply-recommendation">采用建议角度与力度</button></div>` : ''}<div class="actions"><span>${isOfficialActive ? '正式赛同场环境已锁定' : designProgram ? '自由设计 · 成绩仅在本地记录' : '虚线为预演轨迹 · 正风速为顺风'}</span>${!isOfficialActive && !designProgram && !career ? '<button id="share">分享这次配置</button>' : ''}${career ? '<button id="career-exit">退出挑战</button>' : ''}${flight ? `<button id="pause-flight">${flightPaused ? '继续飞行' : '暂停'}</button><button id="slow-replay">慢动作回放 0.4×</button>` : ''}${nextTurnActionHtml}</div><details class="physics aero-deep-panel"><summary>高级分析：受力矢量、极曲线、轨迹诊断与几何参数</summary><div class="flight-head-tools" style="margin:10px 0"><button type="button" id="toggle-forces" class="${showForces ? 'selected' : ''}" aria-pressed="${showForces}">${showForces ? '受力矢量：开' : '受力矢量：关'}</button><button type="button" id="toggle-polar" class="${showPolar ? 'selected' : ''}" aria-pressed="${showPolar}">${showPolar ? '极曲线图：开' : '极曲线图：关'}</button></div><div class="flight-diagnostic" id="flight-diagnostic"><div class="diag-head"><span class="mono diag-regime">${analysis.regimeLabel}</span>${analysis.comparison ? `<span class="mono diag-compare">${analysis.comparison.summary}</span>` : ''}</div><p id="diag-verdict">${analysis.verdict}</p></div><div id="aero-deep-content">${renderAeroDeepHtml(flight ?? preview, aero, launchConfig, designProgram ? FREESTYLE_PLANE_ID : activePlaneId)}</div><div class="physics-grid" style="margin-top:12px"><span>材质 <b class="mono">${paperGrade(activeGrade).name}</b></span><span>厚度 <b class="mono">${(materialProfile(activeGrade, activeGsm).thickness * 1e6).toFixed(0)} µm</b></span><span>折痕利落度 <b class="mono">${(materialProfile(activeGrade, activeGsm).creaseCrispness * 100).toFixed(0)}%<small>（经验代理）</small></b></span><span>折痕质量 <b class="mono">${(foldQuality * 100).toFixed(0)}%<small>（诊断）</small></b></span><span>左翼面积 <b class="mono">${(wingSides.leftArea * 10000).toFixed(1)} cm²</b></span><span>右翼面积 <b class="mono">${(wingSides.rightArea * 10000).toFixed(1)} cm²</b></span><span>对称度 <b class="mono">${((1 - wingSides.asymmetry) * 100).toFixed(1)}%</b></span><span>峰值折层 <b class="mono">${stackInfo.maxStackLayers} 层</b></span><span>结构刚度 <b class="mono">${(structural.nominal * 1e3).toFixed(2)} mN·m<small>（估算 ${structural.slip.toExponential(1)}–${structural.bonded.toExponential(1)}）</small></b></span><span>质量 <b class="mono">${(aero.mass * 1000).toFixed(2)} g</b></span><span>翼展 <b class="mono">${(aero.span * 100).toFixed(1)} cm</b></span><span>翼面积 <b class="mono">${(aero.wingArea * 10000).toFixed(0)} cm²</b></span><span>展弦比 <b class="mono">${aero.aspectRatio.toFixed(2)}</b></span><span>重心（距机头） <b class="mono">${((aero.cg.y - aero.noseY) * 100).toFixed(1)} cm</b></span><span>静稳定余量 <b class="mono">${(metrics.staticMargin * 100).toFixed(1)}%</b></span><span>翼载荷 <b class="mono">${metrics.wingLoading.toFixed(2)} N/m²</b></span><span>龙骨深度 <b class="mono">${(metrics.keelDepth * 100).toFixed(1)} cm</b></span><span>基准滑翔速 <b class="mono">${metrics.nominalGlideSpeed.toFixed(1)} m/s</b></span></div></details></section>`,
+    `<section class="play-panel flight-panel">
+      <div class="section-head"><div><p class="eyebrow">试飞场${isOfficialActive ? ' · 正式比赛' : career ? ' · 生涯挑战' : ''}</p><h2>${isOfficialActive ? (activeTurn ? `${escapeHtml(activeTurn.player.name)} 上场投掷` : '本场比赛投掷结束') : career ? `生涯挑战 · ${career.title}` : '给它一次飞行'}</h2><p>${activeSheet.name} · ${activeGsm} gsm · ${paperGrade(activeGrade).name} · ${escapeHtml(activePlaneDef.name)}</p></div>
+      <div class="flight-head-tools"><button type="button" id="toggle-topview" class="${topView ? 'selected' : ''}" aria-pressed="${topView}">${topView ? '俯视：开' : '俯视：关'}</button><button type="button" id="toggle-3d" class="${use3D ? 'selected' : ''}" aria-pressed="${use3D}">${use3D ? '三维视图：开' : '三维视图：关'}</button><button type="button" id="toggle-camera" class="${followCamera ? 'selected' : ''}" aria-pressed="${followCamera}">${followCamera ? '跟随相机：开' : '跟随相机：关'}</button>${isOfficialActive ? '' : designProgram ? '<button id="design-return">返回设计台</button>' : '<button id="change">换纸重折</button>'}</div></div>
+      ${!isOfficialActive && !designProgram && !career ? `<div class="mode-switch"><button type="button" id="mode-free" class="selected" aria-pressed="true">自由实验模式</button><button type="button" id="mode-comp">正式比赛模式（1–4 人）</button></div>` : ''}${career ? `<div class="comp-banner"><div><strong>${career.title}</strong><br><span>${career.description} 目标：${career.event === 'accuracy' ? `距靶 ≤ ${career.target} m(靶线 ${career.targetLine} m)` : `${career.event === 'distance' ? '距离' : '滞空'} ≥ ${career.target}${career.event === 'duration' ? ' s' : ' m'}`} · ${planes[career.plane].name} · ${career.wind !== 0 ? `逆风 ${career.wind} m/s · ` : ''}${career.crosswind !== 0 ? `侧风 ${career.crosswind} m/s · ` : ''}${career.event === 'accuracy' && career.angle === undefined ? '角度与力度由你调整' : `投掷 ${career.angle}°/${career.speed} m/s`}</span></div></div>` : ''}
+      ${compBannerHtml}${!isOfficialActive && legacyMessage ? `<p class="legacy-share" role="status">${legacyMessage}</p>` : ''}${sharedMessage ? `<p class="shared-result">${sharedMessage}</p>` : ''}
+      <div class="flight-workbench">
+      <div class="flight-scene">
+      <div class="canvas-wrap flight-canvas"><canvas id="flight" class="${!flight ? 'interactive-fold' : ''} ${use3D ? 'hidden-canvas' : ''}" width="960" height="600" aria-label="飞行轨迹与试飞场"></canvas><canvas id="flight3d" class="${use3D ? '' : 'hidden-canvas'}" aria-label="三维飞行视图"></canvas><div class="confetti" aria-hidden="true">${Array.from({length: 24}, (_, i) => `<i style="--x:${(i * 41) % 100}%;--delay:${(i % 6) * 0.08}s;--colour:${['var(--paper)', 'var(--mark-red)', 'var(--ink)'][i % 3]}"></i>`).join('')}</div></div>
+      <p class="ghost-note">${isOfficialActive ? '正式比赛已隐藏落地预演虚线：在画布上向后下方拖动蓄力，松手即投掷。' : '在画布上向后下方拖动蓄力，松手即投掷；也可以在投掷台调好角度和力度，再按投掷。'}</p>
+      <div class="flight-status">${flight ? '试飞完成' : '准备起飞 · 拖动蓄力或调整滑块'} <span class="mono">${isOfficialActive ? (activeTurn ? `第 ${activeTurn.round}/${activeMatch!.rounds} 轮` : `全部 ${activeMatch!.rounds} 轮完成`) : designProgram ? `自由设计 · ${escapeHtml(flightDesign!.name)}` : `个人最佳 ${bestLabel()}`}</span></div>
+      <div class="results"><div><small>飞行距离</small><strong>${flight ? flight.distance.toFixed(1) : '—'} <em>m</em></strong></div><div><small>滞空时间</small><strong>${flight ? flight.duration.toFixed(1) : '—'} <em>s</em></strong></div><div><small>最高高度</small><strong>${flight ? flight.height.toFixed(1) : '—'} <em>m</em></strong></div></div>
+      <p class="sr-only" id="flight-announcement" role="status"></p>
+      ${!isOfficialActive && !career ? `<div class="challenge"><span>选择挑战</span><button id="distance-challenge" class="${challenge === 'distance' ? 'selected' : ''}" aria-pressed="${challenge === 'distance'}">距离赛 · 88.3 m 里程碑 / 98.4 m WR</button><button id="duration-challenge" class="${challenge === 'duration' ? 'selected' : ''}" aria-pressed="${challenge === 'duration'}">滞空赛 · 29.2 s 里程碑 / 31.2 s WR</button><p id="challenge-result">${flight ? '挑战结算将在落地后显示' : '调整投掷，挑战历史里程碑与世界纪录'}</p></div>` : career ? '<p id="challenge-result" class="ghost-note">落地后结算挑战</p>' : `<p id="challenge-result" class="ghost-note">${compLastRecord ? (compLastRecord.valid ? `本投有效成绩：${compLastRecord.score!.toFixed(2)} ${activeMatch!.event === 'duration' ? 's' : 'm'}${activeMatch!.event === 'accuracy' ? '（距靶）' : ''}` : `本投无效：${compLastRecord.invalidReason}`) : activeMatch!.event === 'accuracy' ? `将落点投到朱红靶线（${activeMatch!.accuracyTarget?.toFixed(1) ?? '?'} m）附近，越近越好` : '请拖动蓄力或调整角度与力度后投掷'}</p>`}</div>
+      <div class="launch-panel"><h3>投掷台</h3>
+      <div class="controls">${slider('angle', '投掷角度', 0, 75, angle, '°', career?.angle !== undefined)}${slider('speed', '投掷力度', 6, 28, speed, ' m/s', career?.speed !== undefined)}${isOfficialActive || career ? `<label><span>锁定风速 <b class="mono">${activeWind >= 0 ? '+' : ''}${activeWind.toFixed(1)} m/s · 侧风 ${activeCross >= 0 ? '+' : ''}${activeCross.toFixed(1)} m/s</b></span><input id="wind" type="range" min="-4" max="4" step="0.5" value="${activeWind}" disabled></label>` : `${slider('wind', '风速（顺风为正）', -4, 4, wind, ' m/s')}${slider('crosswind', '侧风（右为正）', -4, 4, crosswind, ' m/s')}`}</div>
+      ${!isOfficialActive && !career ? `<div class="wind-presets"><span>风场速设：</span>${[-3, 0, 3].map(w => `<button type="button" class="wind-preset ${wind === w ? 'selected' : ''}" data-wind="${w}">${w < 0 ? `逆风 ${w}` : w === 0 ? '无风 0' : `顺风 +${w}`} m/s</button>`).join('')}</div><div class="recommendation"><p><b>投掷起点：</b>${activePlaneDef.recommendation.note}</p><button id="apply-recommendation">采用建议角度与力度</button></div>` : ''}
+      <div class="actions">${nextTurnActionHtml}
+      ${!isOfficialActive && !designProgram && !career ? '<button id="share">分享这次配置</button>' : ''}${career ? '<button id="career-exit">退出挑战</button>' : ''}${flight ? `<button id="pause-flight">${flightPaused ? '继续飞行' : '暂停'}</button><button id="slow-replay">慢动作回放 0.4×</button>` : ''}</div></div></div>
+      ${liveStandingsHtml}${!isOfficialActive && !career ? `<details class="physics" id="trim-panel"><summary>机翼调校</summary><div class="controls trim-controls">
+      ${slider('trim-left', '左上反角', -TRIM_LIMITS.dihedral, TRIM_LIMITS.dihedral, trim.dihedralLeft, '°')}
+      ${slider('trim-right', '右上反角', -TRIM_LIMITS.dihedral, TRIM_LIMITS.dihedral, trim.dihedralRight, '°')}
+      </div></details>` : ''}
+      <details class="physics aero-deep-panel" id="aero-deep-panel"><summary>高级分析：受力矢量、极曲线、轨迹诊断与几何参数</summary>
+      <div class="flight-head-tools" style="margin:10px 0"><button type="button" id="toggle-forces" class="${showForces ? 'selected' : ''}" aria-pressed="${showForces}">${showForces ? '受力矢量：开' : '受力矢量：关'}</button><button type="button" id="toggle-polar" class="${showPolar ? 'selected' : ''}" aria-pressed="${showPolar}">${showPolar ? '极曲线图：开' : '极曲线图：关'}</button></div>
+      <div class="flight-diagnostic" id="flight-diagnostic"><div class="diag-head"><span class="mono diag-regime">${analysis.regimeLabel}</span>${analysis.comparison ? `<span class="mono diag-compare">${analysis.comparison.summary}</span>` : ''}</div><p id="diag-verdict">${analysis.verdict}</p></div>
+      <div id="aero-deep-content"></div>
+      <div class="physics-grid" style="margin-top:12px"><span>材质 <b class="mono">${paperGrade(activeGrade).name}</b></span><span>厚度 <b class="mono">${(materialProfile(activeGrade, activeGsm).thickness * 1e6).toFixed(0)} µm</b></span><span>折痕利落度 <b class="mono">${(materialProfile(activeGrade, activeGsm).creaseCrispness * 100).toFixed(0)}%<small>（经验代理）</small></b></span><span>折痕质量 <b class="mono">${(foldQuality * 100).toFixed(0)}%<small>（诊断）</small></b></span><span>左翼面积 <b class="mono">${(wingSides.leftArea * 10000).toFixed(1)} cm²</b></span><span>右翼面积 <b class="mono">${(wingSides.rightArea * 10000).toFixed(1)} cm²</b></span><span>对称度 <b class="mono">${((1 - wingSides.asymmetry) * 100).toFixed(1)}%</b></span><span>峰值折层 <b class="mono">${stackInfo.maxStackLayers} 层</b></span><span>结构刚度 <b class="mono">${(structural.nominal * 1e3).toFixed(2)} mN·m<small>（估算 ${structural.slip.toExponential(1)}–${structural.bonded.toExponential(1)}）</small></b></span><span>质量 <b class="mono">${(aero.mass * 1000).toFixed(2)} g</b></span><span>翼展 <b class="mono">${(aero.span * 100).toFixed(1)} cm</b></span><span>翼面积 <b class="mono">${(aero.wingArea * 10000).toFixed(0)} cm²</b></span><span>展弦比 <b class="mono">${aero.aspectRatio.toFixed(2)}</b></span><span>重心（距机头） <b class="mono">${((aero.cg.y - aero.noseY) * 100).toFixed(1)} cm</b></span><span>静稳定余量 <b class="mono">${(metrics.staticMargin * 100).toFixed(1)}%</b></span><span>翼载荷 <b class="mono">${metrics.wingLoading.toFixed(2)} N/m²</b></span><span>龙骨深度 <b class="mono">${(metrics.keelDepth * 100).toFixed(1)} cm</b></span><span>基准滑翔速 <b class="mono">${metrics.nominalGlideSpeed.toFixed(1)} m/s</b></span></div></details>
+      </section>`,
   );
-  drawFlight(preview, flight, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+  const deepPanel = document.querySelector<HTMLDetailsElement>('#aero-deep-panel')!;
+  const deepContent = document.querySelector('#aero-deep-content')!;
+  const updateDeepAnalysis = () => {
+    if (deepPanel.open) {
+      deepContent.innerHTML = renderAeroDeepHtml(flight ?? preview, aero, buildThrowConfig(), designProgram ? FREESTYLE_PLANE_ID : activePlaneId);
+    }
+  };
+  deepPanel.ontoggle = updateDeepAnalysis;
+  updateDeepAnalysis();
 
   const launchNow = (launchAngle: number, launchSpeed: number) => {
     if (isOfficialActive && compThrowRecorded) return;
@@ -1181,17 +1326,12 @@ function render() {
   };
   flightCanvas.onpointerdown = e => {
     // Allow drag-to-charge when ready (no flight) or after previous flight has finished (in free mode)
-    if (isOfficialActive && (flight !== null || compThrowRecorded)) return;
+    if (lockedLaunch || (isOfficialActive && (flight !== null || compThrowRecorded))) return;
     const finished = !flight || reduced.matches || currentElapsed(flight) >= flight.duration;
     if (!finished || chargePointerId !== null) return;
     const pt = toFlightCanvasPt(e);
     if (pt.y > 530) return;
     sound.activate();
-    if (flight) {
-      flight = null;
-      flightPaused = false;
-      pausedElapsed = 0;
-    }
     chargePointerId = e.pointerId;
     chargeAnchor = flightLaunchAnchor(preview, null, isOfficialActive ? null : getGhost(challenge), isOfficialActive);
     const anchor = Math.hypot(pt.x - chargeAnchor.x, pt.y - chargeAnchor.y) <= 90 ? chargeAnchor : pt;
@@ -1200,32 +1340,17 @@ function render() {
     chargeState = {anchor: chargeAnchor, pointer: pt, result: res};
     flightCanvas.classList.add('dragging');
     flightCanvas.setPointerCapture?.(e.pointerId);
-    drawFlight(preview, null, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+    drawFlight(preview, null, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
   };
   flightCanvas.onpointermove = e => {
     if (chargePointerId !== e.pointerId) return;
     const pt = toFlightCanvasPt(e);
     const res = mapDragToThrow(chargeAnchor, pt);
     chargeState = {anchor: chargeAnchor, pointer: pt, result: res};
-    if (res.ready) {
-      angle = res.angle;
-      speed = res.speed;
-      const dragCfg = buildThrowConfig();
-      preview = simulate(aero, {angle: dragCfg.angle, speed: dragCfg.speed, wind: dragCfg.wind, crosswind: dragCfg.crosswind}, options);
-      const angleInput = document.querySelector<HTMLInputElement>('#angle');
-      const speedInput = document.querySelector<HTMLInputElement>('#speed');
-      if (angleInput) {
-        angleInput.value = String(angle);
-        const b = angleInput.closest('label')?.querySelector('b');
-        if (b) b.textContent = `${angle}°`;
-      }
-      if (speedInput) {
-        speedInput.value = String(speed);
-        const b = speedInput.closest('label')?.querySelector('b');
-        if (b) b.textContent = `${speed} m/s`;
-      }
-    }
-    drawFlight(preview, null, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+    const chargePreview = res.ready && !isOfficialActive
+      ? simulate(aero, {angle: res.angle, speed: res.speed, wind: currentWind(), crosswind: currentCross()}, options)
+      : preview;
+    drawFlight(chargePreview, null, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
   };
   const endCharge = (e: PointerEvent, cancelled: boolean) => {
     if (chargePointerId !== e.pointerId) return;
@@ -1237,7 +1362,7 @@ function render() {
     if (!cancelled && res.ready) {
       launchNow(res.angle, res.speed);
     } else {
-      drawFlight(preview, flight, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+      drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     }
   };
   flightCanvas.onpointerup = e => endCharge(e, false);
@@ -1321,11 +1446,11 @@ function render() {
         import('./render/flight3d')
           .then(m => {
             flight3dModule = m;
-            render();
+            if (stage === 'flight' && use3D && document.querySelector('#flight3d')) render();
           })
           .catch(() => {
             use3D = false;
-            render();
+            if (stage === 'flight') render();
           });
       } else {
         render();
@@ -1340,7 +1465,7 @@ function render() {
       topViewBtn.setAttribute('aria-pressed', String(topView));
       topViewBtn.textContent = topView ? '俯视：开' : '俯视：关';
       cancelAnimationFrame(animation);
-      drawFlight(preview, flight, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+      drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     };
   }
   const cameraBtn = document.querySelector<HTMLButtonElement>('#toggle-camera')!;
@@ -1350,7 +1475,7 @@ function render() {
     cameraBtn.setAttribute('aria-pressed', String(followCamera));
     cameraBtn.textContent = followCamera ? '跟随相机：开' : '跟随相机：关';
     cancelAnimationFrame(animation);
-    drawFlight(preview, flight, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+    drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
   };
   const forcesBtn = document.querySelector<HTMLButtonElement>('#toggle-forces');
   if (forcesBtn) {
@@ -1360,7 +1485,7 @@ function render() {
       forcesBtn.setAttribute('aria-pressed', String(showForces));
       forcesBtn.textContent = showForces ? '受力矢量：开' : '受力矢量：关';
       cancelAnimationFrame(animation);
-      drawFlight(preview, flight, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+      drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     };
   }
   const polarBtn = document.querySelector<HTMLButtonElement>('#toggle-polar');
@@ -1371,7 +1496,7 @@ function render() {
       polarBtn.setAttribute('aria-pressed', String(showPolar));
       polarBtn.textContent = showPolar ? '极曲线图：开' : '极曲线图：关';
       cancelAnimationFrame(animation);
-      drawFlight(preview, flight, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+      drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     };
   }
   document.querySelectorAll<HTMLButtonElement>('[data-wind]').forEach(
@@ -1412,17 +1537,29 @@ function render() {
       };
     }
   }
-  for (const id of ['angle', 'speed', 'wind', 'crosswind', 'trim-left', 'trim-right', 'trim-te']) {
+  for (const id of ['angle', 'speed', 'wind', 'crosswind', 'trim-left', 'trim-right']) {
     const el = document.querySelector<HTMLInputElement>('#' + id);
     if (!el || el.disabled) continue;
+    if (id === 'trim-left' || id === 'trim-right') {
+      el.oninput = () => {
+        const value = el.closest('label')?.querySelector('b');
+        if (value) value.textContent = `${el.value}°`;
+      };
+      el.onchange = () => {
+        const key = id === 'trim-left' ? 'dihedralLeft' : 'dihedralRight';
+        trim = validateTrim({...trim, [key]: +el.value});
+        flight = null;
+        sharedResult = undefined;
+        legacyMessage = '';
+        render();
+      };
+      continue;
+    }
     el.oninput = () => {
       if (id === 'angle') angle = +el.value;
       if (id === 'speed') speed = +el.value;
       if (id === 'wind') wind = +el.value;
       if (id === 'crosswind') crosswind = +el.value;
-      if (id === 'trim-left') { trim = validateTrim({...trim, dihedralLeft: +el.value}); flight = null; render(); return; }
-      if (id === 'trim-right') { trim = validateTrim({...trim, dihedralRight: +el.value}); flight = null; render(); return; }
-      if (id === 'trim-te') { trim = validateTrim({...trim, trailingEdge: +el.value}); flight = null; render(); return; }
       sharedResult = undefined;
       legacyMessage = '';
       if (!isOfficialActive) {
@@ -1457,9 +1594,8 @@ function render() {
       if (diagRegime) diagRegime.textContent = liveAnalysis.regimeLabel;
       const diagVerdict = document.querySelector('#diag-verdict');
       if (diagVerdict) diagVerdict.textContent = liveAnalysis.verdict;
-      const deepContent = document.querySelector('#aero-deep-content');
-      if (deepContent) deepContent.innerHTML = renderAeroDeepHtml(preview, aero, buildThrowConfig(), designProgram ? FREESTYLE_PLANE_ID : activePlaneId);
-      drawFlight(preview, isOfficialActive ? flight : null, aero, activeWind, activeChallenge, isOfficialActive);
+      updateDeepAnalysis();
+      drawFlight(preview, isOfficialActive ? flight : null, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     };
   }
   const throwBtn = document.querySelector<HTMLButtonElement>('#throw');
@@ -1484,7 +1620,7 @@ function render() {
         playStart = performance.now() - (pausedElapsed / playbackRate) * 1000;
       }
       pauseBtn.textContent = flightPaused ? '继续飞行' : '暂停';
-      drawFlight(preview, flight, aero, activeWind, activeChallenge, isOfficialActive, activeCross);
+      drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     };
   }
   const slowBtn = document.querySelector<HTMLButtonElement>('#slow-replay');
@@ -1519,6 +1655,7 @@ function render() {
         speed,
         wind,
         ...(crosswind !== 0 ? {crosswind} : {}),
+        ...(foldQuality !== 1 ? {foldQuality} : {}),
         ...(Object.keys(creaseAdjustments).length ? {creases: creaseAdjustments} : {}),
         ...(trim.dihedralLeft !== 0 || trim.dihedralRight !== 0 || trim.trailingEdge !== 0 || trim.winglet !== 0 ? {trim} : {}),
         step: currentPlane().steps.length,
@@ -1544,36 +1681,35 @@ function render() {
       render();
     };
   }
+  drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
 }
 
-
-
 function advance() {
+  clearTimeout(autoTimer);
+  if (animating) return;
   sound.activate();
-  const program = currentPlane().steps;
-  if (animating || foldHistory.cursor.step >= program.length) {
+  const program = currentFoldProgram();
+  if (foldHistory.cursor.step >= program.length) {
     auto = false;
     render();
     return;
   }
-  const animateSingleSubOp = manualFoldMode && !auto && foldHistory.cursor.subOp > 0;
+  const animateSingleSubOp = foldHistory.cursor.subOp > 0;
   animating = true;
   render();
   const start = performance.now();
   const duration = reduced.matches ? 0 : animateSingleSubOp ? 500 : 800;
   function tick(now: number) {
     const p = duration ? Math.min(1, (now - start) / duration) : 1;
-    drawFold(p, !animateSingleSubOp);
+    drawFold(p, !animateSingleSubOp, program);
     if (p < 1) {
       animation = requestAnimationFrame(tick);
     } else {
       sound.fold();
-      // 自动演示/按钮推进的子操作按设计完成,计满分(v4 折痕质量通道)。
-      foldScores.set(`${foldHistory.cursor.step}:${foldHistory.cursor.subOp}`, 1);
       const targetCursor = animateSingleSubOp
         ? nextCursor(foldHistory.cursor, program)
         : {step: foldHistory.cursor.step + 1, subOp: 0};
-      foldHistory = pushHistory(foldHistory, targetCursor);
+      commitWorkshopFold(targetCursor);
       step = foldHistory.cursor.step;
       foldHint = false;
       dragStatus = 'idle';
@@ -1582,7 +1718,7 @@ function advance() {
       if (step >= program.length) auto = false;
       render();
       if (auto && step < program.length) {
-        setTimeout(() => {
+        autoTimer = window.setTimeout(() => {
           if (auto && stage === 'fold') advance();
         }, 250);
       }
@@ -1591,10 +1727,9 @@ function advance() {
   animation = requestAnimationFrame(tick);
 }
 
-function drawFold(progress = 0, forceFullStepAnim = false) {
+function drawFold(progress: number, forceFullStepAnim: boolean, program: ReturnType<typeof currentFoldProgram>) {
   const canvas = document.querySelector<HTMLCanvasElement>('#fold');
   if (!canvas) return;
-  const program = currentPlane().steps;
   const target =
     foldViewMode === 'folded' && foldHistory.cursor.step < program.length
       ? resolveInteractiveTarget(papers[paper], program, foldHistory.cursor)
@@ -1675,23 +1810,38 @@ function drawFlight(
   if (!canvas) return;
   const ghost = hidePreview || flightDesign ? null : actual ? activeGhost : getGhost(activeChallenge);
   const elapsed = actual ? currentElapsed(actual) : 0;
+  let showing3d = false;
   if (use3D) {
     // 三维视图:独立 canvas,WebGL 不可用时回退 2D
     const canvas3d = document.querySelector<HTMLCanvasElement>('#flight3d');
     if (canvas3d) {
-      if (!view3d || view3d.canvas !== canvas3d) {
+      if (flight3dModule && view3d?.canvas !== canvas3d) {
         view3d?.ctrl.dispose();
         const ctrl = flight3dModule?.createFlight3DView(canvas3d) ?? null;
         view3d = ctrl ? {canvas: canvas3d, ctrl} : null;
+        if (ctrl) {
+          ctrl.resize();
+          ctrl.setPlane(lastViewFaces ?? []);
+        }
+        if (!ctrl) {
+          use3D = false;
+          const toggle = document.querySelector<HTMLButtonElement>('#toggle-3d');
+          if (toggle) {
+            toggle.textContent = '此浏览器无法开启三维视图';
+            toggle.classList.remove('selected');
+            toggle.setAttribute('aria-pressed', 'false');
+          }
+        }
       }
       if (view3d) {
-        view3d.ctrl.setPlane(lastViewFaces ?? []);
-        view3d.ctrl.setTrajectory(actual, preview, ghost, elapsed);
-      } else {
-        canvas.classList.remove('hidden-canvas');
+        showing3d = true;
+        view3d.ctrl.setTrajectory(actual, hidePreview ? null : preview, ghost, elapsed);
       }
+      canvas3d.classList.toggle('hidden-canvas', !showing3d);
+      canvas.classList.toggle('hidden-canvas', showing3d);
     }
-  } else {
+  }
+  if (!showing3d) {
     renderFlightCanvas(
       canvas,
       preview,
@@ -1827,9 +1977,16 @@ function updateFlightFeedback(actual: Flight, elapsed: number, activeWind = wind
   }
   const numbers = document.querySelectorAll('.results strong');
   // v5:距离显示含侧向漂移(与结算口径一致的水平距离)
-  [Math.hypot(frame.sample.x, frame.sample.z ?? 0), frame.sample.t, frame.height].forEach((n, i) => {
+  [done ? actual.distance : Math.hypot(frame.sample.x, frame.sample.z ?? 0), frame.sample.t, frame.height].forEach((n, i) => {
     if (numbers[i]) numbers[i].innerHTML = n.toFixed(1) + ' <em>' + ['m', 's', 'm'][i] + '</em>';
   });
+  const announcement = document.querySelector('#flight-announcement');
+  if (done && announcement) {
+    const outcome = actual.landed
+      ? `试飞完成，距离 ${actual.distance.toFixed(1)} 米，滞空 ${actual.duration.toFixed(1)} 秒，最高 ${actual.height.toFixed(1)} 米。`
+      : '模拟达到时限，未计入纪录。';
+    if (announcement.textContent !== outcome) announcement.textContent = outcome;
+  }
   const launch = document.querySelector<HTMLButtonElement>('#throw');
   if (launch) {
     launch.disabled = !done || (isOfficial && compThrowRecorded);
