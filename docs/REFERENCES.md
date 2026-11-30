@@ -1,6 +1,8 @@
 # 参考文件 — 一纸冲天 FoldFly
 
 > 调研汇总:纪录史实(已核实)、技术文献、同类项目、教程与素材。设计风格与 UI 参考另见 [DESIGN.md](DESIGN.md) 与 [ui-reference.html](ui-reference.html)。
+>
+> 路径口径（§5 归属 G12 收口）：正文中的 `src/aero/polar.ts`、`src/fold/crease-pattern.ts` 属于尚未迁移的展示型模块，保留 TS 基线路径；已迁移模块的对应位置为 `internal/aero/*.go` + `cmd/tools/*`、`internal/fold/*.go`（机型折序 → `data/planes/*.steps.json`）、`internal/paper/*.go`、`internal/game/*/*.go`、`internal/render2d` 等。史实成绩、target 与区间不随路径改写变动。
 
 ## 一、世界纪录与经典机型(史实核查于 2026-10)
 

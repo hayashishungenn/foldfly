@@ -1,0 +1,369 @@
+//go:build js && wasm
+
+package main
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"syscall/js"
+
+	"foldfly/internal/aero"
+	"foldfly/internal/fold"
+	"foldfly/internal/game"
+	"foldfly/internal/game/share"
+	"foldfly/internal/model"
+	"foldfly/internal/paperdata"
+	"foldfly/internal/render2d"
+)
+
+func (c *controller) paperWidthMeters() float64 {
+	p, ok := paperdata.PaperByID(c.paper)
+	if !ok {
+		return 0.21
+	}
+	return p.Width
+}
+
+func (c *controller) sheet() fold.Sheet {
+	p, ok := paperdata.PaperByID(c.paper)
+	if !ok {
+		p = paperdata.Papers[0]
+	}
+	return fold.Sheet{Width: p.Width, Height: p.Height}
+}
+
+func designSteps(d share.Design) []fold.FoldStep {
+	out := make([]fold.FoldStep, 0, len(d.Creases))
+	for i, crease := range d.Creases {
+		sign := 1
+		layer := "all"
+		if crease.Kind == "mountain" {
+			sign = -1
+		}
+		if crease.Layer == "top" {
+			layer = "top"
+		}
+		step := fold.FoldStep{FoldOperation: fold.FoldOperation{
+			FoldBoundary: fold.FoldBoundary{
+				A:    fold.FoldPoint{Tuple: []float64{crease.A[0], crease.A[1]}},
+				B:    fold.FoldPoint{Tuple: []float64{crease.B[0], crease.B[1]}},
+				Sign: sign,
+			},
+			Kind:  crease.Kind,
+			Layer: layer,
+		}}
+		if crease.Open {
+			openTo := i - 1
+			if openTo < 0 {
+				openTo = 0
+			}
+			step.OpenToStep = &openTo
+		}
+		out = append(out, step)
+	}
+	return out
+}
+
+func (c *controller) currentFoldState() (fold.FoldState, error) {
+	if c.custom != nil {
+		version, ok := customVersion(*c.custom)
+		if !ok {
+			return fold.FoldState{}, fmt.Errorf("invalid custom plane version")
+		}
+		d := share.Design{Version: 1, Sheet: version.Paper, Name: c.custom.Name, Creases: customCreases(version.Creases)}
+		steps := designSteps(d)
+		return fold.Replay(c.sheet(), len(steps), steps)
+	}
+	programs, err := fold.AllPlaneSteps()
+	if err != nil || len(programs[c.plane]) == 0 {
+		return fold.FoldState{}, fmt.Errorf("unknown plane %s", c.plane)
+	}
+	steps := programs[c.plane]
+	limit := c.step
+	if limit < 0 || limit > len(steps) {
+		limit = len(steps)
+	}
+	return fold.Replay(c.sheet(), limit, steps)
+}
+
+func (c *controller) previewFold(raw string) {
+	percent, err := strconv.ParseFloat(raw, 64)
+	if err != nil || c.stage != "fold" {
+		return
+	}
+	total := 0
+	if c.custom != nil {
+		if v, ok := customVersion(*c.custom); ok {
+			total = len(v.Creases)
+		}
+	} else {
+		programs, e := fold.AllPlaneSteps()
+		if e != nil {
+			return
+		}
+		total = len(programs[c.plane])
+	}
+	c.step = int(percent / 100 * float64(total))
+	if c.step < 0 {
+		c.step = 0
+	}
+	if c.step > total {
+		c.step = total
+	}
+	c.render()
+}
+
+func (c *controller) gotoFold() {
+	programs, err := fold.AllPlaneSteps()
+	if err != nil || len(programs[c.plane]) == 0 {
+		if c.custom == nil {
+			c.notice = c.text("未知的参赛机型", "Unknown plane")
+			c.render()
+			return
+		}
+	}
+	if c.custom == nil {
+		c.step = len(programs[c.plane])
+	} else {
+		c.step = len(designSteps(customDesign(*c.custom)))
+	}
+	st, err := c.currentFoldState()
+	if err == nil {
+		c.state = st
+	}
+	c.stage = "fold"
+	c.render()
+}
+
+func (c *controller) layersOf(st fold.FoldState) []render2d.FoldLayer {
+	layers := []render2d.FoldLayer{}
+	for _, p := range st.Layers {
+		pts := make([]render2d.Point, 0, len(p))
+		for _, v := range p {
+			pts = append(pts, render2d.Point{X: v.X, Y: v.Y})
+		}
+		layers = append(layers, render2d.FoldLayer{Points: pts})
+	}
+	return layers
+}
+
+func (c *controller) draw() {
+	stream := render2d.Stream{}
+	switch c.stage {
+	case "design":
+		sheet := c.sheet()
+		creases := make([]render2d.Crease, 0, len(c.design.Creases))
+		for _, cr := range c.design.Creases {
+			creases = append(creases, render2d.Crease{
+				A:    render2d.Point{X: cr.A[0] * sheet.Width, Y: cr.A[1] * sheet.Height},
+				B:    render2d.Point{X: cr.B[0] * sheet.Width, Y: cr.B[1] * sheet.Height},
+				Kind: cr.Kind,
+			})
+		}
+		built, err := render2d.BuildFoldCommands(render2d.FoldInput{
+			Sheet:   render2d.Sheet{Width: sheet.Width, Height: sheet.Height},
+			Creases: creases, ViewMode: "cp", Step: len(creases), Total: len(creases), Progress: 1,
+		})
+		if err == nil {
+			stream = built
+		}
+	case "fold":
+		st, err := c.currentFoldState()
+		if err == nil {
+			built, e := render2d.BuildFoldCommands(render2d.FoldInput{
+				Sheet:  render2d.Sheet{Width: c.sheet().Width, Height: c.sheet().Height},
+				Layers: c.layersOf(st), Step: c.step, Total: c.step, Progress: 1,
+			})
+			if e == nil {
+				stream = built
+			}
+		}
+	case "flight":
+		elapsed := c.flightElapsed
+		if c.done {
+			elapsed = c.flight.Duration
+		}
+		path, finished := elapsedOf(c.flight, elapsed)
+		samples := make([]render2d.FlightSample, 0, len(path.Samples))
+		for _, s := range path.Samples {
+			samples = append(samples, render2d.FlightSample{T: s.T, X: s.X, Y: s.Y, Z: s.Z, Psi: s.Psi, Pitch: s.Pitch})
+		}
+		actual := &render2d.FlightPath{Samples: samples, Landed: finished, Distance: path.Distance}
+		built, err := render2d.BuildFlightCommands(render2d.FlightInput{
+			Preview: render2d.FlightPath{}, Actual: actual, Elapsed: elapsed,
+			Launch: &render2d.Launch{Speed: c.speed, Wind: c.wind, Crosswind: c.cross, Angle: c.angle},
+			Lang:   c.lang,
+		})
+		if err == nil {
+			stream = built
+		}
+	default:
+		c.bridge.DrawFrame(0)
+		c.present()
+		return
+	}
+	if len(stream.Commands()) > 0 {
+		_ = c.bridge.RenderCommands(stream.Commands())
+	}
+	c.present()
+}
+
+// present mirrors the hidden render canvas onto the visible #fold canvas, so
+// the fold/flight canvas is available to e2e and to pointer hit-testing.
+func (c *controller) present() {
+	safe(func() js.Value {
+		doc := c.bridge.Document()
+		src := doc.Call("getElementById", "frame")
+		dst := doc.Call("getElementById", "fold")
+		if !src.Truthy() || !dst.Truthy() {
+			return js.Undefined()
+		}
+		ctx := dst.Call("getContext", "2d")
+		ctx.Call("clearRect", 0, 0, 960, 600)
+		ctx.Call("drawImage", src, 0, 0)
+		return js.Undefined()
+	})
+}
+
+func elapsedOf(flight aero.Flight, elapsed float64) (aero.Flight, bool) {
+	limited := aero.Flight{Samples: []model.Sample{}, Landed: false, Distance: 0, Duration: elapsed, Height: 0}
+	for _, s := range flight.Samples {
+		if s.T > elapsed {
+			break
+		}
+		limited.Samples = append(limited.Samples, s)
+	}
+	if elapsed >= flight.Duration {
+		limited.Landed, limited.Distance, limited.Height = flight.Landed, flight.Distance, flight.Height
+		return limited, true
+	}
+	if len(limited.Samples) > 0 {
+		last := limited.Samples[len(limited.Samples)-1]
+		limited.Distance, limited.Height = last.X, last.Y
+	}
+	return limited, false
+}
+
+func (c *controller) onCanvasClick(e js.Value, canvas js.Value) {
+	if c.stage != "design" {
+		return
+	}
+	rect, ok := safe(func() js.Value { return canvas.Call("getBoundingClientRect") })
+	if !ok {
+		return
+	}
+	clientX := e.Get("clientX").Float()
+	clientY := e.Get("clientY").Float()
+	width := rect.Get("width").Float()
+	height := rect.Get("height").Float()
+	if width <= 0 || height <= 0 {
+		return
+	}
+	x := (clientX - rect.Get("left").Float()) * 960 / width
+	y := (clientY - rect.Get("top").Float()) * 600 / height
+	sheet := c.sheet()
+	scale, ox, oy := render2d.FoldViewport(render2d.Sheet{Width: sheet.Width, Height: sheet.Height})
+	sx, sy := (x-ox)/scale, (y-oy)/scale
+	if sx < -1e-6 || sy < -1e-6 || sx > sheet.Width+1e-6 || sy > sheet.Height+1e-6 ||
+		math.IsNaN(sx) || math.IsNaN(sy) {
+		c.designNotice = c.text("折痕端点必须在纸面范围内", "Crease endpoints must lie on the sheet")
+		c.designFirst = nil
+		c.render()
+		return
+	}
+	if c.designSnap {
+		radius := 14 / scale
+		if math.Abs(sx-sheet.Width/2) <= radius {
+			sx = sheet.Width / 2
+		}
+		if math.Abs(sy-sheet.Height/2) <= radius {
+			sy = sheet.Height / 2
+		}
+		sx = math.Round(sx/0.01) * 0.01
+		sy = math.Round(sy/0.01) * 0.01
+	}
+	p := [2]float64{sx / sheet.Width, sy / sheet.Height}
+	if c.designFirst == nil {
+		first := p
+		c.designFirst = &first
+		c.render()
+		return
+	}
+	a := *c.designFirst
+	c.designFirst = nil
+	if math.Hypot((a[0]-p[0])*sheet.Width, (a[1]-p[1])*sheet.Height) < 1e-4 {
+		c.designNotice = c.t("折痕两端不能重合")
+		c.render()
+		return
+	}
+	c.design.Creases = append(c.design.Creases, share.Crease{
+		A: a, B: p, Kind: "valley", Layer: "all",
+	})
+	c.saveDesign()
+	c.designNotice = ""
+	c.render()
+}
+
+func (c *controller) guideCrease(kind string) {
+	var a, b [2]float64
+	switch kind {
+	case "horizontal":
+		a, b = [2]float64{0, 0.5}, [2]float64{1, 0.5}
+	default:
+		a, b = [2]float64{0.5, 0}, [2]float64{0.5, 1}
+	}
+	c.design.Creases = append(c.design.Creases, share.Crease{A: a, B: b, Kind: "valley", Layer: "all"})
+	c.designFirst = nil
+	c.designNotice = ""
+	c.saveDesign()
+	c.render()
+}
+
+func (c *controller) saveDesign() {
+	b, err := share.EncodeDesign(c.design)
+	if err != nil {
+		return
+	}
+	c.storageSet("foldfly-design-v1", b)
+	c.loadAchievements()
+}
+
+func (c *controller) shareDesign() {
+	b, err := share.EncodeDesign(c.design)
+	if err != nil {
+		return
+	}
+	safe(func() js.Value {
+		js.Global().Get("location").Set("hash", b)
+		return js.Undefined()
+	})
+	c.render()
+}
+
+func (c *controller) designFly() {
+	steps := designSteps(c.design)
+	st, err := fold.Replay(c.sheet(), len(steps), steps)
+	if err != nil {
+		c.designNotice = c.meta(game.NewMeta(err.Error(), nil), "该折痕无法折叠")
+		c.render()
+		return
+	}
+	a, err := aero.Extract(st, float64(c.gsm))
+	if err != nil {
+		c.designNotice = c.t("纸张/克重/材质配置无效")
+		c.render()
+		return
+	}
+	flight, err := aero.Simulate(a, model.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind})
+	if err != nil {
+		c.designNotice = c.t("无效的投掷参数")
+		c.render()
+		return
+	}
+	c.flight, c.flightElapsed, c.last = flight, 0, 0
+	c.done, c.paused = false, false
+	c.stage = "flight"
+	c.designNotice = ""
+	c.render()
+}

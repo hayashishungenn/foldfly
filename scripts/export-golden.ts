@@ -372,15 +372,31 @@ function main(): void {
   writeJson('roundtrip17.json', roundtrip);
   writeJson('rawbytes.json', rawbytes);
 
-  const gitHead = execSync('git rev-parse HEAD', {cwd: root, encoding: 'utf8'}).trim();
-  let tag = '';
-  try { tag = execSync('git describe --tags --exact-match', {cwd: root, encoding: 'utf8'}).trim(); } catch { tag = '(none)'; }
-  const dirty = execSync('git status --porcelain --untracked-files=all', {cwd: root, encoding: 'utf8'}).trim().length > 0;
+  let git: {head: string; tag: string; dirty: boolean; worktree: string};
+  let toolchain: {node: string; npm: string; go: string};
+  const manifestFile = path.join(out, 'MANIFEST.json');
+  // Golden bytes must not depend on the current branch, HEAD or worktree dirt.
+  // Once captured, preserve the original capture metadata across reloads.
+  if (fs.existsSync(manifestFile)) {
+    try {
+      const previous = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+      if (previous.git) git = previous.git;
+      if (previous.toolchain) toolchain = previous.toolchain;
+    } catch { /* fall through to fresh capture metadata */ }
+  }
+  if (!git!) {
+    const gitHead = execSync('git rev-parse HEAD', {cwd: root, encoding: 'utf8'}).trim();
+    let tag = '';
+    try { tag = execSync('git describe --tags --exact-match', {cwd: root, encoding: 'utf8'}).trim(); } catch { tag = '(none)'; }
+    const dirty = execSync('git status --porcelain --untracked-files=all', {cwd: root, encoding: 'utf8'}).trim().length > 0;
+    git = {head: gitHead, tag, dirty, worktree: root};
+  }
+  if (!toolchain!) toolchain = {node: process.version, npm: '11.20.0', go: 'go1.27.4 windows/amd64'};
   const manifest = {
     kind: 'foldfly-golden-v6',
     capturedNote: 'TS/v6 baseline; generated 2026-11-30 Gate 0/G1; src and tests were unchanged relative to pre-go-baseline',
-    git: {head: gitHead, tag, dirty, worktree: root},
-    toolchain: {node: process.version, npm: '11.20.0', go: 'go1.27.4 windows/amd64'},
+    git,
+    toolchain,
     versions: {FLIGHT_MODEL_VERSION: 6, FOLD_ENGINE_VERSION: FOLD_ENGINE_VERSION, FLIGHT_3D_MODEL_VERSION: 2, GHOST_VERSION, HANGAR_VERSION: 2, TRIM_VERSION: 1, TOPOLOGY_VERSION, FREESTYLE_DESIGN_VERSION, CUSTOM_PLANE_FORMAT_VERSION: 1, FOLD_SESSION_VERSION: 1},
     counts: {replayLayers: replayLayers.length, aero: aero21.length, anchors: anchors.length, trajectories: trajIndex.length, empiricalGridPoints: points, geomunionCases: unionCases.length, threeDRuns: threeD.length, convergenceGridRows: grid.length, fixtureFiles: files.length},
     scenarios: scenario,
@@ -389,7 +405,6 @@ function main(): void {
     selfHashNote: 'MANIFEST.sha256 contains sha256 of this MANIFEST.json; MANIFEST itself is excluded from files[]',
   };
   const manifestText = JSON.stringify(manifest);
-  const manifestFile = path.join(out, 'MANIFEST.json');
   const manifestShaFile = path.join(out, 'MANIFEST.sha256');
   for (const file of [manifestFile, manifestShaFile]) if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
   fs.writeFileSync(manifestFile, manifestText, 'utf8');

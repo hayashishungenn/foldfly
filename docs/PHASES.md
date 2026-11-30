@@ -5,6 +5,8 @@
 
 > **全量 Go 重写(2026-11-30 确认)**:政策目标栈已改为 Go 1.27.4 + wasm,代码仍为 TS/v6 基线直至 `go-cutover`;路线与 G0–G12 阶段见 [GO-REWRITE-PLAN.md](GO-REWRITE-PLAN.md)。本文档全部 Phase 01–12 定义与交付记录、以及文末新指令 Phase 07/08 段,均为 TS 基线的历史事实,不再作为新门禁;迁移期 `npm test` / `npm run e2e` / `npm run calibrate` 仍为 v6 基线门禁。G0b 只改政策不改代码常量,Go 侧版本常量在 G8 翻转、对外可见键在 G11 运行时切换时原子翻转;旧 v6 成绩/分享/幽灵/机库/草稿只读归档。锚点 target 与区间不得因重写放宽,更不得重新拟合。
 
+> **已迁移模块路径对照（G10/G11/G12）**：`src/fold/{engine,geometry,geometry3d,topology}.ts` → `internal/fold/*.go`（机型折序 → `data/planes/*.steps.json` + `internal/fold/planes.go`）；`src/aero/*.ts` → `internal/aero/*.go`（并集 → `internal/geomunion`，3D → `internal/aero/flight3d`，校准 → `cmd/tools/calibrate`）；`src/paper/*.ts` → `internal/paper/*.go` + `internal/paperdata`；`src/game/*.ts` → `internal/game/*/*.go`；`src/i18n/*.ts` → `data/i18n/*.json` + `internal/i18n`；`src/ui/*.ts` → `internal/ui` + `internal/theme`；`src/render/*.ts` → `internal/render2d`（Three.js 走 `cmd/foldfly/web/three-bridge.js` 薄桥）；`src/audio/sound.ts` → `internal/audio`；`src/main.ts` → `internal/app` + `cmd/foldflyapp`。`polar.ts`/`diagnostics.ts`/`freestyle.ts`/`snap.ts`/`flight-check.ts`/`history-io.ts`/`animate.ts` 与设计台 UI 尚未迁移，保留 TS 基线路径。下文正文的阶段定义与行号为 TS 基线历史记录，按 GO-PARITY.md §5 在 G12 收口，不按 Go 行号重写。
+
 **编号说明（2026-11-30）**：本文件 Phase 01–09 为 2026-11-26 旧路线编号，其中旧 Phase 07 即精准着陆赛、旧 Phase 08 生涯、旧 Phase 09 成就，均已交付；2026-11-27 起的新指令阶段另有 Phase 02–06（`4d1719e` → `6006854`）。下一条指令阶段统一称「**新指令 Phase 07 收口**」，与旧编号并行记录在文末，此后不再混用两套 Phase 编号。
 
 ## 一、总指令目标 → 阶段映射

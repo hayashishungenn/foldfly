@@ -1,5 +1,7 @@
 # 自由折纸、飞机设计与个人机库(Phase 06)
 
+> 路径口径：已迁移模块使用 Go 路径；设计台/折痕吸附/试飞检查等尚未迁移的部分保留 TS 基线路径。e2e 仍为 Playwright TS 驱动。历史成绩、target 与区间不随路径改写变动。
+
 ## 1. 本轮交付边界
 
 Phase 06 的纯逻辑层(折痕吸附/约束、试飞结构检查、版本化自定义机型、机库与版本历史)已在新 Phase 07 / G3 接线到生产 UI:
@@ -8,24 +10,24 @@ Phase 06 的纯逻辑层(折痕吸附/约束、试飞结构检查、版本化自
 - 选纸阶段用 `makeInstance` + `checkFoldCompatibility` 预检纸张与机型的兼容性,不兼容时退回选纸并显示原因。
 - 个人机库从设计台入口打开:保存/新增版本、搜索、载入、收藏、删除、JSON 导入导出、事实版本对比与隔离区提示。
 
-`src/ui/workshop.ts` 中折纸草稿与教学工作台的既有改动未被覆盖。
+`src/ui/workshop.ts` 中折纸草稿与教学工作台的既有改动未被覆盖(设计台 UI 尚未迁移;草稿解析已由 `internal/game/draft/draft.go` 承接)。
 
 ## 2. 纸张初始化与工作台(6.1–6.3,约束层)
 
 - 纸张规格/材料/克重三层模型已在 Phase 04 建立;`makeInstance`/`customInstance` 可用于自由折工坊的初始化,材料不破坏初始几何(材料只影响物理参数)。
 - 视图变换只改变观察方式,不改变折叠工程:本轮 `snapPoint` 明确把视图缩放归一化为吸附半径,几何坐标始终保持纸面米制。
-- 二维/三维共享同一折叠工程:Phase 03 的 `traceTopology`/`foldedGeometry3D` 提供统一几何来源。
+- 二维/三维共享同一折叠工程:Phase 03 的 `internal/fold/topology.go`(`TraceTopology`)与 `internal/fold/geometry3d.go` 提供统一几何来源。
 
 ## 3. 折痕绘制与吸附(6.4–6.5)
 
-`src/fold/snap.ts`:
+`src/fold/snap.ts`(尚未迁移,保留 TS 基线路径):
 - `validateDrawCrease` 区分有限线段(用户绘制)与正式折痕轴(引擎折线),零长度/越界/非有限折痕明确拒绝,不进入正式历史。
 - `guidedCrease` 提供水平/垂直/中线/对角引导线,端点均保证落在纸面。
 - `snapPoint` 目标:顶点 > 边中点 > 边 > 折痕交点 > 现有折痕 > 中心 > 对称轴 > 网格;可开关、可指定 `prefer` 覆盖优先级;吸附半径 = 像素半径 / 视图缩放。无候选时原样返回输入,不修改几何。
 
 ## 4. 非法操作与试飞前检查(6.10, 6.13)
 
-`src/fold/flight-check.ts` 将结果分为三类:
+`src/fold/flight-check.ts`(尚未迁移,保留 TS 基线路径)将结果分为三类:
 - **block(不可计算)**:克重无效、材料面积不守恒、质量/重心/惯量/气动面积无效、复杂度超限;
 - **caution(可算但性能差)**:静稳定余量为负(不稳定飞机仍允许试飞)、展弦比过低、翼载荷过高;
 - **ok**:无问题。
@@ -34,15 +36,15 @@ Phase 06 的纯逻辑层(折痕吸附/约束、试飞结构检查、版本化自
 
 ## 5. 自定义机型与机库(6.16–6.19)
 
-- `src/game/custom-plane.ts`:版本化格式(v1)包含 ID/名称/描述/来源/时间/纸配置/材料/折序/折痕质量/调校/预览/几何版本/格式版本;每次修改**新增版本快照**而不覆盖历史;成绩引用绑定版本 ID。已知旧引擎版本导入时迁移并写 `migratedFrom` 提示重新校核,未知版本拒绝;版本裁剪前把被裁版本的成绩引用写入墓碑。
+- `internal/game/customplane/customplane.go`:版本化格式(v1)包含 ID/名称/描述/来源/时间/纸配置/材料/折序/折痕质量/调校/预览/几何版本/格式版本;每次修改**新增版本快照**而不覆盖历史;成绩引用绑定版本 ID。已知旧引擎版本导入时迁移并写 `migratedFrom` 提示重新校核,未知版本拒绝;版本裁剪前把被裁版本的成绩引用写入墓碑。
 - `importPlane` 只做 JSON 结构校验(文件 ≤200 KB、版本、纸张/材质/折痕/调校/数值范围),不执行任何脚本或表达式;外部文本由 UI 层 `escapeHtml` 显示。
-- `src/game/hangar.ts`:v2 信封存档(`foldfly-hangar-v2`)保留 v1 裸数组兼容读取;本地机库 CRUD、搜索、分类(original/derived/favorite/recent)、排序、收藏、版本对比与历史成绩引用隔离;非法条目进入隔离区并保留原文,不再静默丢弃或覆盖。版本号由 `geometryVersion` 与保留版本数反推,不依赖数组下标。
+- `internal/game/hangar/hangar.go`:v2 信封存档(`foldfly-hangar-v2`)保留 v1 裸数组兼容读取;本地机库 CRUD、搜索、分类(original/derived/favorite/recent)、排序、收藏、版本对比与历史成绩引用隔离;非法条目进入隔离区并保留原文,不再静默丢弃或覆盖。版本号由 `geometryVersion` 与保留版本数反推,不依赖数组下标。
 - UI 文件全部使用 `escapeHtml` 渲染外部名称/描述/隔离存档;机库卡片、详情、JSON 文本框仅使用 `docs/DESIGN.md` 的色板与字体 token。
 
 ## 6. 测试
 
-- `tests/custom-plane.test.ts`:格式字段、导入导出往返、拒绝非法折痕/材质/调校、拒绝未知版本与超大文件、旧引擎版本迁移标记、版本新增与墓碑成绩隔离、机库检索/排序/删除、v1 兼容与隔离区、版本对比。
-- `tests/snap-and-check.test.ts`:有限折痕约束、引导折痕、顶点/中心/对称轴吸附、开关与视图缩放、偏好覆盖、试飞检查三分类。
+- `tests/custom-plane.test.ts` 为 TS 基线测试记录;Go 侧对应 `internal/game/customplane/customplane_test.go` 与 `internal/game/hangar/hangar_test.go`:格式字段、导入导出往返、拒绝非法折痕/材质/调校、拒绝未知版本与超大文件、旧引擎版本迁移标记、版本新增与墓碑成绩隔离、机库检索/排序/删除、v1 兼容与隔离区、版本对比。
+- `tests/snap-and-check.test.ts`(TS 基线;吸附/试飞检查的 Go 测试待迁移):有限折痕约束、引导折痕、顶点/中心/对称轴吸附、开关与视图缩放、偏好覆盖、试飞检查三分类。
 - `e2e/smoke.spec.ts` 路径13/14:吸附折痕可试飞、纸外折痕被明确拒绝;路径15:机库保存→刷新→载入→试飞→导出/导入往返,恶意名称只作为文本渲染。
 
 全量 `npm test`(55 文件 / 517 用例)、`npm run build`、`npm run calibrate`、`npm run e2e`(17 条)在新 Phase 07 / G3 收口时全部通过。

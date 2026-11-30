@@ -1,0 +1,453 @@
+//go:build js && wasm
+
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"syscall/js"
+	"time"
+
+	"foldfly/internal/aero"
+	"foldfly/internal/fold"
+	"foldfly/internal/game"
+	"foldfly/internal/game/achievements"
+	"foldfly/internal/game/career"
+	"foldfly/internal/game/competition"
+	"foldfly/internal/game/ghost"
+	"foldfly/internal/game/share"
+	"foldfly/internal/game/winds"
+	"foldfly/internal/i18n"
+	"foldfly/internal/model"
+	"foldfly/internal/ui"
+)
+
+func toGameFlight(f aero.Flight, drift float64) game.Flight {
+	samples := make([]game.Sample, 0, len(f.Samples))
+	for _, s := range f.Samples {
+		z, psi, phi := s.Z, s.Psi, s.Phi
+		vx, vy, vz := s.VX, s.VY, s.VZ
+		samples = append(samples, game.Sample{
+			T: s.T, X: s.X, Y: s.Y, Pitch: s.Pitch,
+			Z: &z, Psi: &psi, Phi: &phi, VX: &vx, VY: &vy, VZ: &vz,
+		})
+	}
+	return game.Flight{
+		Distance: f.Distance, Duration: f.Duration, Height: f.Height,
+		Landed: f.Landed, Drift: drift, Samples: samples,
+	}
+}
+
+func (c *controller) simulate(throw game.Throw) (aero.Flight, game.Flight, error) {
+	st, err := c.currentFoldState()
+	if err != nil {
+		return aero.Flight{}, game.Flight{}, err
+	}
+	a, err := aero.Extract(st, float64(c.gsm))
+	if err != nil {
+		return aero.Flight{}, game.Flight{}, err
+	}
+	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind})
+	if err != nil {
+		return aero.Flight{}, game.Flight{}, err
+	}
+	// Crosswind is an environmental drift channel; it never rescales the
+	// geometry-derived aerodynamic coefficients.
+	drift := throw.Crosswind * flight.Duration * 0.25
+	return flight, toGameFlight(flight, drift), nil
+}
+
+func (c *controller) throw() {
+	throw := game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}
+	if c.comp != nil {
+		if turn := competition.CurrentTurn(*c.comp); turn != nil {
+			throw.Wind, throw.Crosswind = turn.Wind, turn.Crosswind
+			c.wind, c.cross = throw.Wind, throw.Crosswind
+		}
+	}
+	flight, _, err := c.simulate(throw)
+	if err != nil {
+		c.notice = c.text("无效的投掷参数", "Invalid throw parameters")
+		c.render()
+		return
+	}
+	c.flight = flight
+	c.flightElapsed, c.last = 0, 0
+	c.done, c.paused = false, false
+	c.stage = "flight"
+	c.render()
+}
+
+func (c *controller) onLanding() {
+	drift := c.cross * c.flight.Duration * 0.25
+	result := toGameFlight(c.flight, drift)
+	cat, err := game.LoadCatalog()
+	if err == nil && c.comp == nil && c.activeChallenge == "" {
+		signature := ""
+		if p, ok := cat.Plane(c.plane); ok {
+			signature = p.Signature
+		}
+		if signature != "" {
+			for _, mode := range []ghost.Mode{ghost.ModeDistance, ghost.ModeDuration} {
+				key := ghost.CurrentKey(c.plane, mode, signature)
+				_, raw, _, found := ghost.Lookup(c.storageGet, c.plane, mode, signature)
+				var current *game.Flight
+				if found {
+					current, _ = ghost.DecodeGhost(raw, mode)
+				}
+				if best := ghost.BestFlight(mode, current, &result); best != nil && (current == nil || best == current) {
+					c.storageSet(key, ghost.EncodeGhost(mode, *best))
+				} else if best != nil {
+					c.storageSet(key, ghost.EncodeGhost(mode, *best))
+				}
+			}
+		}
+	}
+	if c.activeChallenge != "" {
+		c.completeChallenge(result)
+	}
+	if c.comp != nil {
+		c.recordCompetitionThrow(result)
+	}
+	c.loadGhosts()
+	c.loadAchievements()
+}
+
+func (c *controller) completeChallenge(result game.Flight) {
+	ch, ok := career.ByID(c.activeChallenge)
+	if !ok {
+		return
+	}
+	score := result.Distance
+	unit := "m"
+	if ch.Event == competition.EventDuration {
+		score, unit = result.Duration, "s"
+	} else if ch.Event == competition.EventAccuracy {
+		target := 14.0
+		if ch.TargetLine != nil {
+			target = *ch.TargetLine
+		}
+		score, unit = accuracyMiss(result, target), "m"
+	}
+	if career.IsMet(ch, result.Landed, score) {
+		state, changed := career.Complete(c.careerState, ch, score, time.Now().UTC().Format(time.RFC3339))
+		if changed {
+			c.careerState = state
+			if b, err := career.Encode(state); err == nil {
+				c.storageSet(career.StorageKey, string(b))
+			}
+		}
+	}
+	goal := c.meta(career.GoalMeta(ch), "")
+	c.challengeResult = i18n.Translate(c.lang, "关卡完成!本次 {score}{unit}{accuracy},目标 {goal} · 已写入生涯进度,回生涯页继续下一关", i18n.Vars{
+		"score": fmt.Sprintf("%.2f", score), "unit": unit, "accuracy": "", "goal": goal,
+	})
+	c.setText("#challenge-result", c.challengeResult)
+}
+
+func accuracyMiss(f game.Flight, target float64) float64 {
+	x2 := f.Distance*f.Distance - f.Drift*f.Drift
+	x := 0.0
+	if x2 > 0 {
+		x = sqrt(x2)
+	}
+	diff := x - target
+	if diff < 0 {
+		return -diff
+	}
+	return diff
+}
+
+func sqrt(v float64) float64 {
+	if v <= 0 {
+		return 0
+	}
+	lo, hi := 0.0, v
+	for i := 0; i < 60; i++ {
+		mid := (lo + hi) / 2
+		if mid*mid > v {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	return lo
+}
+
+func (c *controller) recordCompetitionThrow(result game.Flight) {
+	next := competition.RecordThrow(*c.comp, game.Throw{
+		Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross,
+	}, result)
+	if next.Reason != nil {
+		c.notice = c.meta(next.Reason, "")
+		return
+	}
+	c.comp = &next.Match
+	if next.Record.Score != nil {
+		c.updatePB(next.Record)
+	}
+}
+
+func (c *controller) updatePB(record competition.ThrowRecord) {
+	if record.Score == nil {
+		return
+	}
+	key := competition.PbKey(c.comp.Event, game.CurrentTags())
+	_, raw, _, found := competition.LookupPb(c.storageGet, c.comp.Event)
+	var best *competition.PersonalBest
+	if found {
+		best, _ = competition.DecodePb(raw, c.comp.Event)
+	}
+	better := best == nil
+	if best != nil {
+		better = competition.IsLowerBetter(c.comp.Event) && *record.Score < best.Score ||
+			!competition.IsLowerBetter(c.comp.Event) && *record.Score > best.Score
+	}
+	if !better {
+		return
+	}
+	pb := competition.PersonalBest{
+		Event: c.comp.Event, Score: *record.Score, Plane: record.Plane,
+		PlayerName: c.comp.Players[c.currentPlayerIndex()].Name,
+		Seed:       c.comp.Seed, ModelVersion: game.CurrentFlightModelVersion,
+		RecordedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if encoded, err := competition.EncodePb(pb); err == nil {
+		c.storageSet(key, encoded)
+	}
+}
+
+func (c *controller) currentPlayerIndex() int {
+	if c.comp == nil {
+		return 0
+	}
+	return c.comp.CurrentPlayerIndex
+}
+
+func (c *controller) loadCareer() {
+	raw := c.storageGet(career.StorageKey)
+	state, info := career.Decode(raw)
+	if state != nil && (info == nil || info.Archive.Comparable) {
+		c.careerState = *state
+	} else {
+		c.careerState = career.CreateState()
+	}
+	if raw != "" && info != nil && info.Reason != nil && !info.Archive.Comparable {
+		c.notice = c.meta(info.Reason, game.NoticeLegacyCareer)
+	}
+}
+
+func (c *controller) loadGhosts() {
+	c.ghosts = map[string]*game.Flight{}
+	cat, err := game.LoadCatalog()
+	if err != nil {
+		return
+	}
+	index, indexErr := fold.LoadPlaneIndex()
+	if indexErr != nil {
+		return
+	}
+	for _, plane := range index.PlaneIDs {
+		for _, mode := range []ghost.Mode{ghost.ModeDistance, ghost.ModeDuration} {
+			p, ok := cat.Plane(plane)
+			if !ok {
+				continue
+			}
+			_, raw, _, found := ghost.Lookup(c.storageGet, plane, mode, p.Signature)
+			if !found {
+				continue
+			}
+			flight, info := ghost.DecodeGhost(raw, mode)
+			if flight != nil && info != nil && info.Archive.Readable {
+				c.ghosts[plane+"/"+string(mode)] = flight
+			}
+		}
+	}
+}
+
+func (c *controller) loadAchievements() {
+	ctx := achievements.AchievementContext{
+		Ghosts: map[string]achievements.GhostSummary{}, CompetitionPbs: map[competition.Event]achievements.PBSummary{},
+		Career: &c.careerState, HasDesign: c.storageGet("foldfly-design-v1") != "",
+	}
+	for key, f := range c.ghosts {
+		parts := strings.Split(key, "/")
+		if len(parts) != 2 {
+			continue
+		}
+		summary := ctx.Ghosts[parts[0]]
+		if parts[1] == string(ghost.ModeDistance) {
+			v := f.Distance
+			if summary.Distance == nil || v > *summary.Distance {
+				summary.Distance = &v
+			}
+		} else {
+			v := f.Duration
+			if summary.Duration == nil || v > *summary.Duration {
+				summary.Duration = &v
+			}
+		}
+		ctx.Ghosts[parts[0]] = summary
+	}
+	for _, event := range []competition.Event{competition.EventDistance, competition.EventDuration, competition.EventAccuracy} {
+		_, raw, _, found := competition.LookupPb(c.storageGet, event)
+		if !found {
+			continue
+		}
+		pb, info := competition.DecodePb(raw, event)
+		if pb != nil && info != nil && info.Archive.Comparable {
+			ctx.CompetitionPbs[event] = achievements.PBSummary{Score: pb.Score, PlayerName: pb.PlayerName}
+		}
+	}
+	c.achievements = achievements.Evaluate(ctx)
+}
+
+func (c *controller) startChallenge(id string) {
+	ch, ok := career.ByID(id)
+	if !ok || !career.IsUnlocked(c.careerState, id) {
+		return
+	}
+	c.activeChallenge = id
+	c.plane, c.paper, c.gsm, c.grade = ch.Plane, ch.Paper, ch.Gsm, "copy"
+	if ch.Grade != nil {
+		c.grade = *ch.Grade
+	}
+	if ch.Angle != nil {
+		c.angle = *ch.Angle
+	}
+	if ch.Speed != nil {
+		c.speed = *ch.Speed
+	}
+	c.wind, c.cross = ch.Wind, ch.Crosswind
+	c.challengeResult = ""
+	c.saveConfig()
+	c.gotoFold()
+	c.stage = "flight"
+	c.render()
+}
+
+func (c *controller) startCompetition() {
+	players := make([]competition.Player, 0, c.compPlayers)
+	for i := 0; i < c.compPlayers; i++ {
+		name := c.compNames[i]
+		if name == "" {
+			name = c.text("选手 "+strconv.Itoa(i+1), "Player "+strconv.Itoa(i+1))
+		}
+		players = append(players, competition.Player{ID: fmt.Sprintf("p%d", i+1), Name: name, Plane: c.plane})
+	}
+	grade := c.compGrade
+	match, reason := competition.CreateMatch(competition.Config{
+		Event: c.compEvent, Paper: "a4", Gsm: float64(c.gsm), Grade: &grade,
+		Seed: c.compSeed, Players: players, Rounds: 3,
+	})
+	if reason != nil {
+		c.notice = c.meta(reason, "")
+		c.render()
+		return
+	}
+	c.comp = &match
+	c.activeChallenge = ""
+	c.stage = "flight"
+	c.applyTurn()
+	c.render()
+}
+
+func (c *controller) applyTurn() {
+	if c.comp == nil {
+		return
+	}
+	if turn := competition.CurrentTurn(*c.comp); turn != nil {
+		c.wind, c.cross = turn.Wind, turn.Crosswind
+	}
+}
+
+func (c *controller) nextTurn() {
+	if c.comp == nil {
+		return
+	}
+	if c.comp.Status == competition.StatusFinished {
+		c.stage = "standings"
+		c.render()
+		return
+	}
+	c.applyTurn()
+	c.render()
+}
+
+func (c *controller) abortCompetition() {
+	if c.comp == nil {
+		return
+	}
+	c.comp = nil
+	c.stage = "comp-setup"
+	c.render()
+}
+
+func (c *controller) renderCompSetup() {
+	var b strings.Builder
+	for i := 0; i < c.compPlayers; i++ {
+		name := ""
+		if i < len(c.compNames) {
+			name = c.compNames[i]
+		}
+		b.WriteString(`<label>` + ui.EscapeHTML(c.t("选手")) + ` ` + strconv.Itoa(i+1) + ` <input data-comp-name="` + strconv.Itoa(i) + `" value="` + ui.EscapeAttr(name) + `"></label>`)
+	}
+	seedLabel := fmt.Sprintf("%s%d %s%+.1f", c.text("R1:", "R1:"), c.compSeed, c.text("±", "±"), windCross(c.compSeed))
+	b.WriteString(`<p class="comp-row"><span class="mono">` + ui.EscapeHTML(seedLabel) + `</span></p>`)
+	c.setHTML("#comp-players", b.String())
+	c.setText("#comp-setup-info", c.gradeName(c.compGrade))
+}
+
+func windCross(seed uint32) float64 {
+	rounds := winds.GenerateRoundWinds(seed, 1)
+	if len(rounds) == 0 {
+		return 0
+	}
+	return rounds[0].Cross
+}
+
+func (c *controller) renderStandings() {
+	if c.comp == nil {
+		return
+	}
+	result := competition.ComputeStandingsCurrent(*c.comp)
+	c.setText("#standings-info", c.gradeName(c.compGrade))
+	var b strings.Builder
+	for _, s := range result.Standings {
+		b.WriteString(`<tr><td>` + strconv.Itoa(s.Rank) + `</td><td>` + ui.EscapeHTML(s.Player.Name) + `</td><td>`)
+		if s.BestScore != nil {
+			b.WriteString(fmt.Sprintf("%.2f", *s.BestScore))
+		} else {
+			b.WriteString("—")
+		}
+		b.WriteString(`</td></tr>`)
+	}
+	c.setHTML(".standings-table tbody", b.String())
+}
+
+func (c *controller) shareFlight() {
+	cat, err := game.LoadCatalog()
+	if err != nil {
+		return
+	}
+	p, ok := cat.Plane(c.plane)
+	if !ok {
+		return
+	}
+	fe, fm := game.CurrentFoldEngineVersion, game.CurrentFlightModelVersion
+	hash, err := share.EncodeFlight(share.SharedFlight{
+		Version: 1, Plane: c.plane, Paper: c.paper, Gsm: float64(c.gsm),
+		Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: &c.cross,
+		Step: c.step, FoldSignature: p.Signature, FoldEngineVersion: &fe, ModelVersion: &fm,
+	})
+	if err != nil {
+		return
+	}
+	safe(func() js.Value {
+		js.Global().Get("location").Set("hash", hash)
+		return js.Undefined()
+	})
+	c.shared = true
+	c.render()
+}

@@ -1,6 +1,8 @@
 # 下一阶段任务书 — 新指令 Phase 08「运行时健壮性与状态收口」
 
 > 2026-11-30。基于对 `phase07-closeout` 工作区的四路并行深度审查（架构边界、健壮性、规范/硬编码、GitHub 标杆）与二次代码核对。任务书既是审查结论，也是下一迭代的执行清单；本文件写完后立即从 P0-1 开始落地。
+>
+> **路径口径（§5 归属 G10/G11 随 UI/游戏迁移改写）**：已迁移模块对应 `internal/fold`（引擎/几何/拓扑）、`internal/aero` + `internal/aero/flight3d` + `cmd/tools/calibrate`、`internal/paper` + `internal/paperdata`、`internal/game/*`、`internal/i18n` + `data/i18n`、`internal/ui`/`internal/theme`、`internal/render2d`、`internal/audio`、`internal/app` + `cmd/foldflyapp`；机型折序在 `data/planes/*.steps.json` + `internal/fold/planes.go`。`polar.ts`/`diagnostics.ts`/`freestyle.ts`/`snap.ts`/`flight-check.ts`/`history-io.ts`/`animate.ts` 与设计台 UI 尚未迁移，保留 TS 基线路径；下文各 R 项的具体行号是 TS/v6 基线历史证据，不按 Go 行号重写。历史成绩、target 与区间不因路径改写变动。
 
 ## 一、深度代码审查结论
 

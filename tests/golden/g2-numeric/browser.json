@@ -1,10 +1,10 @@
 {
-  "firstFrameAtMs": 77.29999999701977,
-  "sampledFrames": 146,
-  "elapsedMs": 1014.2999999970198,
-  "fps": 143.94163462528735,
-  "frameBudgetMs": 6.94726027395219,
-  "wasmBytes": 5008317,
+  "firstFrameAtMs": 104.5,
+  "sampledFrames": 302,
+  "elapsedMs": 1006,
+  "fps": 300.1988071570577,
+  "frameBudgetMs": 3.3311258278145695,
+  "wasmBytes": 5151297,
   "threeBytes": 658900,
   "threeProbe": {
     "available": true,

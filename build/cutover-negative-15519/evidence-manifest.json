@@ -1,0 +1,32 @@
+{
+  "schema": "foldfly-cutover-evidence/1",
+  "collectedAt": "2026-11-30T15:06:53.915Z",
+  "tag": "pre-go-baseline",
+  "commit": "9e14dde8bb4f04ffe308991ccc88cfc499292819",
+  "toolchain": {
+    "go": "go version go1.27.4 windows/amd64",
+    "node": "v26.13.1"
+  },
+  "files": [
+    {
+      "path": "v6-baseline.json",
+      "bytes": 453,
+      "sha256": "5ee5d6b8e88c92e376556cb05ba03c47a8f95de60fb30e8db09b02dccbcbf5bd"
+    },
+    {
+      "path": "v6-calibrate.txt",
+      "bytes": 4493,
+      "sha256": "71d8e79f23121f33accf863239c020e44a244527abf3f0243855742dd39f90dc"
+    },
+    {
+      "path": "v7-calibrate.txt",
+      "bytes": 528,
+      "sha256": "e521426d16e63c8a05e9430de04409a271b1ff20c78fdd10bacf2d94e1aef5b5"
+    },
+    {
+      "path": "e2e-30.json",
+      "bytes": 38032,
+      "sha256": "19586b84a76cd5d22b7e0d4ddd4c635db1fe9dba5eef3a42ce953e01e3f4f7ca"
+    }
+  ]
+}

@@ -112,6 +112,78 @@ func ClipBegin(points []Point) DrawCommand {
 
 func ClipEnd() DrawCommand { return DrawCommand{Op: OpClipEnd} }
 
+// AddRectOutline emits a rectangle outline using line commands; the minimal
+// bridge op set intentionally has no strokeRect.
+func AddRectOutline(s *Stream, x, y, w, h float64, color string, width float64, dash []float64) {
+	s.Add(Line(x, y, x+w, y, color, width, dash))
+	s.Add(Line(x+w, y, x+w, y+h, color, width, dash))
+	s.Add(Line(x+w, y+h, x, y+h, color, width, dash))
+	s.Add(Line(x, y+h, x, y, color, width, dash))
+}
+
+// AddArc emits an arc as short line segments. Arcs stay inside the tiny op
+// vocabulary (OpLine) so no bridge change is needed, and the segment count is
+// a pure function of the sweep angle.
+func AddArc(s *Stream, cx, cy, r, from, to float64, color string, width float64, dash []float64) {
+	if r <= 0 || from == to {
+		return
+	}
+	steps := int(math.Ceil(math.Abs(to-from) / 0.18))
+	if steps < 2 {
+		steps = 2
+	}
+	if steps > 48 {
+		steps = 48
+	}
+	prev := Point{X: cx + r*math.Cos(from), Y: cy + r*math.Sin(from)}
+	for i := 1; i <= steps; i++ {
+		a := from + (to-from)*float64(i)/float64(steps)
+		next := Point{X: cx + r*math.Cos(a), Y: cy + r*math.Sin(a)}
+		s.Add(Line(prev.X, prev.Y, next.X, next.Y, color, width, dash))
+		prev = next
+	}
+}
+
+// AddArrow emits a line with a triangular head, both using DESIGN tokens.
+func AddArrow(s *Stream, from, to Point, color string, width, head float64) {
+	s.Add(Line(from.X, from.Y, to.X, to.Y, color, width, nil))
+	dx, dy := to.X-from.X, to.Y-from.Y
+	length := math.Hypot(dx, dy)
+	if length == 0 || head <= 0 {
+		return
+	}
+	ux, uy := dx/length, dy/length
+	left := Point{X: to.X - head*ux + head*0.45*uy, Y: to.Y - head*uy - head*0.45*ux}
+	right := Point{X: to.X - head*ux - head*0.45*uy, Y: to.Y - head*uy + head*0.45*ux}
+	s.Add(Polygon([]Point{to, left, right}, color, color, 0, 0))
+}
+
+// ApproxTextWidth is a deterministic text metric for laying out pills without
+// consulting the DOM. CJK glyphs are treated as full-width; others as 0.62 em.
+func ApproxTextWidth(text string, size int) float64 {
+	width := 0.0
+	for _, r := range text {
+		if r >= 0x2e80 {
+			width += float64(size)
+		} else {
+			width += 0.62 * float64(size)
+		}
+	}
+	return width
+}
+
+// AddClipped wraps a clipped drawing block. The bridge implements ClipEnd as
+// restore(), so each clip consumes the Save emitted here.
+func AddClipped(s *Stream, points []Point, draw func(*Stream)) {
+	if len(points) < 3 {
+		return
+	}
+	s.Add(Save())
+	s.Add(ClipBegin(points))
+	draw(s)
+	s.Add(ClipEnd())
+}
+
 // Stream is an ordered sequence of commands. It owns its slice so callers
 // cannot mutate commands after validation.
 type Stream struct{ commands []DrawCommand }
@@ -138,6 +210,9 @@ func (s *Stream) Validate() error {
 		OpPolyline: true, OpPolygon: true, OpCircle: true, OpText: true,
 		OpClipBegin: true, OpClipEnd: true, OpSave: true, OpRestore: true, OpAlpha: true,
 	}
+	// ClipBegin does not push a canvas state itself; ClipEnd restores the
+	// matching Save. Tracking both stacks keeps emitted streams bridge-safe.
+	saveDepth, clipDepth := 0, 0
 	for i, c := range s.commands {
 		if !known[c.Op] {
 			return fmt.Errorf("command %d: unknown op %q", i, c.Op)
@@ -149,6 +224,28 @@ func (s *Stream) Validate() error {
 		}
 		if c.Shade < 0 || c.Shade > 0.24 {
 			return fmt.Errorf("command %d: shade %g out of range", i, c.Shade)
+		}
+		if c.Op == OpSave {
+			saveDepth++
+		}
+		if c.Op == OpRestore {
+			if saveDepth <= clipDepth {
+				return fmt.Errorf("command %d: restore without matching save", i)
+			}
+			saveDepth--
+		}
+		if c.Op == OpClipBegin {
+			if saveDepth <= clipDepth {
+				return fmt.Errorf("command %d: clipBegin without matching save", i)
+			}
+			clipDepth++
+		}
+		if c.Op == OpClipEnd {
+			if clipDepth == 0 {
+				return fmt.Errorf("command %d: clipEnd without matching clipBegin", i)
+			}
+			clipDepth--
+			saveDepth--
 		}
 		if c.Op == OpAlpha && (c.Alpha < 0 || c.Alpha > 1) {
 			return fmt.Errorf("command %d: alpha %g out of range", i, c.Alpha)
@@ -179,6 +276,12 @@ func (s *Stream) Validate() error {
 		if c.Op == OpText && (c.Font != FontHand && c.Font != FontMono) {
 			return fmt.Errorf("command %d: unknown font %q", i, c.Font)
 		}
+		if c.Op == OpText && c.Align != "" && c.Align != "left" && c.Align != "center" && c.Align != "right" {
+			return fmt.Errorf("command %d: unknown text alignment %q", i, c.Align)
+		}
+	}
+	if clipDepth != 0 || saveDepth != 0 {
+		return fmt.Errorf("unbalanced save/clip stack: save=%d clip=%d", saveDepth, clipDepth)
 	}
 	return nil
 }

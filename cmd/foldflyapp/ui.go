@@ -1,0 +1,680 @@
+//go:build js && wasm
+
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"syscall/js"
+
+	"foldfly/internal/game/achievements"
+	"foldfly/internal/game/career"
+	"foldfly/internal/game/competition"
+	"foldfly/internal/i18n"
+	"foldfly/internal/paperdata"
+	"foldfly/internal/ui"
+)
+
+func (c *controller) mount() {
+	var b strings.Builder
+	b.WriteString(`<nav class="progress-nav"><span data-stage-link="paper">` + ui.EscapeHTML(c.t("折纸")) + `</span><span data-stage-link="flight">` + ui.EscapeHTML(c.t("投掷")) + `</span>`)
+	b.WriteString(`<button id="lang-toggle" data-act="lang" aria-label="language">` + c.langLabel() + `</button>`)
+	b.WriteString(`<button id="sound-toggle" data-act="sound">` + ui.EscapeHTML(c.t("声音开启")) + `</button></nav>`)
+	b.WriteString(`<p id="app-notice" role="status"></p>`)
+
+	b.WriteString(`<section id="workshop"><h2 id="title">` + ui.EscapeHTML(c.t("从一张纸开始")) + `</h2>`)
+	b.WriteString(`<div class="config"><div id="weights">`)
+	for _, w := range paperdata.Weights {
+		b.WriteString(`<button data-weight="` + strconv.Itoa(w) + `">` + strconv.Itoa(w) + ` gsm</button>`)
+	}
+	b.WriteString(`</div><div id="papers">`)
+	for _, p := range paperdata.Papers {
+		b.WriteString(`<button data-paper="` + ui.EscapeAttr(p.ID) + `">` + ui.EscapeHTML(p.Name) + `</button>`)
+	}
+	b.WriteString(`</div><div id="planes">`)
+	for _, id := range []string{"dart", "suzanne", "mach5", "skyking", "nakamura", "zerofighter", "blackburn"} {
+		b.WriteString(`<button data-plane="` + ui.EscapeAttr(id) + `">` + ui.EscapeHTML(c.planeName(id)) + `</button>`)
+	}
+	b.WriteString(`</div></div>`)
+	b.WriteString(`<div class="blueprint-board"><strong>` + ui.EscapeHTML(c.planeName(c.plane)) + `</strong><span>` + ui.EscapeHTML(c.paperName()) + ` · ` + strconv.Itoa(c.gsm) + ` gsm</span>`)
+	st, err := c.currentFoldState()
+	if err == nil {
+		span := c.paperWidthMeters() * 100
+		if st.BodyAxisX != nil {
+			span = *st.BodyAxisX * 100
+		}
+		b.WriteString(`<span>` + ui.EscapeHTML(fmt.Sprintf("%.2f", span)) + ` cm</span>`)
+	}
+	b.WriteString(`</div>`)
+	b.WriteString(`<details id="plane-detail"><summary>` + ui.EscapeHTML(c.text("机型详情", "Plane details")) + `</summary><label>` + ui.EscapeHTML(c.text("纸张材质", "Paper grade")) + ` <select id="paper-grade">`)
+	for _, g := range []string{"copy", "news", "kraft"} {
+		b.WriteString(`<option value="` + g + `">` + ui.EscapeHTML(c.gradeName(g)) + `</option>`)
+	}
+	b.WriteString(`</select></label><table><tr><td>` + ui.EscapeHTML(c.planeName(c.plane)) + `</td><td>` + ui.EscapeHTML(c.paperName()) + `</td></tr></table></details>`)
+	b.WriteString(`<div class="actions"><button id="start" data-act="start">` + ui.EscapeHTML(c.t("开始折纸")+" →") + `</button>`)
+	b.WriteString(`<button id="design-start" data-act="design-start">` + ui.EscapeHTML(c.t("自由设计台")) + `</button>`)
+	b.WriteString(`<button id="career-start" data-act="career-start">` + ui.EscapeHTML(c.t("生涯模式")) + `</button>`)
+	b.WriteString(`<button id="archive-open" data-act="archive-open">` + ui.EscapeHTML(c.t("成就")) + `</button>`)
+	b.WriteString(`<button id="lang" data-act="lang">` + c.langLabel() + `</button></div>`)
+	b.WriteString(`<p id="shared-result" class="shared-result" hidden></p></section>`)
+
+	b.WriteString(`<section id="design" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("自由设计台")) + `</h2>`)
+	b.WriteString(`<p>` + ui.EscapeHTML(c.t("在画布上点两点定一道折痕")) + `</p><p id="design-msg"></p></div>`)
+	b.WriteString(`<div class="actions"><button id="design-guide-h" data-act="guide-h">` + ui.EscapeHTML(c.text("水平辅助线", "Horizontal guide")) + `</button>`)
+	b.WriteString(`<button id="design-guide-center" data-act="guide-center">` + ui.EscapeHTML(c.text("中线", "Centerline")) + `</button>`)
+	b.WriteString(`<button id="design-snap" data-act="snap"></button>`)
+	b.WriteString(`<button id="design-open" data-act="design-open">` + ui.EscapeHTML(c.text("返回设计", "Back to design")) + `</button>`)
+	b.WriteString(`<button id="design-hangar" data-act="hangar-open">` + ui.EscapeHTML(c.t("个人机库")) + `</button>`)
+	b.WriteString(`<button id="design-share" data-act="design-share">` + ui.EscapeHTML(c.t("分享这次配置")) + `</button>`)
+	b.WriteString(`<button id="design-fly" data-act="design-fly">` + ui.EscapeHTML(c.t("上场投掷")+" →") + `</button>`)
+	b.WriteString(`<button id="design-back" data-act="design-back">` + ui.EscapeHTML(c.t("返回设计台")) + `</button></div>`)
+	b.WriteString(`<div class="section-head"><p id="design-error"></p></div></section>`)
+
+	b.WriteString(`<section id="fold-stage" hidden><div class="fold-panel"><div class="section-head"><h2 id="fold-heading">` + ui.EscapeHTML(c.t("开始折纸")) + `</h2><p id="fold-step"></p></div>`)
+	b.WriteString(`<label>` + ui.EscapeHTML(c.text("折纸预览", "Fold preview")) + ` <input id="fold-preview" type="range" min="0" max="100" value="100"></label>`)
+	b.WriteString(`<div class="actions"><button id="back" data-act="fold-back">` + ui.EscapeHTML(c.text("撤销", "Undo")) + `</button>`)
+	b.WriteString(`<button id="redo" data-act="fold-redo">` + ui.EscapeHTML(c.text("重做", "Redo")) + `</button>`)
+	b.WriteString(`<button id="auto" data-act="fold-auto">` + ui.EscapeHTML(c.t("自动演示")) + `</button>`)
+	b.WriteString(`<button id="fold-workshop" data-act="fold-workshop">` + ui.EscapeHTML(c.t("返回设计台")) + `</button>`)
+	b.WriteString(`<button id="finish-fold" data-act="finish-fold">` + ui.EscapeHTML(c.t("上场投掷")) + `</button></div></div></section>`)
+
+	b.WriteString(`<section id="ready" hidden><div class="section-head"><h2 id="ready-title">` + ui.EscapeHTML(c.t("给它一次飞行")) + `</h2><p>` + ui.EscapeHTML(c.t("准备起飞 · 拖动蓄力或调整滑块，查看虚线预演")) + `</p></div>`)
+	b.WriteString(`<button id="next" data-act="next">` + ui.EscapeHTML(c.t("投掷纸飞机")+" →") + `</button><p class="shared-result" hidden></p></section>`)
+
+	b.WriteString(`<section id="flight" hidden><div class="flight-panel"><div class="section-head"><h2 id="flight-title">` + ui.EscapeHTML(c.t("给它一次飞行")) + `</h2><p id="flight-sub"></p></div>`)
+	b.WriteString(`<div class="controls"><label>` + ui.EscapeHTML(c.t("投掷角度")) + ` <input id="angle" type="range" min="0" max="75" value="` + fmt.Sprintf("%.0f", c.angle) + `"></label>`)
+	b.WriteString(`<label>` + ui.EscapeHTML(c.t("投掷力度")) + ` <input id="speed" type="range" min="6" max="28" value="` + fmt.Sprintf("%.0f", c.speed) + `"></label>`)
+	b.WriteString(`<label>` + ui.EscapeHTML(c.t("风")) + ` <input id="wind" type="range" min="-4" max="4" value="` + fmt.Sprintf("%.0f", c.wind) + `"></label>`)
+	b.WriteString(`<label>` + ui.EscapeHTML(c.t("侧风（右为正）")) + ` <input id="crosswind" type="range" min="-4" max="4" value="` + fmt.Sprintf("%.0f", c.cross) + `"></label></div>`)
+	b.WriteString(`<div class="actions"><button id="throw" data-act="throw">` + ui.EscapeHTML(c.throwLabel()) + `</button>`)
+	b.WriteString(`<button id="pause-flight" data-act="pause"></button>`)
+	b.WriteString(`<button id="share" data-act="share">` + ui.EscapeHTML(c.t("分享这次配置")) + `</button>`)
+	b.WriteString(`<button id="mode-comp" data-act="comp-mode">` + ui.EscapeHTML(c.t("正式比赛")) + `</button>`)
+	b.WriteString(`<button id="change" data-act="change">` + ui.EscapeHTML(c.t("换纸重折")) + `</button></div>`)
+	b.WriteString(`<p class="comp-banner" hidden></p><p class="flight-status"></p><div class="results"><div></div><div></div><div></div></div>`)
+	b.WriteString(`<p id="challenge-result"></p><p class="shared-result" hidden></p>`)
+	b.WriteString(`<div class="actions"><button id="comp-next-turn" data-act="comp-next" hidden></button><button id="comp-review-next" data-act="comp-next" hidden></button>`)
+	b.WriteString(`<button id="comp-abort" data-act="comp-abort" hidden>` + ui.EscapeHTML(c.t("中途退赛")) + `</button></div></div></section>`)
+
+	b.WriteString(`<section id="comp-setup" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("正式比赛")) + `</h2><p>` + ui.EscapeHTML(c.text("选择项目与选手", "Choose an event and players")) + `</p></div>`)
+	b.WriteString(`<div class="actions"><button data-act="comp-event" data-event="distance">` + ui.EscapeHTML(c.t("距离赛")) + `</button>`)
+	b.WriteString(`<button id="comp-ev-duration" data-act="comp-event" data-event="duration">` + ui.EscapeHTML(c.t("滞空赛")) + `</button>`)
+	b.WriteString(`<button data-act="comp-event" data-event="accuracy">` + ui.EscapeHTML(c.t("精准赛")) + `</button></div>`)
+	b.WriteString(`<div class="actions"><button data-act="comp-count" data-comp-count="1" data-count="1">1</button><button id="comp-count-2" data-act="comp-count" data-comp-count="2" data-count="2">2</button>`)
+	b.WriteString(`<button data-act="comp-count" data-comp-count="3" data-count="3">3</button><button id="comp-count-4" data-act="comp-count" data-comp-count="4" data-count="4">4</button></div>`)
+	b.WriteString(`<div class="actions"><button data-act="comp-grade" data-grade="copy">` + ui.EscapeHTML(c.gradeName("copy")) + `</button>`)
+	b.WriteString(`<button data-act="comp-grade" data-grade="news">` + ui.EscapeHTML(c.gradeName("news")) + `</button></div>`)
+	b.WriteString(`<p id="comp-setup-info"></p><div id="comp-players"></div><button id="comp-reroll-seed" data-act="comp-reroll">` + ui.EscapeHTML(c.text("重新抽签", "Reroll seed")) + `</button>`)
+	b.WriteString(`<button id="comp-start" data-act="comp-start">` + ui.EscapeHTML(c.t("开始正式比赛 →")) + `</button></section>`)
+
+	b.WriteString(`<section id="standings" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("正式比赛排行榜")) + `</h2><p id="standings-info"></p></div>`)
+	b.WriteString(`<table class="standings-table"><thead><tr><th>#</th><th>` + ui.EscapeHTML(c.t("选手")) + `</th><th>` + ui.EscapeHTML(c.t("成绩")) + `</th></tr></thead><tbody></tbody></table>`)
+	b.WriteString(`<button id="comp-rematch" data-act="comp-rematch">` + ui.EscapeHTML(c.text("重赛", "Rematch")) + `</button></section>`)
+
+	b.WriteString(`<section id="career" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("生涯模式")) + `</h2><p id="career-progress"></p></div>`)
+	b.WriteString(`<div class="career-grid"></div><button id="career-back" data-act="career-back">` + ui.EscapeHTML(c.t("返回设计台")) + `</button></section>`)
+
+	b.WriteString(`<section id="archive" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("🏆 纪录墙与成就")) + `</h2><p id="achievement-count"></p></div>`)
+	b.WriteString(`<div class="records-wall"></div><div class="achievement-list"></div></section>`)
+
+	b.WriteString(`<aside id="hangar-panel" class="hangar-panel" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("个人机库")) + `</h2><p id="hangar-msg"></p></div>`)
+	b.WriteString(`<div class="hangar-list"></div><div class="hangar-quarantine" hidden></div>`)
+	b.WriteString(`<textarea id="hangar-json" rows="6"></textarea><div class="actions">`)
+	b.WriteString(`<button id="hangar-save" data-act="hangar-save">` + ui.EscapeHTML(c.t("保存到本地")) + `</button>`)
+	b.WriteString(`<button id="hangar-load" data-act="hangar-load">` + ui.EscapeHTML(c.t("载入本地")) + `</button>`)
+	b.WriteString(`<button id="hangar-export" data-act="hangar-export">` + ui.EscapeHTML(c.t("导出 JSON")) + `</button>`)
+	b.WriteString(`<button id="hangar-import" data-act="hangar-import">` + ui.EscapeHTML(c.t("导入 JSON")) + `</button>`)
+	b.WriteString(`<button id="hangar-close" data-act="hangar-close">` + ui.EscapeHTML(c.t("关闭机库")) + `</button></div></aside>`)
+
+	b.WriteString(`<div id="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="折纸与飞行画布"></canvas></div>`)
+	c.bridge.SetHTML("app", b.String())
+}
+
+func (c *controller) langLabel() string {
+	if c.lang == i18n.EN {
+		return "中文"
+	}
+	return "EN"
+}
+
+func (c *controller) planeName(id string) string {
+	if c.custom != nil && c.custom.ID == id {
+		return c.custom.Name
+	}
+	return i18n.T(c.lang, c.rawPlaneName(id))
+}
+
+func (c *controller) rawPlaneName(id string) string {
+	switch id {
+	case "dart":
+		return "经典尖头机"
+	case "mach5":
+		return "Mach 5（工程近似）"
+	case "zerofighter":
+		return "Zero Fighter（工程近似）"
+	default:
+		return id
+	}
+}
+
+func (c *controller) paperName() string {
+	for _, p := range paperdata.Papers {
+		if p.ID == c.paper {
+			return i18n.T(c.lang, p.Name)
+		}
+	}
+	return c.paper
+}
+
+func (c *controller) gradeName(id string) string {
+	switch id {
+	case "news":
+		return c.t("新闻纸")
+	case "kraft":
+		return c.t("牛皮纸")
+	default:
+		return c.text("复印纸", "Copy paper")
+	}
+}
+
+func (c *controller) throwLabel() string {
+	if c.done {
+		return c.t("再次投掷 →")
+	}
+	return c.t("投掷纸飞机 →")
+}
+
+func (c *controller) bind() {
+	c.on("app", "click", func(e js.Value) {
+		target := e.Get("target")
+		if node, ok := c.closest(target, "#fold"); ok && node.Truthy() {
+			c.onCanvasClick(e, node)
+			return
+		}
+		node, ok := c.closest(target, "[data-act],[data-plane],[data-weight],[data-paper],[data-stage-link]")
+		if !ok || !node.Truthy() {
+			return
+		}
+		c.act(node)
+	})
+	c.on("app", "input", func(e js.Value) {
+		id := c.docString(func() js.Value { return e.Get("target").Get("id") })
+		switch id {
+		case "angle", "speed", "wind", "crosswind":
+			v, _ := strconv.ParseFloat(c.value("#"+id), 64)
+			switch id {
+			case "angle":
+				c.angle = v
+			case "speed":
+				c.speed = v
+			case "wind":
+				c.wind = v
+			case "crosswind":
+				c.cross = v
+			}
+			c.saveConfig()
+		case "hangar-json":
+			c.hangarJSON = c.value("#hangar-json")
+		case "fold-preview":
+			c.previewFold(c.value("#fold-preview"))
+		}
+	})
+	c.on("app", "change", func(e js.Value) {
+		if c.docString(func() js.Value { return e.Get("target").Get("id") }) == "paper-grade" {
+			c.grade = c.value("#paper-grade")
+			c.saveConfig()
+			c.render()
+		}
+	})
+	c.bridge.OnGlobal("storage", func(e js.Value) {
+		defer func() { _ = recover() }()
+		key := c.docString(func() js.Value { return e.Get("key") })
+		if strings.HasPrefix(key, "foldfly-hangar") {
+			c.loadHangar()
+			c.renderLists()
+		}
+	})
+}
+
+func (c *controller) act(node js.Value) {
+	if id := c.dataset(node, "act"); id != "" {
+		c.action(id, node)
+		return
+	}
+	if w := c.dataset(node, "weight"); w != "" {
+		if v, err := strconv.Atoi(w); err == nil {
+			c.gsm = v
+		}
+		c.saveConfig()
+		c.render()
+		return
+	}
+	if p := c.dataset(node, "paper"); p != "" {
+		c.paper = p
+		c.saveConfig()
+		c.render()
+		return
+	}
+	if p := c.dataset(node, "plane"); p != "" {
+		c.plane = p
+		c.custom = nil
+		c.saveConfig()
+		c.render()
+		return
+	}
+	if stage := c.dataset(node, "stageLink"); stage != "" {
+		c.stage = stage
+		c.render()
+	}
+}
+
+func (c *controller) action(id string, node js.Value) {
+	switch id {
+	case "lang":
+		if c.lang == i18n.ZH {
+			c.lang = i18n.EN
+		} else {
+			c.lang = i18n.ZH
+		}
+		c.storageSet("foldfly-lang", string(c.lang))
+		safe(func() js.Value {
+			js.Global().Get("document").Get("documentElement").Set("lang", string(c.lang))
+			return js.Undefined()
+		})
+		c.mount()
+		c.render()
+	case "sound":
+		c.notice = c.t("声音开启")
+		c.render()
+	case "start":
+		c.gotoFold()
+	case "design-start":
+		c.stage = "design"
+		c.designNotice = ""
+		c.render()
+	case "design-back":
+		c.stage = "paper"
+		c.render()
+	case "guide-h":
+		c.guideCrease("horizontal")
+	case "guide-center":
+		c.guideCrease("center")
+	case "snap":
+		c.designSnap = !c.designSnap
+		c.render()
+	case "design-open":
+		c.stage = "design"
+		c.render()
+	case "design-share":
+		c.shareDesign()
+	case "design-fly":
+		c.designFly()
+	case "hangar-open":
+		c.hangarOpen = true
+		c.render()
+	case "hangar-close":
+		c.hangarOpen = false
+		c.render()
+	case "hangar-pick":
+		c.hangarPick = c.dataset(node, "id")
+		c.render()
+	case "hangar-save":
+		c.hangarSave()
+	case "hangar-load":
+		c.hangarLoad()
+	case "hangar-export":
+		c.hangarExport()
+	case "hangar-import":
+		c.hangarImport()
+	case "career-start":
+		c.stage = "career"
+		c.render()
+	case "career-back":
+		c.stage = "paper"
+		c.render()
+	case "career-play":
+		c.startChallenge(c.dataset(node, "careerPlay"))
+	case "archive-open":
+		c.stage = "archive"
+		c.render()
+	case "archive-back":
+		c.stage = "paper"
+		c.render()
+	case "comp-mode":
+		c.stage = "comp-setup"
+		c.render()
+	case "comp-event":
+		c.compEvent = competition.Event(c.dataset(node, "event"))
+		c.render()
+	case "comp-count":
+		n, _ := strconv.Atoi(c.dataset(node, "count"))
+		if n >= 1 && n <= 4 {
+			c.compPlayers = n
+			for len(c.compNames) < n {
+				c.compNames = append(c.compNames, "")
+			}
+			c.compNames = c.compNames[:n]
+		}
+		c.render()
+	case "comp-grade":
+		c.compGrade = c.dataset(node, "grade")
+		c.render()
+	case "comp-reroll":
+		c.compSeed++
+		c.render()
+	case "comp-start":
+		c.startCompetition()
+	case "comp-abort":
+		c.abortCompetition()
+	case "comp-next":
+		c.nextTurn()
+	case "comp-rematch":
+		c.comp = nil
+		c.stage = "comp-setup"
+		c.render()
+	case "finish-fold":
+		c.stage = "ready"
+		c.render()
+	case "next":
+		c.stage = "flight"
+		c.render()
+	case "change":
+		c.activeChallenge = ""
+		c.stage = "paper"
+		c.render()
+	case "throw":
+		c.throw()
+	case "pause":
+		c.paused = !c.paused
+		c.render()
+	case "share":
+		c.shareFlight()
+	case "fold-back":
+		c.step--
+		if c.step < 0 {
+			c.step = 0
+		}
+		c.render()
+	case "fold-redo":
+		c.step++
+		c.render()
+	case "fold-auto":
+		c.notice = c.t("自动演示")
+		c.render()
+	case "fold-workshop":
+		c.stage = "design"
+		c.render()
+	}
+}
+
+func (c *controller) render() {
+	for _, item := range []struct {
+		id   string
+		show bool
+	}{
+		{"#workshop", c.stage == "paper"},
+		{"#design", c.stage == "design"},
+		{"#fold-stage", c.stage == "fold"},
+		{"#ready", c.stage == "ready"},
+		{"#flight", c.stage == "flight"},
+		{"#comp-setup", c.stage == "comp-setup"},
+		{"#standings", c.stage == "standings"},
+		{"#career", c.stage == "career"},
+		{"#archive", c.stage == "archive"},
+		{"#canvas-wrap", c.stage == "design" || c.stage == "fold" || c.stage == "flight" || c.stage == "ready"},
+		{"#hangar-panel", c.hangarOpen},
+	} {
+		c.visible(item.id, item.show)
+	}
+	c.setAttr("html", "lang", string(c.lang))
+	title := c.t("从一张纸开始")
+	switch c.stage {
+	case "fold":
+		title = c.t("开始折纸")
+	case "ready", "flight":
+		title = c.t("给它一次飞行")
+	case "design":
+		title = c.t("自由设计台")
+	case "career":
+		title = c.t("生涯模式")
+	case "archive":
+		title = c.t("🏆 纪录墙与成就")
+	case "standings":
+		title = c.t("正式比赛排行榜")
+	case "comp-setup":
+		title = c.t("正式比赛")
+	}
+	c.setText("#title", title)
+	c.setText("#flight-title", c.t("给它一次飞行"))
+	c.setText("#fold-heading", c.text("第 1 步", "Step 1"))
+	c.setText("#fold-step", c.text("按步骤完成折纸", "Fold following the steps"))
+	c.setText("#design-snap", c.text("折痕吸附：开启", "Crease snapping: on"))
+	c.setText("#design-msg", i18n.Translate(c.lang, "{count} 道折痕", i18n.Vars{"count": strconv.Itoa(len(c.design.Creases))}))
+	c.setText("#design-error", c.designNotice)
+	c.setText("#app-notice", c.notice)
+	c.setText("#challenge-result", c.challengeResult)
+	c.setText("#shared-result", c.text("当前模型可复现", "Current model reproduces this result"))
+	for _, node := range c.all(".shared-result") {
+		if c.shared {
+			node.Set("textContent", c.text("当前模型可复现", "Current model reproduces this result"))
+			node.Call("removeAttribute", "hidden")
+		}
+	}
+	status := ""
+	if c.stage == "flight" {
+		if c.done {
+			status = c.t("试飞完成 · 调整参数，再挑战一次")
+		} else if c.paused {
+			status = c.t("暂停")
+		} else {
+			status = c.t("准备起飞 · 拖动蓄力或调整滑块，查看虚线预演")
+		}
+	}
+	c.setText(".flight-status", status)
+	c.setText("#throw", c.throwLabel())
+	c.setText("#pause-flight", c.t("暂停"))
+	if c.paused {
+		c.setText("#pause-flight", c.t("继续飞行"))
+	}
+	values := []string{"0.0 m", "0.0 s", "0.0 m"}
+	if c.done {
+		values = []string{
+			fmt.Sprintf("%.1f m", c.flight.Distance),
+			fmt.Sprintf("%.1f s", c.flight.Duration),
+			fmt.Sprintf("%.1f m", c.flight.Height),
+		}
+	}
+	for i, node := range c.all(".results div") {
+		if i < len(values) {
+			node.Set("textContent", values[i])
+		}
+	}
+	for _, node := range c.all("[data-weight]") {
+		c.setPressed(node, c.dataset(node, "weight") == strconv.Itoa(c.gsm))
+	}
+	for _, node := range c.all("[data-plane]") {
+		c.setPressed(node, c.dataset(node, "plane") == c.plane)
+	}
+	for _, node := range c.all("[data-paper]") {
+		c.setPressed(node, c.dataset(node, "paper") == c.paper)
+	}
+	for _, node := range c.all("[data-act='comp-event']") {
+		c.setPressed(node, c.dataset(node, "event") == string(c.compEvent))
+	}
+	for _, node := range c.all("[data-act='comp-count']") {
+		c.setPressed(node, c.dataset(node, "count") == strconv.Itoa(c.compPlayers))
+	}
+	for _, node := range c.all("[data-act='comp-grade']") {
+		c.setPressed(node, c.dataset(node, "grade") == c.compGrade)
+	}
+	c.renderComp()
+	c.renderLists()
+	c.bridge.Publish("__foldflyApp", map[string]any{
+		"stage": c.stage, "plane": c.plane, "gsm": c.gsm, "language": string(c.lang),
+		"paper": c.paper, "grade": c.grade, "designCreases": len(c.design.Creases),
+		"distance": c.flight.Distance, "duration": c.flight.Duration, "done": c.done,
+		"paused": c.paused, "challenge": c.activeChallenge,
+		"competitionRecords": len(c.flightRecords()),
+		"competitionStatus":  c.competitionStatus(),
+		"achievements":       unlockedAchievements(c.achievements),
+	})
+	c.draw()
+}
+
+func (c *controller) setPressed(node js.Value, on bool) {
+	safe(func() js.Value {
+		if on {
+			node.Call("setAttribute", "aria-pressed", "true")
+		} else {
+			node.Call("setAttribute", "aria-pressed", "false")
+		}
+		return js.Undefined()
+	})
+}
+
+func (c *controller) flightRecords() []competition.ThrowRecord {
+	if c.comp == nil {
+		return nil
+	}
+	return c.comp.Records
+}
+
+func (c *controller) competitionStatus() string {
+	if c.comp == nil {
+		return ""
+	}
+	return string(c.comp.Status)
+}
+
+func unlockedAchievements(m map[string]bool) int {
+	n := 0
+	for _, v := range m {
+		if v {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *controller) renderLists() {
+	if c.stage == "career" {
+		c.renderCareer()
+	}
+	if c.stage == "archive" {
+		c.renderArchive()
+	}
+	if c.stage == "standings" {
+		c.renderStandings()
+	}
+	if c.stage == "comp-setup" {
+		c.renderCompSetup()
+	}
+	if c.hangarOpen {
+		c.renderHangar()
+	}
+}
+
+func (c *controller) renderComp() {
+	if c.comp == nil {
+		c.visible("#comp-next-turn", false)
+		c.visible("#comp-review-next", false)
+		c.visible("#comp-abort", false)
+		if ch, ok := career.ByID(c.activeChallenge); ok {
+			c.visible(".comp-banner", true)
+			c.setText(".comp-banner", c.t(ch.Title))
+		} else {
+			c.visible(".comp-banner", false)
+		}
+		return
+	}
+	turn := competition.CurrentTurn(*c.comp)
+	c.visible(".comp-banner", true)
+	if turn != nil {
+		c.setText(".comp-banner", c.text(fmt.Sprintf("第 %d 轮 · %s · 侧风 %+.1f", turn.Round, turn.Player.Name, turn.Crosswind),
+			fmt.Sprintf("Round %d · %s · crosswind %+.1f", turn.Round, turn.Player.Name, turn.Crosswind)))
+	} else {
+		c.setText(".comp-banner", c.text("本场比赛投掷结束", "All throws finished"))
+	}
+	showNext := len(c.comp.Records) > 0 &&
+		(c.comp.Status == competition.StatusInProgress || c.comp.Status == competition.StatusFinished)
+	c.visible("#comp-next-turn", showNext)
+	c.visible("#comp-review-next", showNext)
+	c.visible("#comp-abort", c.comp.Status == competition.StatusInProgress)
+	if showNext {
+		c.setText("#comp-next-turn", c.t("下一位选手 →"))
+		c.setText("#comp-review-next", c.t("下一位选手 / 下一投 →"))
+	}
+}
+
+func (c *controller) renderCareer() {
+	var b strings.Builder
+	done, total := career.Progress(c.careerState)
+	c.setText("#career-progress", i18n.Translate(c.lang, "生涯进度 {done}/{total} 关", i18n.Vars{
+		"done": strconv.Itoa(done), "total": strconv.Itoa(total),
+	}))
+	for _, ch := range career.CareerChallenges {
+		entry, ok := c.careerState.Completed[ch.ID]
+		classes := "career-card"
+		if ok {
+			classes += " done"
+		}
+		if !career.IsUnlocked(c.careerState, ch.ID) {
+			classes += " locked"
+		}
+		b.WriteString(`<article class="` + classes + `"><h3>` + ui.EscapeHTML(c.t(ch.Title)) + `</h3>`)
+		b.WriteString(`<p>` + ui.EscapeHTML(c.t(ch.Description)) + `</p>`)
+		if ok {
+			b.WriteString(`<span class="mono">` + ui.EscapeHTML(fmt.Sprintf("%.2f", entry.Score)) + `</span>`)
+		}
+		if career.IsUnlocked(c.careerState, ch.ID) {
+			b.WriteString(`<button data-act="career-play" data-career-play="` + ui.EscapeAttr(ch.ID) + `">` + ui.EscapeHTML(c.t("开始挑战 →")) + `</button>`)
+		}
+		b.WriteString(`</article>`)
+	}
+	c.setHTML(".career-grid", b.String())
+}
+
+func (c *controller) renderArchive() {
+	c.setText("#achievement-count", i18n.Translate(c.lang, "{count}/{total} 成就", i18n.Vars{
+		"count": strconv.Itoa(len(c.achievements)), "total": strconv.Itoa(len(achievements.Achievements)),
+	}))
+	var records strings.Builder
+	for _, key := range []string{"distanceSuzanneMilestone", "distanceMach5Milestone", "durationSkyKing", "durationZeroFighter"} {
+		r := milestones[key]
+		records.WriteString(`<article><span>` + ui.EscapeHTML(c.t(r.title)) + `</span><strong class="mono">` + ui.EscapeHTML(r.value) + ` ` + ui.EscapeHTML(r.unit) + `</strong></article>`)
+	}
+	for _, key := range []string{"distance", "duration"} {
+		if f, ok := c.ghosts[key]; ok {
+			v := f.Distance
+			unit := "m"
+			if key == "duration" {
+				v, unit = f.Duration, "s"
+			}
+			records.WriteString(`<article><span>` + ui.EscapeHTML(c.t("自由挑战纪录")) + `</span><strong class="mono">` + fmt.Sprintf("%.2f %s", v, unit) + `</strong></article>`)
+		}
+	}
+	c.setHTML(".records-wall", records.String())
+	var list strings.Builder
+	for _, a := range achievements.Achievements {
+		cls := "achievement"
+		if c.achievements[a.ID] {
+			cls += " unlocked"
+		}
+		list.WriteString(`<article class="` + cls + `"><strong>` + ui.EscapeHTML(c.meta(a.Title, a.ID)) + `</strong><p>` + ui.EscapeHTML(c.meta(a.Description, a.ID)) + `</p></article>`)
+	}
+	c.setHTML(".achievement-list", list.String())
+}
+
+type milestone struct {
+	title string
+	value string
+	unit  string
+}
+
+var milestones = map[string]milestone{
+	"distanceSuzanneMilestone": {"Suzanne · 2012", "69.14", "m"},
+	"distanceMach5Milestone":   {"Mach 5 · 2022", "88.31", "m"},
+	"durationSkyKing":          {"Sky King · 2009", "27.9", "s"},
+	"durationZeroFighter":      {"Zero Fighter · 2010", "29.2", "s"},
+}

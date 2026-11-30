@@ -1,0 +1,8 @@
+plane        metric     target         golden             go status
+dart         distance    15.00   11.681638509   11.681638509 OK
+suzanne      distance    69.14   68.329651285   68.329651285 OK
+suzanne      duration     9.00    7.935900528    7.935900528 OK
+mach5        distance    88.00   88.078846045   88.078846045 OK
+skyking      duration    27.90   29.357355681   29.357355681 OK
+zerofighter  duration    29.20   28.979606363   28.979606363 OK
+calibrate-go: 6/6 anchors match frozen values and target order of magnitude

@@ -1,8 +1,10 @@
 # 三维六自由度飞行独立验证(Phase 05 / 5.18)
 
+> 路径口径：已迁移模块使用 Go 路径；验证矩阵的历史成绩、target 与区间不随路径改写变动。
+
 ## 1. 模型定位(不冒充纪录)
 
-`FLIGHT_3D_MODEL_VERSION = 2`,**实验性 opt-in 纯逻辑模块**(`src/aero/flight3d.ts`),不接入正式比赛成绩、不替代二维 gameplay(5.17)。二维模型 `FLIGHT_MODEL_VERSION = 6` 与全部校准锚点保持不变。三维成绩不是世界纪录复现,也未用机型 ID/预设轨迹/姿态脚本伪造。v2 只修正实验内核口径:统一按 `extract.wingArea` 缩放翼面气动力、质量/面积与几何交叉校验、触地插值改用几何最低点;二维 gameplay 未参与,版本独立。
+`FLIGHT_3D_MODEL_VERSION = 2`,**实验性 opt-in 纯逻辑模块**(`internal/aero/flight3d/flight3d.go`,向量/四元数见 `internal/aero/flight3d/vec3.go`、惯量见 `internal/aero/flight3d/inertia.go`),不接入正式比赛成绩、不替代二维 gameplay(5.17)。二维模型 `FLIGHT_MODEL_VERSION = 6` 与全部校准锚点保持不变。三维成绩不是世界纪录复现,也未用机型 ID/预设轨迹/姿态脚本伪造。v2 只修正实验内核口径:统一按 `extract.wingArea` 缩放翼面气动力、质量/面积与几何交叉校验、触地插值改用几何最低点;二维 gameplay 未参与,版本独立。
 
 ## 2. 前置能力(5.1)
 
@@ -16,7 +18,7 @@
 - 碰撞:实际折叠几何最低点触地 + 天花板/边界/超时/数值异常,起止两端均按最低点过零比例线性插值时间,不只看重心高度(5.14,v2 修正)。
 - 成绩:水平直线距离 / 航迹长度 / 侧偏 / 滞空 / 峰高 / 最大速度 / 盘旋圈数分别记录(5.16)。
 
-## 4. 验证矩阵(`npm run flight3d-validate`,模型 v2,Suzanne A4/100g)
+## 4. 验证矩阵(`make flight3d-validation` / `go run ./cmd/tools/flight3d-validation`,原 TS `npm run flight3d-validate`;模型 v2,Suzanne A4/100g)
 
 | 场景 | 距离 | 侧偏 | 滞空 | 峰高 | 盘旋 |
 |---|---|---|---|---|---|
@@ -42,4 +44,4 @@
 
 ## 6. 测试
 
-`tests/math3d.test.ts`(向量/四元数/RK 姿态/解析惯量)、`tests/flight3d.test.ts`(自由刚体、恒力矩、对称/镜像、侧风、垂直气流、采样频率、投掷初值、碰撞、成绩口径、四元数回放、上反角真实几何、质量/面积交叉校验与翼面积缩放):共 25 组全部通过;全项目测试与构建在完成后执行。
+`tests/math3d.test.ts` 与 `tests/flight3d.test.ts` 为 TS 基线测试记录（向量/四元数/RK 姿态/解析惯量、自由刚体、恒力矩、对称/镜像、侧风、垂直气流、采样频率、投掷初值、碰撞、成绩口径、四元数回放、上反角真实几何、质量/面积交叉校验与翼面积缩放，共 25 组全部通过）。Go 侧由 `internal/aero/flight3d/flight3d_test.go` 覆盖自由刚体、惯量、全精度矩阵与 480 Hz 收敛，`cmd/tools/flight3d-validation` 复跑验证矩阵；全项目测试与构建在完成后执行。

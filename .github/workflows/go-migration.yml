@@ -1,26 +1,155 @@
 name: go-migration
 
-# G12 scaffold. Enable as a required check only after two consecutive green runs
-# of `make gate` locally and in CI, and after the v7 signature gate is wired in.
+# G12 scaffold. Make this a required check only after two consecutive green runs
+# of `make gate` locally and in CI, and after the cutover preflight is green.
 on:
   push:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# Golden fixtures are stored as LF + read-only; avoid core.autocrlf rewriting
+# them into CRLF on the Windows runner before hash verification.
+env:
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
 jobs:
   parity:
+    name: Makefile gate + artifacts (windows-latest)
     runs-on: windows-latest
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.4'
       - uses: actions/setup-node@v4
         with:
           node-version: '26.13.1'
+          cache: npm
+      - name: Ensure GNU make
+        run: |
+          if ! command -v make >/dev/null 2>&1; then
+            choco install make -y --no-progress
+          fi
+          make --version | head -n 1
       - run: npm ci
-      - name: Full migration gate
-        run: make gate
+      - name: Full migration gate (Makefile)
+        run: |
+          mkdir -p build/ci-evidence/logs
+          set -o pipefail
+          make gate 2>&1 | tee build/ci-evidence/logs/gate.log
+      - name: Record toolchain and HEAD
+        if: always()
+        run: |
+          mkdir -p build/ci-evidence
+          {
+            echo "go=$(go version)"
+            echo "node=$(node --version)"
+            echo "npm=$(npm --version)"
+            echo "git=$(git rev-parse HEAD)"
+          } > build/ci-evidence/toolchain.txt
+      - name: Upload gate artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-evidence
+          path: |
+            build/ci-evidence/**
+            tests/golden/v6/MANIFEST.json
+            tests/golden/v6/MANIFEST.sha256
+            tests/golden/v7/MANIFEST.json
+            tests/golden/v7/MANIFEST.sha256
+            tests/golden/g2-numeric/report.json
+            tests/golden/g2-numeric/browser.json
+            tests/golden/g3-geometry/probe.json
+            test-results/.last-run.json
+            cmd/foldfly/web/main.wasm
+            cmd/foldflyapp/web/main.wasm
+          if-no-files-found: warn
+          retention-days: 14
+
+  dual-baseline:
+    name: Dual baseline evidence (TS/v6 + Go/v7)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CUTOVER_EVIDENCE_DIR: build/ci-evidence
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+          cache: npm
+      - name: Ensure GNU make
+        run: |
+          if ! command -v make >/dev/null 2>&1; then
+            choco install make -y --no-progress
+          fi
+          make --version | head -n 1
+      - run: npm ci
+      - name: Verify frozen fixtures and data exports
+        run: |
+          make gate-golden
+          node scripts/verify-data-exports.cjs
+      - name: Collect dual-baseline cutover evidence
+        # Runs the legacy 30-path e2e, TS/v6 and Go/v7 calibrations, then hashes
+        # all evidence. Nothing here deletes TS assets or creates a tag.
+        run: node scripts/preflight-cutover.cjs --collect
+      - name: Upload dual-baseline evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dual-baseline-evidence
+          path: build/ci-evidence/**
+          if-no-files-found: warn
+          retention-days: 14
+
+  cutover-preflight:
+    name: go-cutover preflight (evidence only)
+    needs: [parity, dual-baseline]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CUTOVER_EVIDENCE_DIR: artifacts/dual-baseline-evidence
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dual-baseline-evidence
+          path: artifacts
+      - name: Cutover preflight
+        run: |
+          mkdir -p build/ci-evidence
+          set -o pipefail
+          node scripts/preflight-cutover.cjs 2>&1 | tee build/ci-evidence/preflight.log
+      - name: Upload preflight log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutover-preflight-log
+          path: build/ci-evidence/preflight.log
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,370 @@
+//go:build js && wasm
+
+package main
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"syscall/js"
+
+	"foldfly/internal/aero"
+	"foldfly/internal/fold"
+	"foldfly/internal/game"
+	"foldfly/internal/game/career"
+	"foldfly/internal/game/competition"
+	"foldfly/internal/game/customplane"
+	"foldfly/internal/game/share"
+	"foldfly/internal/i18n"
+	foldjs "foldfly/internal/platform/js"
+)
+
+// controller is the single owner of UI state. Engine work stays in the pure
+// internal packages; this file only coordinates DOM, storage and those rules.
+type controller struct {
+	bridge *foldjs.Bridge
+	lang   i18n.Language
+
+	paper  string
+	plane  string
+	custom *customplane.Plane
+	gsm    int
+	grade  string
+	angle  float64
+	speed  float64
+	wind   float64
+	cross  float64
+	rate   float64
+
+	stage string
+	step  int
+	state fold.FoldState
+
+	flight        aero.Flight
+	flightElapsed float64
+	last          float64
+	paused        bool
+	done          bool
+	shared        bool
+	notice        string
+
+	design       share.Design
+	designFirst  *[2]float64
+	designSnap   bool
+	designNotice string
+	designOpen   bool
+
+	hangar       []customplane.Plane
+	quarantine   []string
+	hangarOpen   bool
+	hangarPick   string
+	hangarNotice string
+	hangarJSON   string
+
+	careerState     career.State
+	activeChallenge string
+	challengeResult string
+
+	comp        *competition.Match
+	compEvent   competition.Event
+	compPlayers int
+	compGrade   string
+	compSeed    uint32
+	compNames   []string
+
+	ghosts       map[string]*game.Flight
+	achievements map[string]bool
+
+	raf js.Func
+}
+
+func main() {
+	c := &controller{
+		lang: i18n.ZH, paper: "a4", plane: "dart", gsm: 80, grade: "copy",
+		angle: 20, speed: 12, rate: 1, stage: "paper", designSnap: true,
+		compEvent: competition.EventDistance, compPlayers: 2, compGrade: "copy",
+		compSeed: 2026, compNames: []string{"", ""},
+		ghosts: map[string]*game.Flight{}, achievements: map[string]bool{},
+		design: share.Design{Version: 1, Sheet: "a4", Name: "我的纸飞机", Creases: []share.Crease{}},
+	}
+	c.bridge = foldjs.New()
+	c.restore()
+	c.loadAll()
+	c.mount()
+	c.bind()
+	c.render()
+	c.startLoop()
+	<-make(chan struct{})
+}
+
+func (c *controller) t(key string) string { return i18n.T(c.lang, key) }
+
+func (c *controller) meta(m *game.Meta, fallback string) string {
+	if m == nil {
+		return c.t(fallback)
+	}
+	return i18n.TMeta(c.lang, &i18n.Meta{Key: m.Key, Vars: m.Vars, VarsAreKeys: m.VarsAreKeys}, fallback)
+}
+
+// text covers a handful of UI phrases that postdate the embedded
+// dictionaries; both variants are language tokens owned by this application.
+func (c *controller) text(zh, en string) string {
+	if c.lang == i18n.EN {
+		return en
+	}
+	return zh
+}
+
+func (c *controller) restore() {
+	if saved := c.storageGet("foldfly-lang"); saved == "en" {
+		c.lang = i18n.EN
+	}
+	if saved := c.storageGet("foldfly-g11-config"); saved != "" {
+		var cfg struct {
+			Paper     string  `json:"paper"`
+			Plane     string  `json:"plane"`
+			GSM       int     `json:"gsm"`
+			Grade     string  `json:"grade"`
+			Angle     float64 `json:"angle"`
+			Speed     float64 `json:"speed"`
+			Wind      float64 `json:"wind"`
+			Crosswind float64 `json:"crosswind"`
+		}
+		if json.Unmarshal([]byte(saved), &cfg) == nil {
+			if cfg.Paper != "" {
+				c.paper = cfg.Paper
+			}
+			if cfg.Plane != "" {
+				c.plane = cfg.Plane
+			}
+			if cfg.GSM > 0 {
+				c.gsm = cfg.GSM
+			}
+			if cfg.Grade != "" {
+				c.grade = cfg.Grade
+			}
+			c.angle, c.speed, c.wind, c.cross = cfg.Angle, cfg.Speed, cfg.Wind, cfg.Crosswind
+		}
+	}
+	rate, ok := safeString(func() js.Value { return js.Global().Get("sessionStorage").Call("getItem", "fly-rate") })
+	if ok {
+		if v, err := strconv.ParseFloat(rate, 64); err == nil && v >= 1 && v <= 50 {
+			c.rate = v
+		}
+	}
+	hash := c.globalString(func() js.Value { return js.Global().Get("location").Get("hash") })
+	if strings.HasPrefix(hash, "#flight=") {
+		shared, info := share.DecodeFlight(hash)
+		if shared != nil && !info.Invalid {
+			c.applyShared(shared)
+			c.shared = true
+			c.stage = "ready"
+		} else if info != nil {
+			c.notice = c.meta(info.Reason, game.NoticeShareInvalid)
+		}
+	}
+	if strings.HasPrefix(hash, "#design=") {
+		design, info := share.DecodeDesign(hash)
+		if design == nil || (info != nil && info.Invalid) {
+			c.notice = c.t(game.NoticeDesignInvalid)
+			c.design = share.Design{Version: 1, Sheet: "a4", Name: c.text("我的纸飞机", "My plane"), Creases: []share.Crease{}}
+		} else {
+			c.design = *design
+			c.designNotice = ""
+			c.stage = "design"
+		}
+	}
+}
+
+func (c *controller) applyShared(s *share.SharedFlight) {
+	if s.Plane != "" {
+		c.plane = s.Plane
+	}
+	c.paper, c.gsm = s.Paper, int(s.Gsm)
+	c.angle, c.speed, c.wind = s.Angle, s.Speed, s.Wind
+	if s.Crosswind != nil {
+		c.cross = *s.Crosswind
+	}
+	if s.Grade != nil {
+		c.grade = *s.Grade
+	}
+}
+
+func (c *controller) saveConfig() {
+	data, _ := json.Marshal(map[string]any{
+		"paper": c.paper, "plane": c.plane, "gsm": c.gsm, "grade": c.grade,
+		"angle": c.angle, "speed": c.speed, "wind": c.wind, "crosswind": c.cross,
+	})
+	c.storageSet("foldfly-g11-config", string(data))
+}
+
+// safe wraps every call that can throw a JS exception (notably a storage
+// exception injected by the C-04 regression test).
+func safe(fn func() js.Value) (out js.Value, ok bool) {
+	defer func() {
+		if recover() != nil {
+			out, ok = js.Undefined(), false
+		}
+	}()
+	return fn(), true
+}
+
+func safeString(fn func() js.Value) (string, bool) {
+	v, ok := safe(fn)
+	if !ok || v.Type() != js.TypeString {
+		return "", false
+	}
+	return v.String(), true
+}
+
+func (c *controller) globalString(fn func() js.Value) string {
+	v, _ := safeString(fn)
+	return v
+}
+
+func (c *controller) storageGet(key string) string {
+	v, _ := safeString(func() js.Value { return c.bridge.Global().Get("localStorage").Call("getItem", key) })
+	return v
+}
+
+func (c *controller) storageSet(key, value string) bool {
+	ok := true
+	safe(func() js.Value {
+		c.bridge.Global().Get("localStorage").Call("setItem", key, value)
+		return js.Undefined()
+	})
+	return ok && c.storageGet(key) == value
+}
+
+func (c *controller) docString(fn func() js.Value) string {
+	v, _ := safeString(fn)
+	return v
+}
+
+func (c *controller) query(selector string) (js.Value, bool) {
+	return safe(func() js.Value { return c.bridge.Document().Call("querySelector", selector) })
+}
+
+func (c *controller) all(selector string) []js.Value {
+	list, ok := safe(func() js.Value { return c.bridge.Document().Call("querySelectorAll", selector) })
+	if !ok {
+		return nil
+	}
+	out := make([]js.Value, list.Length())
+	for i := range out {
+		out[i] = list.Index(i)
+	}
+	return out
+}
+
+func (c *controller) setText(selector, value string) {
+	safe(func() js.Value {
+		if node, ok := c.query(selector); ok && node.Truthy() {
+			node.Set("textContent", value)
+		}
+		return js.Undefined()
+	})
+}
+
+func (c *controller) setHTML(selector, value string) {
+	safe(func() js.Value {
+		if node, ok := c.query(selector); ok && node.Truthy() {
+			node.Set("innerHTML", value)
+		}
+		return js.Undefined()
+	})
+}
+
+func (c *controller) setAttr(selector, name, value string) {
+	safe(func() js.Value {
+		if node, ok := c.query(selector); ok && node.Truthy() {
+			node.Call("setAttribute", name, value)
+		}
+		return js.Undefined()
+	})
+}
+
+func (c *controller) removeAttr(selector, name string) {
+	safe(func() js.Value {
+		if node, ok := c.query(selector); ok && node.Truthy() {
+			node.Call("removeAttribute", name)
+		}
+		return js.Undefined()
+	})
+}
+
+func (c *controller) value(selector string) string {
+	return c.docString(func() js.Value {
+		if node, ok := c.query(selector); ok && node.Truthy() {
+			return node.Get("value")
+		}
+		return js.Undefined()
+	})
+}
+
+func (c *controller) visible(selector string, show bool) {
+	if show {
+		c.removeAttr(selector, "hidden")
+	} else {
+		c.setAttr(selector, "hidden", "")
+	}
+}
+
+func (c *controller) on(id, event string, fn func(js.Value)) {
+	c.bridge.On(id, event, func(e js.Value) {
+		defer func() { _ = recover() }()
+		fn(e)
+	})
+}
+
+func (c *controller) dataset(node js.Value, key string) string {
+	v, _ := safeString(func() js.Value { return node.Get("dataset").Get(key) })
+	return v
+}
+
+func (c *controller) closest(node js.Value, selector string) (js.Value, bool) {
+	return safe(func() js.Value {
+		if !node.Truthy() {
+			return js.Null()
+		}
+		return node.Call("closest", selector)
+	})
+}
+
+func (c *controller) startLoop() {
+	c.raf = js.FuncOf(func(this js.Value, args []js.Value) any {
+		defer func() { _ = recover() }()
+		if len(args) > 0 {
+			c.tick(args[0].Float())
+		}
+		c.bridge.ScheduleRAF(c.raf)
+		return nil
+	})
+	c.bridge.ScheduleRAF(c.raf)
+}
+
+func (c *controller) tick(now float64) {
+	if c.stage != "flight" || c.done || c.paused || c.flight.Duration <= 0 {
+		return
+	}
+	if c.last == 0 {
+		c.last = now
+	}
+	c.flightElapsed += ((now - c.last) / 1000) * c.rate
+	c.last = now
+	if !c.done && c.flightElapsed >= c.flight.Duration {
+		c.flightElapsed = c.flight.Duration
+		c.done = true
+		c.onLanding()
+		c.render()
+		return
+	}
+	c.draw()
+}
+
+func (c *controller) loadAll() {
+	c.loadCareer()
+	c.loadHangar()
+	c.loadGhosts()
+	c.loadAchievements()
+}

@@ -1,0 +1,15 @@
+{
+  "schema": "foldfly-v6-baseline/1",
+  "tag": "pre-go-baseline",
+  "commit": "9e14dde8bb4f04ffe308991ccc88cfc499292819",
+  "rollbackPackage": {
+    "path": "D:/foldfly-rollback/pre-go-baseline",
+    "present": true,
+    "note": "G0a 冻结包：dist/、package-lock.json、TOOLCHAIN.txt、COMMIT.txt、MANIFEST.sha256；tag 与包均不得删除"
+  },
+  "docs": [
+    "docs/GO-PARITY.md",
+    "docs/GO-REWRITE-PLAN.md",
+    "docs/GOVERNANCE.md"
+  ]
+}

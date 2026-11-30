@@ -3,6 +3,8 @@
 > 依据《Phase 01 — 工程基线、缺陷修复与架构治理》指令建立。基线先行,已确认缺陷与潜在风险分开记录;所有修复经全量回归与原子提交。
 
 > **阅读提示**：§一–§八为 TS/v6 基线历史交付记录，不再是 Go 迁移门禁；目标栈与现行门禁见 §九及 [GO-REWRITE-PLAN.md](GO-REWRITE-PLAN.md)。`当前 = 6` 等版本串为历史记录原文，保留以维持版本一致性测试。
+>
+> **已迁移模块路径对照（§5 归属 G12 收口）**：`src/fold/{engine,geometry,geometry3d,topology}.ts` → `internal/fold/*.go`（机型折序 → `data/planes/*.steps.json` + `internal/fold/planes.go`）；`src/aero/*.ts` → `internal/aero/*.go`（并集 → `internal/geomunion`，3D → `internal/aero/flight3d`，校准 → `cmd/tools/calibrate`）；`src/paper/*.ts` → `internal/paper/*.go` + `internal/paperdata`；`src/game/*.ts` → `internal/game/*/*.go`；`src/i18n/*.ts` → `data/i18n/*.json` + `internal/i18n`；`src/ui/*.ts` → `internal/ui` + `internal/theme`；`src/render/*.ts` → `internal/render2d`；`src/audio/sound.ts` → `internal/audio`；`src/main.ts` → `internal/app` + `cmd/foldflyapp`。未迁移模块（展示型极曲线/诊断、自由设计/吸附/试飞检查、历史/动画等）与正文中的 TS 行号保留为历史记录。
 
 ## 一、工程基线(治理开始时,commit `7b75272`)
 

@@ -36,7 +36,7 @@
 | `roundtrip17.json`、`rawbytes.json` | 17 位往返数值与 `JSON.stringify` 原始字节 SHA-256/hex |
 | `convergence/grid-meta.json` | 收敛网格元数据（不冻结完整 Flight 样本） |
 
-门禁：`make gate-golden` = `node scripts/verify-golden.cjs --reload`，校验 manifest 自哈希、逐文件字节数/SHA-256/只读权限，再重跑导出器并逐文件比对哈希。2026-11-30 实跑：**OK（32 files / 56,700 points）**，manifest SHA-256 `29917aa6…4ed03f`。
+门禁：`make gate-golden` = `node scripts/verify-golden.cjs --reload`，校验 manifest 自哈希、逐文件字节数/SHA-256/只读权限，再重跑导出器并逐文件比对哈希。2026-11-30 实跑：**OK（32 files / 56,700 points）**，manifest SHA-256 `b7c3d2ce…991380a`。合并到 main 后导出器保留首次捕获的 git/toolchain 元数据，避免因 HEAD 或工作树状态变化改写夹具字节。
 
 ## 3. 三层等价门禁
 

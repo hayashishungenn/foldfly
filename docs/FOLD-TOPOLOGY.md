@@ -1,15 +1,17 @@
 # 折纸拓扑与三维几何引擎(Phase 03)
 
+> 路径口径：已迁移模块使用 Go 路径；会话序列化、折叠动画等尚未迁移的部分保留 TS 基线路径。历史成绩、target 与区间不随路径改写变动。
+
 ## 1. 架构总览
 
-Phase 03 采用**并行拓扑层**策略:现有折叠引擎(`engine.ts`)与全部机型折序保持不变,新增纯逻辑模块在其上提供拓扑、来源追踪、统一 3D 输出与历史持久化,避免一次性重写带来的回归风险。
+Phase 03 采用**并行拓扑层**策略:现有折叠引擎(`internal/fold/engine.go`)与全部机型折序(`data/planes/*.steps.json` + `internal/fold/planes.go`)保持不变,新增纯逻辑模块在其上提供拓扑、来源追踪、统一 3D 输出与历史持久化,避免一次性重写带来的回归风险。
 
 | 模块 | 职责 | 说明 |
 |---|---|---|
-| `src/fold/topology.ts` | 面片拓扑追踪 | 与引擎同一 `splitFold` 剖分与层叠顺序;面片 ID/来源链/层叠索引/折痕记录;面积守恒 |
-| `src/fold/geometry-out.ts` | 统一 3D 几何输出 | 面片顶点/法向/面积/层序/来源面片 ID + 包围盒 + 三角网格;兼容 `viewFaces3d` 与 `massFaces3d` 两条既有来源 |
-| `src/fold/geometry-constants.ts` | 统一几何容差 | 全部阈值集中定义(线段 1 µm、面积 1 µm²、裁剪 0.1 nm、内部 0.1 µm、匹配 10 µm),模块间不再各自定义 |
-| `src/fold/history-io.ts` | 折叠会话持久化 | 版本化编码/解码,拒绝损坏与越界存档 |
+| `internal/fold/topology.go` | 面片拓扑追踪 | 与引擎同一 `splitFold` 剖分与层叠顺序;面片 ID/来源链/层叠索引/折痕记录;面积守恒 |
+| `internal/fold/engine.go`(`FoldState.MassFaces3d/ViewFaces3d`)+ `internal/fold/geometry3d.go` | 统一 3D 几何输出 | 面片顶点/法向/面积/层序/来源面片 ID + 包围盒 + 三角网格;兼容 `viewFaces3d` 与 `massFaces3d` 两条既有来源(完整 `geometry-out.ts` 输出待迁移) |
+| `internal/fold/constants.go` | 统一几何容差 | 全部阈值集中定义(线段 1 µm、面积 1 µm²、裁剪 0.1 nm、内部 0.1 µm、匹配 10 µm),模块间不再各自定义 |
+| `src/fold/history-io.ts` | 折叠会话持久化 | 版本化编码/解码,拒绝损坏与越界存档(尚未迁移,保留 TS 基线路径) |
 
 ## 2. 已实现能力(3.1 基线 + Phase 03 增强)
 
@@ -31,13 +33,13 @@ Phase 03 采用**并行拓扑层**策略:现有折叠引擎(`engine.ts`)与全�
 - **任意层序求解**:层序仍用引擎的线性层叠索引;纸袋/锁头的真实局部前后关系为近似,不作全局保证。复杂层序操作会被引擎显式拒绝(`tuckUnder` 越界等),不会静默丢纸。
 - **完整碰撞检测**:零厚度模型下允许符合层序规则的重合面片;非法穿透/铰链矛盾不做通用检测(记录为 Phase 04 及以后)。
 - **任意自由折痕(画折痕即折)**:受限自由折(Phase 03 特性阶段)已支持半平面折 + 现有原语;任意层序与曲面折叠仍不支持。
-- **倾斜翼根投影精度**:`deploySlopedWings` 的截面裁剪为近似(≤0.2%),不影响既有 7 机型(均走精确水平翼根路径)。
-- **动画与几何一致性**:折叠动画由 `animate.ts` 按同一反射变换插值,终点与 `apply` 结果一致(既有测试 `fold-animate`/`fold-geometry3d` 覆盖)。
+- **倾斜翼根投影精度**:`projectSlopedWings`(`internal/fold/engine.go`)的截面裁剪为近似(≤0.2%),不影响既有 7 机型(均走精确水平翼根路径)。
+- **动画与几何一致性**:折叠动画仍由 `src/fold/animate.ts` 按同一反射变换插值(尚未迁移,保留 TS 基线路径),终点与 `internal/fold/engine.go` 的 `Apply` 结果一致(既有测试 `fold-animate`/`fold-geometry3d` 覆盖)。
 
 ## 5. 性能
 
-拓扑追踪单次成本 0.23–0.99 ms(7 机型,20 次均值);面片上限 4000(超出明确抛错)。渲染 3D 网格由 `foldedGeometry3D` 生成,供 Three.js 视图消费。
+拓扑追踪单次成本 0.23–0.99 ms(7 机型,20 次均值);面片上限 4000(超出明确抛错)。渲染 3D 网格由 Go 侧 `internal/fold/topology.go` 的面片/层序与 `internal/fold/geometry3d.go` 的展翼面片提供,供 Three.js 薄桥(`cmd/foldfly/web/three-bridge.js`)视图消费;失败回退 Canvas 2D。
 
 ## 6. 版本与迁移
 
-`FOLD_ENGINE_VERSION = 5` 未变:现有折序几何逐位一致(拓扑层只读不改)。新增 `openRoot` 为兼容扩展(缺省行为不变)。机型迁移验证:7 机型拓扑面片数/3D 面积/层数快照由测试锁定(16/32/76/32/106/32/46 片)。
+`FOLD_ENGINE_VERSION = 5` 未变(TS/v6 基线历史记录;Go 侧权威常量已按 G8 翻转为 6,见 GO-PARITY.md §4):现有折序几何逐位一致(拓扑层只读不改)。新增 `openRoot` 为兼容扩展(缺省行为不变)。机型迁移验证:7 机型拓扑面片数/3D 面积/层数快照由测试锁定(16/32/76/32/106/32/46 片)。
