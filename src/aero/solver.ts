@@ -144,7 +144,10 @@ export function prepareSolver(aero: Aero, options: SolverOptions = {}): SolverCo
   // legacyQualityChannel 仅为历史对照测试保留。
   const qualityForModel = options.legacyQualityChannel ? quality : 1;
   const shapeKeep = model === 'baseline' ? 1 : Math.min(1, qualityForModel * crispNorm);
-  const cambered = model === 'baseline' ? 0 : smoothstep(0.61, 0.655, fullness);
+  // 门控单一来源:integrator 的纵向快速路径直接消费此处结果。皮肤摩擦下界与
+  // 高度力矩实验都使用基础公式,不叠加经验构型门控(与既有快速路径逐位一致)。
+  const empiricalGates = model !== 'baseline' && options.dragModel !== 'skin-friction' && !options.experimentalHeightMoment;
+  const cambered = empiricalGates ? smoothstep(0.61, 0.655, fullness) : 0;
   const enduranceMode = cambered * smoothstep(1.45, 1.68, ar) * smoothstep(0.062, 0.042, sm);
   const penetratorMode = cambered * smoothstep(0.095, 0.12, sm) * smoothstep(1.08, 1.40, slenderness);
   const distanceGliderMode =

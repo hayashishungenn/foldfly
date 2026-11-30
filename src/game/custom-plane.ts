@@ -17,6 +17,13 @@ export const CUSTOM_PLANE_MAX_IMPORT_BYTES = 200000;
 export const CUSTOM_PLANE_MAX_CREASES = 40;
 export const CUSTOM_PLANE_MAX_VERSIONS = 30;
 
+/**
+ * 已知兼容的引擎/设计版本。旧版本不是"无条件改成当前版本":只在矩阵内迁移,
+ * 并记录 migratedFrom 供 UI 提示重新校核;未知版本一律隔离,不静默修复。
+ */
+const KNOWN_FOLD_ENGINE_VERSIONS = new Set([4, FOLD_ENGINE_VERSION]);
+const KNOWN_DESIGN_VERSIONS = new Set([FREESTYLE_DESIGN_VERSION]);
+
 export type PlanePreview = {
   spanM: number;
   wingAreaM2: number;
@@ -36,6 +43,8 @@ export type CustomPlaneVersion = {
   trim: TrimConfig;
   foldEngineVersion: number;
   designVersion: number;
+  /** 从已知旧版本迁移而来(未重新校核几何/成绩)。 */
+  migratedFrom?: {foldEngineVersion?: number; designVersion?: number};
   createdAt: string;
   preview?: PlanePreview;
   /** 该版本的历史成绩引用(只读 ID,不随后续编辑改变) */
@@ -53,6 +62,8 @@ export type CustomPlane = {
   modifiedAt: string;
   currentVersionId: string;
   versions: CustomPlaneVersion[];
+  /** 版本裁剪时的墓碑:保留被裁版本 ID 与其成绩引用,避免悬空。 */
+  retiredVersions?: {id: string; flightIds: string[]}[];
   favorite: boolean;
   lastUsedAt?: string;
   geometryVersion: number;
@@ -112,7 +123,13 @@ function validVersion(v: unknown): v is CustomPlaneVersion {
   if (!Array.isArray(x.creases) || x.creases.length > CUSTOM_PLANE_MAX_CREASES || !x.creases.every(validCrease)) return false;
   if (!validAdjustments(x.adjustments) || !validTrim(x.trim) || !validPreview(x.preview)) return false;
   if (typeof x.foldQuality !== 'number' || x.foldQuality < 0 || x.foldQuality > 1) return false;
-  if (x.designVersion !== FREESTYLE_DESIGN_VERSION || x.foldEngineVersion !== FOLD_ENGINE_VERSION) return false;
+  if (!KNOWN_DESIGN_VERSIONS.has(x.designVersion as number) || !KNOWN_FOLD_ENGINE_VERSIONS.has(x.foldEngineVersion as number)) return false;
+  if (x.migratedFrom !== undefined) {
+    if (!x.migratedFrom || typeof x.migratedFrom !== 'object' || Array.isArray(x.migratedFrom)) return false;
+    const m = x.migratedFrom as Record<string, unknown>;
+    if (!(m.foldEngineVersion === undefined || (Number.isSafeInteger(m.foldEngineVersion) && (m.foldEngineVersion as number) > 0))) return false;
+    if (!(m.designVersion === undefined || (Number.isSafeInteger(m.designVersion) && (m.designVersion as number) > 0))) return false;
+  }
   if (!Array.isArray(x.flightIds) || !x.flightIds.every(id => typeof id === 'string')) return false;
   return true;
 }
@@ -132,7 +149,34 @@ export function validatePlane(p: unknown): p is CustomPlane {
   if (typeof x.currentVersionId !== 'string' || !Array.isArray(x.versions)) return false;
   if (x.versions.length < 1 || x.versions.length > CUSTOM_PLANE_MAX_VERSIONS) return false;
   if (!x.versions.every(validVersion)) return false;
+  if (x.retiredVersions !== undefined) {
+    if (!Array.isArray(x.retiredVersions) || x.retiredVersions.length > CUSTOM_PLANE_MAX_VERSIONS) return false;
+    if (!(x.retiredVersions as unknown[]).every((t: unknown) => {
+      if (!t || typeof t !== 'object') return false;
+      const q = t as Record<string, unknown>;
+      return typeof q.id === 'string' && q.id.length > 0 && Array.isArray(q.flightIds) && q.flightIds.every((id: unknown) => typeof id === 'string');
+    })) return false;
+  }
   return (x.versions as CustomPlaneVersion[]).some(v => v.id === x.currentVersionId);
+}
+
+/** 把已知旧版本的数据搬到当前常量,保留迁移来源供 UI 提示重新校核。 */
+function migratePlane(plane: CustomPlane): CustomPlane {
+  const versions = plane.versions.map(v => {
+    const next = {...v};
+    const migratedFrom: {foldEngineVersion?: number; designVersion?: number} = {...v.migratedFrom};
+    if (v.foldEngineVersion !== FOLD_ENGINE_VERSION) {
+      migratedFrom.foldEngineVersion = v.foldEngineVersion;
+      next.foldEngineVersion = FOLD_ENGINE_VERSION;
+    }
+    if (v.designVersion !== FREESTYLE_DESIGN_VERSION) {
+      migratedFrom.designVersion = v.designVersion;
+      next.designVersion = FREESTYLE_DESIGN_VERSION;
+    }
+    if (Object.keys(migratedFrom).length > 0 || v.migratedFrom) next.migratedFrom = migratedFrom;
+    return next;
+  });
+  return {...plane, versions};
 }
 
 /** 导入:仅 JSON 结构校验,不执行内容;不兼容时返回明确原因。 */
@@ -148,7 +192,9 @@ export function importPlane(raw: string): {ok: true; plane: CustomPlane} | {ok: 
   const record = parsed as Record<string, unknown>;
   if (record.formatVersion !== CUSTOM_PLANE_FORMAT_VERSION) return {ok: false, reason: `格式版本不兼容(需要 v${CUSTOM_PLANE_FORMAT_VERSION})`};
   if (!validatePlane(parsed)) return {ok: false, reason: '机型数据字段缺失或非法(纸张/材质/折痕/调校/版本)'};
-  return {ok: true, plane: structuredClone(parsed)};
+  const migrated = migratePlane(structuredClone(parsed) as CustomPlane);
+  if (!validatePlane(migrated)) return {ok: false, reason: '机型版本迁移失败'};
+  return {ok: true, plane: migrated};
 }
 
 export function exportPlane(plane: CustomPlane): string {
@@ -221,12 +267,20 @@ export function revisePlane(
     createdAt: now,
   };
   if (!validVersion(next)) throw new Error('修改后机型数据非法');
-  const versions = [...plane.versions, next].slice(-CUSTOM_PLANE_MAX_VERSIONS);
+  const all = [...plane.versions, next];
+  const overflow = Math.max(0, all.length - CUSTOM_PLANE_MAX_VERSIONS);
+  const dropped = all.slice(0, overflow);
+  const versions = all.slice(overflow);
+  // 裁剪前给被删版本留墓碑:成绩引用仍可按版本 ID 查询,不静默悬空。
+  const retiredVersions = dropped.length
+    ? [...(plane.retiredVersions ?? []), ...dropped.map(v => ({id: v.id, flightIds: [...v.flightIds]}))].slice(-CUSTOM_PLANE_MAX_VERSIONS)
+    : plane.retiredVersions;
   return {
     ...plane,
     modifiedAt: now,
     currentVersionId: next.id,
     versions,
+    ...(retiredVersions ? {retiredVersions} : {}),
     geometryVersion: plane.geometryVersion + 1,
   };
 }
@@ -239,8 +293,15 @@ export function currentVersion(plane: CustomPlane): CustomPlaneVersion {
 
 /** 给指定版本登记一次历史成绩引用(不影响当前配置)。 */
 export function attachFlightReference(plane: CustomPlane, versionId: string, flightId: string): CustomPlane {
-  return {
-    ...plane,
-    versions: plane.versions.map(v => v.id === versionId ? {...v, flightIds: [...v.flightIds, flightId]} : v),
-  };
+  const versions = plane.versions.map(v => v.id === versionId ? {...v, flightIds: [...v.flightIds, flightId]} : v);
+  const retiredVersions = plane.retiredVersions?.map(t => t.id === versionId ? {...t, flightIds: [...t.flightIds, flightId]} : t);
+  return {...plane, versions, ...(retiredVersions ? {retiredVersions} : {})};
+}
+
+/** 所有版本(含墓碑)的成绩引用,供机库展示历史成绩。 */
+export function allFlightIds(plane: CustomPlane): string[] {
+  return [
+    ...plane.versions.flatMap(v => v.flightIds),
+    ...(plane.retiredVersions ?? []).flatMap(t => t.flightIds),
+  ];
 }

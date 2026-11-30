@@ -33,4 +33,4 @@
 
 ## 4. 版本兼容(2.16)
 
-FLIGHT_MODEL_VERSION = 5;幽灵存档键内嵌 `f5`、分享链接携带 `modelVersion:5`、正式赛 PB 校验 modelVersion;旧版本 ghost/分享可读但显示版本警告,不以新模型重算旧成绩。新增 baseline 求解变体不改变 gameplay 默认路径,无需版本递增。
+当前 FLIGHT_MODEL_VERSION = 6（v6 起默认 gameplay 不再把折痕质量乘进升阻，旧乘数仅作 `legacyQualityChannel` 历史对照）；幽灵存档键内嵌 `f5`（折叠引擎版本）与 `a6`（飞行模型版本），分享链接携带 `modelVersion:6`，正式赛 PB 校验 modelVersion；v5 幽灵/PB 按版本键自然归档，旧分享链接可读但显示版本警告，不以新模型重算旧成绩。新增 baseline 求解变体不改变 gameplay 默认路径，无需版本递增。

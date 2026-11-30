@@ -1,5 +1,5 @@
 import {describe, it, expect} from 'vitest';
-import {renderAeroDeepHtml, renderMaterialInfo, renderPlaneDetail, renderRecordsWall} from '../src/ui/templates';
+import {renderAeroDeepHtml, renderMaterialInfo, renderPlaneDetail, renderRecordsWall, formatSigned} from '../src/ui/templates';
 import {escapeHtml} from '../src/ui/safe';
 import {planes} from '../src/fold/planes';
 import {papers} from '../src/paper/papers';
@@ -10,6 +10,14 @@ import {simulate} from '../src/aero/integrator';
 describe('UI 模板模块(治理 1.9 拆分保护)', () => {
   const dartAero = extract(replay(papers[0], planes.dart.steps.length, planes.dart.steps), 80);
   const dartFlight = simulate(dartAero, {angle: 20, speed: 15, wind: 0, crosswind: 0});
+
+  it('formatSigned 为风速显示保留正确符号(负数/零/正数/缺省)', () => {
+    expect(formatSigned(-3.2)).toBe('-3.2');
+    expect(formatSigned(0)).toBe('+0.0');
+    expect(formatSigned(2.5)).toBe('+2.5');
+    expect(formatSigned(undefined)).toBe('+0.0');
+    expect(formatSigned(Number.NaN)).toBe('+0.0');
+  });
 
   it('renderAeroDeepHtml 输出极曲线与调校手记,无未定义字面量', () => {
     const html = renderAeroDeepHtml(dartFlight, dartAero, {angle: 20, speed: 15, wind: 0, crosswind: 0}, 'dart');

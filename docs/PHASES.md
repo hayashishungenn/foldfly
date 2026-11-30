@@ -3,6 +3,8 @@
 > 依据 2026-11-26《FoldFly 全项目持续开发总指令》制定。总指令只给定目标清单与「Phase 01 至 Phase 12 顺序推进」的执行方式,未定义各阶段内容;本文件是本轮开发对 12 个阶段的具体化,是阶段验收与交付记录的基准。
 > 硬性原则(AGENTS.md)全部继续有效:引擎与渲染彻底分离、气动参数由几何+纸张推导(禁止按机型硬编码)、三个校准锚点数量级吻合、机型是数据文件、引擎逻辑必须有单测。
 
+**编号说明（2026-11-30）**：本文件 Phase 01–09 为 2026-11-26 旧路线编号，其中旧 Phase 07 即精准着陆赛、旧 Phase 08 生涯、旧 Phase 09 成就，均已交付；2026-11-27 起的新指令阶段另有 Phase 02–06（`4d1719e` → `6006854`）。下一条指令阶段统一称「**新指令 Phase 07 收口**」，与旧编号并行记录在文末，此后不再混用两套 Phase 编号。
+
 ## 一、总指令目标 → 阶段映射
 
 | 总指令目标 | 现状(2026-11-26 基线) | 承接阶段 |
@@ -201,3 +203,27 @@
 - **未完成事项**:成就解锁的即时通知(当前为面板查看制);成就不单独存档(每次由状态推导,若未来加"永久解锁"语义需新增存档版本)。
 - **已知限制**:成就完全由可推导状态决定,清空浏览器数据即清空纪录墙(与幽灵/PB 存档同生命周期,口径一致)。
 - **下一阶段依赖条件**:Phase 10(i18n)覆盖全部 UI 文案,工作量集中在前端文案层,不依赖 Phase 09 结构。
+
+---
+
+## 新指令 Phase 07 — 收口阶段（2026-11-30 定义）
+
+> 与上方旧 Phase 01–12 编号并行；新指令 Phase 02–06 已由 `4d1719e`–`6006854` 交付，本阶段为新编号的下一阶段。
+
+- **目标**：对齐物理/文档/存档版本；修复已确认的正确性缺陷；把 Phase 06 已交付的吸附、试飞预检、自定义机型/机库、纸张兼容预检接入 UI 并补 E2E；加固版本迁移；统一求解器与诊断口径；最后收尾旧 Phase 10–12。
+- **版本纪律**：默认共享轨迹相对 v5 已变化（`c6a90a2` 移除折痕质量乘数），故 `FLIGHT_MODEL_VERSION` 5→6；锚点必须逐位不变，v5 幽灵/PB 按版本键归档，旧 `#flight=` 链接只读警告。
+- **任务分组**：G0 版本与文档收口；G1 精准赛排名/PB 与 UI 健壮性；G2 机库版本迁移；G3 纯逻辑接线与 E2E；G4 几何/拓扑与实验 3D 口径；G5 门控/缓存/性能；G6 i18n、E2E 完整化与性能基准。
+- **验收门禁**：`npm test` / `npm run build` / `npm run calibrate`（dart 11.68 m、suzanne 68.33 m·7.94 s、mach5 88.08 m、skyking 29.36 s、zerofighter 28.98 s 逐位不变）/ `npm run e2e`（原 12 条 + 新增路径）/ `npm run flight3d-validate` / `npm run convergence` / `npm run sensitivity`。
+- **交付记录**：见下方「新指令 Phase 07 — 交付记录（2026-11-30）」。
+
+### 新指令 Phase 07 — 交付记录（2026-11-30）
+
+- **实际完成**：G0 版本纪律（`FLIGHT_MODEL_VERSION` 5→6，v5 幽灵/PB 归档，文档事实收口）；G1 精准赛排名/PB 与 UI 符号/启动韧性；G2 机库 v2 信封、兼容迁移、隔离区与版本墓碑；G3 吸附/引导/试飞预检/纸张兼容与机库 UI 全部接线；G4 面片来源按面积+包围盒匹配、`side` 有向面积定侧、`EPS_CLIP` 统一，实验 3D 面积口径/质量校验/触地插值修正（`FLIGHT_3D_MODEL_VERSION` 2）；G5 门控单一来源、极曲线缓存键隔离、二分回放与色板合规；G6 中英 i18n（zh 默认、en 完整、语言偏好持久化、分享链接语言无关）、E2E 完整化、性能基准与 P-01 复核。
+- **关键文件**：`src/aero/{integrator,solver,polar,flight3d}.ts`、`src/game/{competition,achievements,custom-plane,hangar,playback}.ts`、`src/fold/{geometry,geometry-out,topology}.ts`、`src/main.ts`、`src/ui/{templates,workshop}.ts`、`src/i18n/`、`src/render/flight3d.ts`、`e2e/smoke.spec.ts`、`scripts/perf-bench.ts`。
+- **修复问题及根因**：见 `docs/GOVERNANCE.md` 第七节缺陷台账（V-01 / C-01…C-11）；共同根因是版本键与物理脱节、纯逻辑未接线、缓存键未覆盖实验配置、面片来源按序号错配。
+- **版本与锚点**：`FLIGHT_MODEL_VERSION=6`、`FLIGHT_3D_MODEL_VERSION=2`、`HANGAR_VERSION=2`，`FOLD_ENGINE_VERSION` 独立；校准六锚点逐位不变：dart 11.68 m / suzanne 68.33 m·7.94 s / mach5 88.08 m / skyking 29.36 s / zerofighter 28.98 s。史实目标口径保持 69.14 m / 88.31 m / 27.9 s / 29.2 s。
+- **实际执行的测试**：`./node_modules/.bin/vitest run --maxWorkers=2` **57 文件 / 533 用例全部通过**；`npm run build`（tsc + vite，通过）；`npm run calibrate`（六锚点逐位不变）；`npm run e2e` **20/20 通过**（含 i18n、`#design=` 重开、生涯存档、320px 触控目标）；`npm run flight3d-validate`（v2 矩阵确定性一致）；`npm run convergence`（全网格通过）；`npm run sensitivity`（材料趋势无 NaN）；`npm run perf-bench -- docs/PERF-BASELINE.json`（趋势提示）。
+- **通过/失败**：全部通过。修复记录：E2E 路径18 初稿刷新后漏点 `#career-start`（测试步骤错误，已补）；`t()` 变量类型两处 `targetLine?: number` 传入改为 `?? '—'`；i18n 源码扫描测试需剥离 CRLF 行尾注释与行内块注释。性能严格 10% 门禁在本机无代码变动时因 ±20% 测量波动误报，已改为趋势提示并在上面各文档注明。
+- **性能变化**：性能基线见 `docs/PERF-BASELINE.json`（G6c 三次独立运行中位数、批量计时；同机无代码变动波动可达 ±20%，比值仅作趋势提示）；3D 验证矩阵 v2 整表见 `docs/FLIGHT3D-VALIDATION.md`；主包 256.44 kB → 285.81 kB（gzip 92.86 → 103.90 kB，i18n 字典与接线），CSS 23.88 kB、3D 分包 530.87 kB 不变。
+- **已知限制**：实验 6-DOF 3D 引擎不参与 gameplay 成绩；英文界面仅覆盖 UI 文案层，机型名/纸张资料/图鉴史料等静态数据保留中文；幽灵/PB 存档跨版本按设计归档；未提交 commit（工作区改动）。
+- **下一阶段依赖条件**：新 Phase 07 收口完成后方可开启下一阶段；不再使用旧编号 Phase 10–12。

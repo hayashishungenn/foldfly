@@ -1,13 +1,14 @@
 import {describe, it, expect} from 'vitest';
 import {papers} from '../src/paper/papers';
 import {DEFAULT_TRIM} from '../src/paper/trim';
+import {FOLD_ENGINE_VERSION} from '../src/fold/engine';
 import {
   createPlane, revisePlane, currentVersion, exportPlane, importPlane, validatePlane,
-  attachFlightReference, CUSTOM_PLANE_FORMAT_VERSION,
+  attachFlightReference, allFlightIds, CUSTOM_PLANE_FORMAT_VERSION,
 } from '../src/game/custom-plane';
 import {
-  decodeHangar, encodeHangar, upsert, removePlane, renamePlane, toggleFavorite, markUsed,
-  listHangar, compareVersions, historicalFlightIds, hangarStorageKey,
+  decodeHangar, decodeHangarDetailed, encodeHangar, upsert, removePlane, renamePlane, toggleFavorite, markUsed,
+  listHangar, compareVersions, historicalFlightIds, hangarStorageKey, legacyHangarStorageKey,
 } from '../src/game/hangar';
 
 const creases = [{a: [0.5, 0] as [number, number], b: [0.5, 1] as [number, number], kind: 'valley' as const, layer: 'all' as const}];
@@ -94,7 +95,7 @@ describe('个人机库(6.18–6.19)', () => {
     const raw = encodeHangar([...hangar, {id: 'bad'} as never]);
     expect(decodeHangar(raw)).toHaveLength(2);
     expect(decodeHangar('bad json')).toEqual([]);
-    expect(hangarStorageKey).toContain('v1');
+    expect(hangarStorageKey).toContain('v2');
   });
 
   it('版本对比显示事实差异,不宣称成绩提升', () => {
@@ -115,5 +116,47 @@ describe('个人机库(6.18–6.19)', () => {
     expect(renamed.versions).toEqual(p.versions);
     expect(toggleFavorite(renamed).favorite).toBe(true);
     expect(() => renamePlane(p, '  ')).toThrow();
+  });
+});
+
+describe('机库版本迁移与数据安全(新 Phase 07 / G2)', () => {
+  it('已知旧引擎版本导入后迁移并记录来源,未知版本被拒绝', () => {
+    const p = base();
+    const legacy = {...p, versions: [{...p.versions[0], foldEngineVersion: 4}]};
+    const res = importPlane(JSON.stringify(legacy));
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.plane.versions[0].foldEngineVersion).toBe(FOLD_ENGINE_VERSION);
+      expect(res.plane.versions[0].migratedFrom?.foldEngineVersion).toBe(4);
+      expect(validatePlane(res.plane)).toBe(true);
+    }
+    const future = {...p, versions: [{...p.versions[0], foldEngineVersion: 99}]};
+    expect(importPlane(JSON.stringify(future)).ok).toBe(false);
+  });
+
+  it('超出 30 版本裁剪时保留墓碑,历史成绩引用仍可查', () => {
+    let p = base();
+    const firstId = p.currentVersionId;
+    p = attachFlightReference(p, firstId, 'flight-old');
+    for (let i = 0; i < 30; i++) {
+      p = revisePlane(p, {gsm: i % 2 ? 70 : 80}, new Date(Date.UTC(2026, 0, 1 + i)).toISOString());
+    }
+    expect(p.versions).toHaveLength(30);
+    expect(p.versions.some(v => v.id === firstId)).toBe(false);
+    expect(historicalFlightIds(p, firstId)).toEqual(['flight-old']);
+    expect(allFlightIds(p)).toContain('flight-old');
+    const diff = compareVersions(p, p.versions[0].id, p.currentVersionId);
+    expect(diff.geometryVersionDelta).toBe(29);
+  });
+
+  it('非法条目进入隔离区而不被静默覆盖,旧 v1 裸数组存档仍可读', () => {
+    const p = base();
+    const raw = encodeHangar([p, {id: 'bad'} as never], ['unparseable']);
+    const detailed = decodeHangarDetailed(raw);
+    expect(detailed.planes).toHaveLength(1);
+    expect(detailed.rejected).toContain('unparseable');
+    expect(detailed.rejected.some(s => s.includes('bad'))).toBe(true);
+    expect(decodeHangar(JSON.stringify([p, {id: 'bad'}]))).toHaveLength(1);
+    expect(legacyHangarStorageKey).toContain('v1');
   });
 });

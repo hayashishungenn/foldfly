@@ -6,10 +6,13 @@
  */
 import {test, expect, type Page} from '@playwright/test';
 import {foldDraftKey} from '../src/game/fold-draft';
+import {createPlane} from '../src/game/custom-plane';
+import {DEFAULT_TRIM} from '../src/paper/trim';
 import {resolveInteractiveTarget} from '../src/fold/interact';
 import {planes} from '../src/fold/planes';
 import {papers} from '../src/paper/papers';
 import {foldViewport} from '../src/render/fold2d';
+import {en} from '../src/i18n/en';
 
 const BASE = 'http://localhost:4173/';
 
@@ -264,5 +267,183 @@ test.describe('FoldFly 端到端冒烟', () => {
     await page.locator('#throw').click();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     await expect(page.locator('.flight-status')).toContainText('试飞完成', {timeout: 20000});
+    // G6b:窄屏主要操作目标不小于 44px
+    for (const selector of ['#throw', '#pause-flight', '#lang-toggle']) {
+      const box = await page.locator(selector).boundingBox();
+      expect(box, selector).not.toBeNull();
+      expect(box!.height, selector).toBeGreaterThanOrEqual(44);
+    }
+  });
+
+  test('路径11:回看横幅正确显示负侧风符号(C-03 回归)', async ({page}) => {
+    await gotoWorkshop(page);
+    await quickFoldAndFly(page);
+    await page.locator('#mode-comp').click();
+    const setupWind = page.locator('.comp-row .mono').first();
+    for (let i = 0; i < 80; i++) {
+      if (/R1:[^/]*±-/.test((await setupWind.textContent()) ?? '')) break;
+      await page.locator('#comp-reroll-seed').click();
+    }
+    await expect(setupWind).toContainText(/R1:[^/]*±-/);
+    await page.locator('#comp-start').click();
+    await page.locator('#throw').click();
+    await waitThrowCommitted(page);
+    await expect(page.locator('.comp-banner')).toContainText('侧风 -');
+    await expect(page.locator('.comp-banner')).not.toContainText('侧风 +-');
+  });
+
+  test('路径12:存储读取异常仍可进入工坊(C-04 回归)', async ({page}) => {
+    await page.addInitScript(() => {
+      const original = Storage.prototype.getItem;
+      Storage.prototype.getItem = function (key: string) {
+        if (key === 'foldfly-career-v1') throw new DOMException('storage denied', 'SecurityError');
+        return original.call(this, key);
+      };
+    });
+    await page.goto(BASE, {waitUntil: 'domcontentloaded'});
+    await expect(page.locator('h2')).toContainText('从一张纸开始', {timeout: 15000});
+  });
+
+  test('路径13:设计台吸附落点可折出有效折痕并试飞', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#design-start').click();
+    const canvas = page.locator('#fold');
+    await canvas.scrollIntoViewIfNeeded();
+    const box = (await canvas.boundingBox())!;
+    const clickAt = async (cx: number, cy: number) => {
+      await canvas.click({position: {x: (cx / 960) * box.width, y: (cy / 600) * box.height}});
+    };
+    // 第一点靠近纸张中心(吸附半径内),第二点落在中轴线上。
+    await clickAt(484, 282);
+    await clickAt(480, 500);
+    await expect(page.locator('.section-head p').nth(1)).toContainText('1 道折痕');
+    await expect(page.locator('#design-fly')).toBeEnabled();
+    await page.locator('#design-guide-h').click();
+    await expect(page.locator('.section-head p').nth(1)).toContainText('2 道折痕');
+  });
+
+  test('路径14:纸外折痕被设计台明确拒绝', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#design-start').click();
+    const canvas = page.locator('#fold');
+    await canvas.scrollIntoViewIfNeeded();
+    const box = (await canvas.boundingBox())!;
+    const clickAt = async (cx: number, cy: number) => {
+      await canvas.click({position: {x: (cx / 960) * box.width, y: (cy / 600) * box.height}});
+    };
+    await clickAt(20, 20);
+    await clickAt(480, 400);
+    await expect(page.locator('.section-head')).toContainText('折痕端点必须在纸面范围内');
+    await expect(page.locator('#design-fly')).toBeDisabled();
+  });
+
+  test('路径15:机库保存→刷新→载入→试飞→导出/导入往返,恶意名称只作文本', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#design-start').click();
+    await page.locator('#design-guide-center').click();
+    await page.locator('#design-open').click();
+    await page.locator('#design-snap').click(); // 关闭吸附,精确落在 40% 宽度处
+    const canvas = page.locator('#fold');
+    await canvas.scrollIntoViewIfNeeded();
+    const box = (await canvas.boundingBox())!;
+    const sheet = papers.find(p => p.id === 'a4')!;
+    const vp = foldViewport(sheet);
+    const clickSheet = async (x: number, y: number) => {
+      const pixel = vp.toCanvas(x, y);
+      await canvas.click({position: {x: (pixel.x / 960) * box.width, y: (pixel.y / 600) * box.height}});
+    };
+    await clickSheet(sheet.width * 0.4, sheet.height * 0.02);
+    await clickSheet(sheet.width * 0.4, sheet.height * 0.98);
+    await expect(page.locator('.section-head p').nth(1)).toContainText('2 道折痕');
+
+    await page.locator('#design-hangar').click();
+    await expect(page.locator('.hangar-panel')).toBeVisible();
+    await page.locator('#hangar-save').click();
+    await expect(page.locator('.hangar-card')).toHaveCount(1);
+    expect(await page.evaluate(() => localStorage.getItem('foldfly-hangar-v2'))).toContain('"version":2');
+
+    await page.reload({waitUntil: 'domcontentloaded'});
+    await page.locator('#design-start').click();
+    await page.locator('#design-hangar').click();
+    await expect(page.locator('.hangar-card')).toHaveCount(1);
+    await page.locator('.hangar-card').click();
+    await page.locator('#hangar-load').click();
+    await expect(page.locator('.section-head p').nth(1)).toContainText('2 道折痕');
+
+    await page.locator('#design-hangar').click();
+    await page.locator('.hangar-card').first().click();
+    await page.locator('#hangar-export').click();
+    const exported = await page.locator('#hangar-json').inputValue();
+    expect(JSON.parse(exported).formatVersion).toBe(1);
+
+    const malicious = createPlane({
+      name: '"><img src=x onerror=window.__pwned=1>',
+      paper: 'a4', gsm: 80, grade: 'copy',
+      creases: [{a: [0.5, 0], b: [0.5, 1], kind: 'valley', layer: 'all'}],
+      trim: DEFAULT_TRIM,
+    });
+    await page.locator('#hangar-json').fill(JSON.stringify(malicious));
+    await page.locator('#hangar-import').click();
+    await expect(page.locator('.hangar-card')).toHaveCount(2);
+    expect(await page.evaluate(() => (window as unknown as {__pwned?: boolean}).__pwned ?? false)).toBe(false);
+    await expect(page.locator('img[onerror]')).toHaveCount(0);
+    await expect(page.locator('.hangar-card').filter({hasText: '<img'})).toHaveCount(1);
+
+    await page.locator('#hangar-json').fill(exported);
+    await page.locator('#hangar-import').click();
+    await expect(page.locator('.hangar-card')).toHaveCount(2); // 同 ID 覆盖,不重复入库
+    await expect(page.locator('.hangar-card').filter({hasText: '我的纸飞机'})).toHaveCount(1);
+    await page.locator('#hangar-close').click();
+    await expect(page.locator('#design-fly')).toBeEnabled();
+    await page.locator('#design-fly').click();
+    await expect(page.locator('#throw')).toBeVisible();
+  });
+
+  test('路径16:i18n 切换英文后关键文案生效且刷新保持', async ({page}) => {
+    await gotoWorkshop(page);
+    const heading = en['从一张纸开始'];
+    const soundOn = en['声音开启'];
+    expect(heading).toBeTruthy();
+    expect(soundOn).toBeTruthy();
+    await expect(page.locator('h2')).toContainText('从一张纸开始');
+    await page.locator('#lang-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    await expect(page.locator('h2')).toContainText(heading);
+    await expect(page.locator('#sound-toggle')).toHaveText(soundOn);
+    await expect(page.locator('.progress-nav')).toContainText(en['折纸']);
+    await page.reload({waitUntil: 'domcontentloaded'});
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    await expect(page.locator('h2')).toContainText(heading);
+    await page.locator('#lang-toggle').click();
+    await expect(page.locator('h2')).toContainText('从一张纸开始');
+  });
+
+  test('路径17:#design= 链接重开恢复折痕并可试飞', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#design-start').click();
+    await page.locator('#design-guide-center').click();
+    await page.locator('#design-share').click();
+    const hash = await page.evaluate(() => location.hash);
+    expect(hash.startsWith('#design=')).toBe(true);
+    await page.goto(BASE + hash, {waitUntil: 'domcontentloaded'});
+    await page.reload({waitUntil: 'domcontentloaded'});
+    await expect(page.locator('.section-head p').nth(1)).toContainText('1 道折痕');
+    await expect(page.locator('#design-fly')).toBeEnabled();
+  });
+
+  test('路径18:生涯存档恢复后已完成关卡显示成绩', async ({page}) => {
+    await page.addInitScript(() => {
+      localStorage.setItem('foldfly-career-v1', JSON.stringify({
+        version: 1,
+        completed: {'dart-basics': {score: 11.68, finishedAt: '2026-11-30T00:00:00.000Z'}},
+      }));
+    });
+    await page.goto(BASE, {waitUntil: 'domcontentloaded'});
+    await page.locator('#career-start').click();
+    await expect(page.locator('.career-card.done')).toHaveCount(1);
+    await expect(page.locator('.career-card.done')).toContainText('11.68');
+    await page.reload({waitUntil: 'domcontentloaded'});
+    await page.locator('#career-start').click();
+    await expect(page.locator('.career-card.done')).toHaveCount(1);
   });
 });

@@ -71,6 +71,25 @@ describe('统一气动力求解器不变量(Phase 02 / 2.6–2.9, 2.14)', () => 
     expect(Number.isFinite(sol.cl)).toBe(true);
   });
 
+  it('积分采样遥测与统一求解器逐样本一致(G5a)', () => {
+    const env = {...defaultEnvironment(), wind: 0, crosswind: 0, seed: 0};
+    const flight = simulate(aero, {angle: 12, speed: 20, wind: 0});
+    expect(flight.samples.length).toBeGreaterThan(3);
+    for (const sample of flight.samples.filter((_, i) => i % 5 === 0)) {
+      const sol = solveAero(ctx, {
+        position: {x: sample.x, y: sample.y, z: sample.z ?? 0},
+        velocity: {x: sample.vx ?? 0, y: sample.vy ?? 0, z: sample.vz ?? 0},
+        attitude: {pitch: sample.pitch, yaw: sample.psi ?? 0, roll: sample.phi ?? 0},
+        angularVelocity: {pitch: 0, yaw: 0, roll: 0},
+        time: sample.t,
+      }, env);
+      expect(sample.cl).toBeCloseTo(sol.cl, 9);
+      expect(sample.cd).toBeCloseTo(sol.cd, 9);
+      expect(sample.q).toBeCloseTo(sol.dynamicPressure, 9);
+      expect(sample.ax).toBeCloseTo(sol.totalAerodynamicForce.x / aero.mass, 9);
+    }
+  });
+
   it('无门控基准模型:无拱度增升、eOswald ≤ 1,且力仍与空速一致', () => {
     const baseline = prepareSolver(aero, {model: 'baseline'});
     const v5 = prepareSolver(aero, {model: 'v5'});
@@ -131,17 +150,18 @@ describe('模型版本兼容(2.16)', () => {
     const {ghostStorageKey, decodeGhost, encodeGhost} = await import('../src/game/ghost');
     const {encodeFlight, decodeFlight} = await import('../src/game/share');
     const {encodeCompetitionPb, decodeCompetitionPb} = await import('../src/game/competition');
-    expect(FLIGHT_MODEL_VERSION).toBe(5);
+    expect(FLIGHT_MODEL_VERSION).toBe(6);
     const key = ghostStorageKey('dart', 'distance');
     expect(key).toContain('-f5-');
+    expect(key).toMatch(/-a6$/);
     const flight = simulate(aero, {angle: 20, speed: 15, wind: 0});
     const ghost = encodeGhost('distance', flight);
     expect(decodeGhost(ghost, 'distance')).not.toBeNull();
     const hash = encodeFlight({version: 1, plane: 'dart', paper: 'a4', gsm: 80, angle: 20, speed: 15, wind: 0, step: 6});
-    expect(decodeFlight(hash)?.modelVersion).toBe(5);
+    expect(decodeFlight(hash)?.modelVersion).toBe(6);
     const pb = {
       event: 'distance' as const, score: 10, playerName: '选手', plane: 'dart' as const,
-      paper: 'a4' as const, gsm: 80 as const, seed: 1, modelVersion: 5, recordedAt: '',
+      paper: 'a4' as const, gsm: 80 as const, seed: 1, modelVersion: 6, recordedAt: '',
     };
     expect(decodeCompetitionPb(encodeCompetitionPb(pb), 'distance')?.score).toBe(10);
     expect(decodeCompetitionPb(encodeCompetitionPb({...pb, modelVersion: 4}), 'distance')).toBeNull();

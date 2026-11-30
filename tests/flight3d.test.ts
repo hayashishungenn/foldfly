@@ -21,9 +21,26 @@ const throwing: Throw3D = {speed: 15, heading: 0, elevation: 20, roll: 0, omegaP
 
 describe('三维刚体飞行(Phase 05 / 5.12–5.18)', () => {
   it('版本独立标识;默认二维结果不受三维模块影响', () => {
-    expect(FLIGHT_3D_MODEL_VERSION).toBe(1);
+    expect(FLIGHT_3D_MODEL_VERSION).toBe(2);
     const legacy = simulate3D(initialState3D(throwing, body.inertia, env), body.exposed, aero, body.inertia, env);
-    expect(legacy.modelVersion).toBe(1);
+    expect(legacy.modelVersion).toBe(2);
+  });
+
+  it('三维质量与面积口径与几何交叉校验,翼面积缩放线性作用于气动力', () => {
+    expect(() => buildRigidBody(state, sheet, program, 80, {...aero, mass: aero.mass * 2})).toThrow(/质量/);
+    expect(() => buildRigidBody(state, sheet, program, 80, {...aero, wingArea: 0})).toThrow(/面积/);
+    const init = initialState3D(throwing, body.inertia, env);
+    // 去掉机身侧阻(与翼面积无关),只隔离翼面气动力;等比缩放翼展/弦长保持展弦比与 cd0 中的 span·chord/S 不变
+    const k = 2, root = Math.sqrt(k);
+    const noSide = {...aero, bodySideArea: 0};
+    const scaled = {...noSide, wingArea: noSide.wingArea * k, span: noSide.span * root, chord: noSide.chord * root};
+    const base = forcesAt(init, body.exposed, noSide, body.inertia, env);
+    const doubled = forcesAt(init, body.exposed, scaled, body.inertia, env);
+    const gravity = body.inertia.mass * env.gravity;
+    for (const axis of ['x', 'y', 'z'] as const) {
+      const offset = axis === 'y' ? -gravity : 0;
+      expect(doubled.force[axis] - offset).toBeCloseTo(2 * (base.force[axis] - offset), 9);
+    }
   });
 
   it('自由刚体解析:无气动力时匀速直线运动(力矩=0)', () => {

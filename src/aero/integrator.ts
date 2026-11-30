@@ -1,11 +1,12 @@
 import type {Aero} from './extract';
 import {coefficients, pitchAcceleration} from './model';
-import {creaseCrispness} from '../paper/material';
 import {defaultEnvironment, prepareSolver, solveAero, type Environment, type SolverContext, type AeroSolution} from './solver';
 import type {MaterialProfile} from '../paper/material';
 
-/** Increment when gameplay physics changes enough to alter shared trajectories. */
-export const FLIGHT_MODEL_VERSION = 5;
+/** Increment when gameplay physics changes enough to alter shared trajectories.
+ * v6: default 2D gameplay no longer applies the v4/v5 crease-quality lift/drag
+ * multiplier (legacyQualityChannel keeps it for historical comparison only). */
+export const FLIGHT_MODEL_VERSION = 6;
 export type Throw = {angle: number; speed: number; wind: number; crosswind?: number};
 export type Sample = {
   t: number; x: number; y: number; pitch: number;
@@ -106,6 +107,7 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
     dragModel: options.dragModel,
     experimentalHeightMoment: options.experimentalHeightMoment,
     foldQuality: options.foldQuality,
+    legacyQualityChannel: options.legacyQualityChannel,
     ...(options.material ? {material: options.material} : {}),
   });
   const env: Environment = {
@@ -135,45 +137,15 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
   let landed = false;
 
   // Dimensionless geometry ratios (all translation-invariant)
-  const fullness = a.wingArea / Math.max(1e-6, a.span * a.chord);
-  const sm = (a.aerodynamicCenter.y - a.cg.y) / Math.max(1e-6, a.chord);
   const ar = a.aspectRatio;
   const slenderness = a.chord / Math.max(1e-6, a.span);
   const bodyRatio = (a.bodySideArea ?? 0) / Math.max(1e-6, a.wingArea);
 
-  // v4 逐位兼容的纵向快速路径门控(与 solver.prepareSolver 同源公式,此处保留原运算顺序)
-  const quality = options.foldQuality ?? 1;
-  const cambered = (() => {
-    const fullness = a.wingArea / Math.max(1e-6, a.span * a.chord);
-    const t = Math.max(0, Math.min(1, (fullness - 0.61) / 0.045));
-    return options.dragModel === 'skin-friction' || options.experimentalHeightMoment ? 0 : t * t * (3 - 2 * t);
-  })();
-  const enduranceMode = (() => {
-    const ar = a.aspectRatio, sm = (a.aerodynamicCenter.y - a.cg.y) / Math.max(1e-6, a.chord);
-    const st = (e0: number, e1: number, x: number) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
-    return cambered * st(1.45, 1.68, ar) * st(0.062, 0.042, sm);
-  })();
-  const penetratorMode = (() => {
-    const sm = (a.aerodynamicCenter.y - a.cg.y) / Math.max(1e-6, a.chord), sl = a.chord / Math.max(1e-6, a.span);
-    const st = (e0: number, e1: number, x: number) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
-    return cambered * st(0.095, 0.12, sm) * st(1.08, 1.4, sl);
-  })();
-  const distanceGliderMode = (() => {
-    const sm = (a.aerodynamicCenter.y - a.cg.y) / Math.max(1e-6, a.chord), sl = a.chord / Math.max(1e-6, a.span);
-    const st = (e0: number, e1: number, x: number) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
-    return cambered * (1 - enduranceMode) * (1 - penetratorMode) * st(0.92, 1.04, sl) * st(0.088, 0.068, sm);
-  })();
-  // Phase 04 / 4.7:快速路径同样默认不把折痕质量乘进升阻;legacy 通道仅对照
-  const qualityForModel = options.legacyQualityChannel ? quality : 1;
-  const shapeKeep = (() => {
-    const crisp = options.material ? creaseCrispness(options.material.grade.id) / creaseCrispness('copy') : 1;
-    return Math.min(1, qualityForModel * crisp);
-  })();
-  const forceScale = options.legacyQualityChannel
-    ? {lift: 1 - 0.1 * (1 - quality), drag: 1 + 0.25 * (1 - quality)}
-    : {lift: 1, drag: 1};
-  // 配平用有限翼斜率(与 model.ts 俯仰阻尼斜率不同,两者不可混用)
-  const clSlope = (Math.PI * a.aspectRatio) / (1 + Math.sqrt(1 + (a.aspectRatio / 2) ** 2));
+  // G5a:门控单一来源。运算顺序保持 solver.prepareSolver 的原公式,
+  // 纵向快速路径与 solveAero 遥测不再各算一套(同输入逐位一致)。
+  const gates = solverCtx.gates;
+  const {cambered, enduranceMode, penetratorMode, distanceGliderMode, shapeKeep, clSlope} = gates;
+  const forceScale = {lift: gates.forceLift, drag: gates.forceDrag};
   const samples: Sample[] = [makeSample(t, x, y, pitch, z, psi, phi, {x: vx, y: vy, z: vz}, solverCtx, env, t)];
   for (let i = 0; i < hz * 60; i++) {
     const oldX = x;

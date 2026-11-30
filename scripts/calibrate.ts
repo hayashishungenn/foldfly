@@ -31,7 +31,7 @@ for(const paper of papers){
   console.log(`${paper.name.padEnd(10)} ${gsm} gsm 质量 ${(properties.mass*1000).toFixed(2)} g 翼载 ${(properties.mass/properties.wingArea).toFixed(3)} kg/m² 距离 ${flight.distance.toFixed(2)} m 滞空 ${flight.duration.toFixed(2)} s${flight.landed?'':'（未落地）'}`);
  }
 }
-console.log('\n材料参数对照（经验参数库估算，非实测；Phase 01 未耦合进飞行物理）');
+console.log('\n材料参数对照（经验参数库估算，非实测；折痕利落度经定形保持通道作用于物理）');
 for(const grade of grades){
  for(const gsm of [80]){
   const p=materialProfile(grade.id,gsm);

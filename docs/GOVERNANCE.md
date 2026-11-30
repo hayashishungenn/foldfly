@@ -7,9 +7,10 @@
 | 项 | 值 |
 |---|---|
 | 测试文件 / 用例 | 40 文件 / 338 用例,**全部通过**(vitest,约 5 s) |
+| 当前基线（Phase 07 收口） | 57 文件 / 533 用例全部通过(vitest,约 15 s);e2e 20/20(约 47 s);主包 285.81 kB(gzip 103.90)、CSS 23.88 kB、3D 分包 530.87 kB |
 | 构建 | tsc + vite,产物 JS 205.65 kB(gzip 72.64)+ 3D 视图分包 530.77 kB(gzip 132.21)+ CSS 14.94 kB;含 tsc 全量类型检查,约 2.0 s |
 | 折纸引擎版本 | FOLD_ENGINE_VERSION = 5 |
-| 飞行模型版本 | FLIGHT_MODEL_VERSION = 5(v4 折痕质量/材质通道 + v5 侧向物理);幽灵存档 v4;生涯存档 v1;自由设计 v1 |
+| 飞行模型版本 | 治理基线（commit `7b75272`）= 5（v4 折痕质量/材质通道 + v5 侧向物理）；当前 = 6（v6 默认移除折痕质量乘数，旧乘数仅作 `legacyQualityChannel` 历史对照；幽灵存档 v4、生涯存档 v1、自由设计 v1，v5 幽灵/PB 按版本键归档） |
 | 机型(7) | dart 6 步 / suzanne 11 步 / mach5 9 步 / skyking 19 步 / zerofighter 19 步(工程近似)/ nakamura 8 步 / blackburn 8 步 |
 | 纸张 | 5 规格(A4/US Letter/正方形/A5/B5)× 3 克重(70/80/100)× 5 材质 |
 | 校准锚点(A4,默认材质,完美折痕) | dart 11.68 m(0°/20 m/s)· suzanne 68.33 m/7.94 s(0°/28)· mach5 88.08 m(40°/28)· skyking 29.36 s(20°/8)· zerofighter 28.98 s(20°/8,对标 29.2 里程碑) |
@@ -59,7 +60,7 @@
   7. 四人 12 投完赛与排名 ✅
   8. 个人最佳刷新后持久化 ✅
   9. 320px 窄屏基本流程 ✅
-- **结果**:9/9 通过(约 36 s)。撤销/重做/自动演示路径由 vitest 单测(fold-interact/operations)覆盖。
+- **结果**:治理基线 9/9 通过(约 36 s)。撤销/重做/自动演示路径由 vitest 单测(fold-interact/operations)覆盖;Phase 07 后 E2E 扩至 20/20(约 47 s),撤销/重做、i18n、`#flight=`/`#design=` 重开、生涯存档、320px 触控目标均已覆盖。
 
 ## 五、状态机与架构(1.8/1.9)
 
@@ -69,5 +70,26 @@
 ## 六、遗留事项
 
 1. 状态机进一步收敛(30+ 模块变量 → 结构化 store)为渐进任务,本轮完成转换集中化与文档化。
-2. e2e 覆盖不含撤销/重做浏览器路径(单测已覆盖逻辑)与 Web Audio 内容断言。
+2. e2e 覆盖已补撤销/重做、重开链接、生涯存档与触控目标;Web Audio 内容断言仍未覆盖。
 3. convergence 偶发贴边(P-01)留待积分器专项。
+
+## 七、新指令 Phase 07 收口记录（2026-11-30）
+
+> 本节采用新阶段编号；旧 Phase 10–12 已在本阶段合并交付。实测测试/构建数字与锚点见 `docs/PHASES.md` 文末交付记录。
+
+| 编号 | 位置 | 问题 | 处置 | 验收 |
+|---|---|---|---|---|
+| V-01 | integrator/文档 | `FLIGHT_MODEL_VERSION` 与文档不一致，v6 物理变化未升版本 | 常量升 6；幽灵/PB/分享按版本隔离，v5 旧档归档；源码/文档一致性测试 | ✅ `tests/model-version.test.ts` + 全锚点零漂移 |
+| C-01/C-02 | competition.ts | 精准赛排名方向反、缺项当最好、零偏差 PB 被拒 | 统一升序 rank 与最差哨兵、PB 允许 0 分 | ✅ `tests/accuracy.test.ts` 反例 + 零分往返 |
+| C-03/C-04 | main.ts | 负侧风符号优先级错误、生涯读取异常导致白屏 | `formatSigned()` + 启动读取 try/catch | ✅ e2e 路径 11/12 |
+| C-05 | main.ts | Phase 06 纯逻辑未接线 | 吸附/引导/预检/纸张兼容与机库 UI 全接入 | ✅ e2e 路径 13–15 |
+| C-06 | custom-plane/hangar | 引擎升级后机库静默丢弃、版本裁剪悬空 | v2 信封、兼容矩阵迁移、隔离区、墓碑 | ✅ `tests/custom-plane.test.ts` |
+| C-07 | fold/geometry-out | 面片来源按序号错配、`side` 无效、`clip` 容差硬编码 | 面积+包围盒匹配、有向面积定侧、统一 `EPS_CLIP` | ✅ 面片一一对应与面积守恒测试 |
+| C-08 | solver/polar | 门控重复实现、缓存键漏配置 | `prepareSolver().gates` 单一来源；缓存按模型/阻力/材质/折痕/风等隔离 | ✅ 逐样本等价 + `tests/polar-cache.test.ts` |
+| C-09 | aero/flight3d | 翼面积口径与 `extract.wingArea` 不闭合、触地插值偏移 | 统一缩放、质量交叉校验、几何最低点插值；版本升 v2 | ✅ `npm run flight3d-validate` 整表更新 |
+| C-10 | README/文档 | 规格/材质数量、折痕乘数、Zero Fighter 几何描述陈旧 | 按实测代码事实改写并保留史实口径 | ✅ 文档一致性测试 |
+| C-11 | playback/render | 每帧全数组扫描、render 全量重算、3D 色板越界 | 二分+WeakMap 前缀缓存、render 输入签名记忆化、色值改 DESIGN token | ✅ 逐位等价测试 + 色板扫描测试 + `npm run perf-bench` |
+
+**P-01 复核**：当前最差收敛工况为 nakamura / A4 / 80 gsm / 75° / 28 m/s，240 vs 960 Hz 落点差 0.0111 m（阈值 0.1 m 未放宽）；已在 `tests/integrator-convergence.test.ts` 加固定工况守卫。性能基线见 `docs/PERF-BASELINE.json`（三次独立运行中位数，批量计时）；`npm run perf-bench -- docs/PERF-BASELINE.json` 输出趋势比值。本机无代码变动的连续运行波动可达 ±20%，比值仅作提示，发布门禁以锚点、全量测试与 P-01 固定工况为准。
+
+**i18n 边界**：界面文案集中在 `src/i18n/`，中文默认、英文完整；`src/fold/`、`src/aero/`、`src/paper/` 中的机型名/纸张资料/图鉴史料是静态数据，英译界面保留原文，不翻译专有名词与出处。

@@ -24,4 +24,4 @@ export function centroid(p:Polygon):Point {
 }
 export function side(p:Point,a:Point,b:Point):number {return (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x)}
 export function reflect(p:Point,a:Point,b:Point):Point {const dx=b.x-a.x,dy=b.y-a.y,t=((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy);return {x:2*(a.x+t*dx)-p.x,y:2*(a.y+t*dy)-p.y}}
-export function clip(p:Polygon,a:Point,b:Point,sign:number):Polygon {const out:Polygon=[]; p.forEach((v,i)=>{const w=p[(i+1)%p.length],d=side(v,a,b)*sign,e=side(w,a,b)*sign;if(d>=-1e-10)out.push(v);if((d>1e-10&&e< -1e-10)||(d< -1e-10&&e>1e-10)){const t=d/(d-e);out.push({x:v.x+t*(w.x-v.x),y:v.y+t*(w.y-v.y)})}});return out}
+export function clip(p:Polygon,a:Point,b:Point,sign:number):Polygon {const out:Polygon=[]; p.forEach((v,i)=>{const w=p[(i+1)%p.length],d=side(v,a,b)*sign,e=side(w,a,b)*sign;if(d>=-EPS_CLIP)out.push(v);if((d>EPS_CLIP&&e< -EPS_CLIP)||(d< -EPS_CLIP&&e>EPS_CLIP)){const t=d/(d-e);out.push({x:v.x+t*(w.x-v.x),y:v.y+t*(w.y-v.y)})}});return out}

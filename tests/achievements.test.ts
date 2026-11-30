@@ -1,6 +1,7 @@
 import {describe, it, expect} from 'vitest';
 import {achievements, evaluateAchievements, collectAchievementContext, type AchievementContext} from '../src/game/achievements';
 import {createCareerState, completeChallenge, careerChallengeById, encodeCareer} from '../src/game/career';
+import {FLIGHT_MODEL_VERSION} from '../src/aero/integrator';
 
 const emptyCtx: AchievementContext = {ghosts: {}, competitionPbs: {}, career: null, hasDesign: false};
 const ctx = (over: Partial<AchievementContext>): AchievementContext => ({...emptyCtx, ...over});
@@ -61,11 +62,11 @@ describe('成就系统(Phase 09 纯判定)', () => {
 
   it('collectAchievementContext 从注入键聚合(幽灵取最大、PB/生涯/设计)', () => {
     const store: Record<string, string> = {
-      'foldfly-ghost-v4-dart-distance-sig-f5-a5': JSON.stringify({version: 4, mode: 'distance', flight: {samples: [], distance: 30, duration: 3, height: 2, landed: true}}),
-      'foldfly-ghost-v4-dart-distance-sig-f6-a6': JSON.stringify({version: 4, mode: 'distance', flight: {samples: [], distance: 45, duration: 3.4, height: 2, landed: true}}),
-      'foldfly-ghost-v4-suzanne-duration-sig-f7-a7': JSON.stringify({version: 4, mode: 'duration', flight: {samples: [], distance: 60, duration: 8.2, height: 2, landed: true}}),
-      'foldfly-ghost-v4-broken-distance-sig-f8-a8': '{broken json',
-      'foldfly.competition.pb.v1.accuracy': JSON.stringify({event: 'accuracy', score: 2.4, playerName: '选手', plane: 'dart', paper: 'a4', gsm: 80, seed: 1, modelVersion: 5, recordedAt: ''}),
+      'foldfly-ghost-v4-dart-distance-sig-f5-a5': JSON.stringify({version: 4, mode: 'distance', flight: {samples: [], distance: 90, duration: 9, height: 2, landed: true}}),
+      'foldfly-ghost-v4-dart-distance-sig-f5-a6': JSON.stringify({version: 4, mode: 'distance', flight: {samples: [], distance: 45, duration: 3.4, height: 2, landed: true}}),
+      'foldfly-ghost-v4-suzanne-duration-sig-f5-a6': JSON.stringify({version: 4, mode: 'duration', flight: {samples: [], distance: 60, duration: 8.2, height: 2, landed: true}}),
+      'foldfly-ghost-v4-broken-distance-sig-f5-a6': '{broken json',
+      'foldfly.competition.pb.v1.accuracy': JSON.stringify({event: 'accuracy', score: 2.4, playerName: '选手', plane: 'dart', paper: 'a4', gsm: 80, seed: 1, modelVersion: FLIGHT_MODEL_VERSION, recordedAt: ''}),
       'foldfly-career-v1': encodeCareer(completeChallenge(createCareerState(), careerChallengeById('dart-basics')!, 11)),
       'foldfly-design-v1': '{"version":1}',
     };

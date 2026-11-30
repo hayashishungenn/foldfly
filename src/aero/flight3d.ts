@@ -22,7 +22,7 @@ import type {Point3} from '../fold/geometry3d';
 import type {Environment} from './solver';
 import type {TrimConfig} from '../paper/trim';
 
-export const FLIGHT_3D_MODEL_VERSION = 1;
+export const FLIGHT_3D_MODEL_VERSION = 2;
 
 /** 三维风场查询接口(5.5):由位置与时间返回局部空气速度 m/s。 */
 export type WindField = (position: Vec3, t: number) => Vec3;
@@ -134,7 +134,11 @@ export function buildRigidBody(
   const inertia = inertiaFromFaces(facePoints, gsm);
   // 暴露面:层序最低的可见面(其余为被覆盖层,不重复产生升力)
   const exposed = faces.filter(f => f.kind !== 'body' ? f.layer === 0 : true);
-  void aero;
+  // 质量/面积交叉校验:3D 面片积分必须与二维几何+克重推导值闭合,不靠机型 ID 补齐
+  if (!(aero.mass > 0) || !Number.isFinite(aero.mass) || Math.abs(inertia.mass - aero.mass) / aero.mass > 1e-6) {
+    throw new Error(`三维质量与几何/克重不一致:${inertia.mass} vs ${aero.mass}`);
+  }
+  if (!(aero.wingArea > 0) || !Number.isFinite(aero.wingArea)) throw new Error('有效气动面积无效');
   return {faces, inertia, exposed};
 }
 
@@ -210,6 +214,9 @@ export function forcesAt(
   // 只有近似水平的翼面产生升力;机身竖直纸面只提供侧面阻力(避免把折层重复当机翼)
   const lifting = faces.filter(f => f.area > 1e-8 && f.normal.y > 0.5);
   const totalLiftingArea = Math.max(1e-9, lifting.reduce((s, f) => s + f.area, 0));
+  if (!(aero.wingArea > 0) || !Number.isFinite(aero.wingArea)) throw new Error('有效气动面积无效');
+  // 全机统一按 extract 的翼面积缩放,ΣF_lift = q·S_ref·CL,不再按 ΣAᵢ²/ΣAᵢ 缩小。
+  const areaScale = aero.wingArea / totalLiftingArea;
   let speedAccum = 0;
   let opacity = 0;
   let alphaAccum = 0;
@@ -232,8 +239,6 @@ export function forcesAt(
     const alpha = Math.asin(Math.max(-1, Math.min(1, -cosA))); // 来流自下而上为正迎角
     const beta = Math.asin(Math.max(-1, Math.min(1, dot(flow, r))));
     const c = coefficients(alpha, aero, v);
-    // 每片按其面积占比缩放,避免多个重叠层重复产生完整机翼升力
-    const areaScale = face.area / totalLiftingArea;
     let liftDir = sub(normal, scale(flow, dot(normal, flow)));
     if (length(liftDir) < 1e-8) liftDir = rotate(st.q, up);
     liftDir = normalize(liftDir);
@@ -262,6 +267,17 @@ export function forcesAt(
 
 function bodyAxesFor(q: Quat) {
   return {n: rotate(q, vec(1, 0, 0)), r: rotate(q, vec(0, 0, 1)), up: rotate(q, vec(0, 1, 0))};
+}
+
+/** 姿态与时间无关:按真实折叠顶点求当前最低点高度(而非重心高度)。 */
+function lowestPointY(st: Flight3DState, faces: readonly Face3D[], cg: Vec3): number {
+  return faces.reduce(
+    (min, face) => face.vertices.reduce(
+      (m, v) => Math.min(m, add(st.position, rotate(st.q, sub(v, cg))).y),
+      min,
+    ),
+    Infinity,
+  );
 }
 
 /** RK2 中点积分的导数(5.12)。 */
@@ -308,6 +324,7 @@ export function simulate3D(
   let maxSpeed = length(st.velocity);
   let turns = 0;
   let lastHeading = Math.atan2(st.velocity.z, st.velocity.x);
+  let lastLowest = lowestPointY(st, faces, inertia.cg);
   const steps = Math.floor(maxTime * hz);
 
   for (let i = 0; i < steps; i++) {
@@ -333,11 +350,11 @@ export function simulate3D(
       contact = {kind: 'numeric', point: {...start.position}, t: start.t};
       break;
     }
-    // 几何最低点接触(5.14):用实际折叠顶点而非仅重心
-    const lowest = Math.min(...faces.map(f => f.vertices.reduce((s, v) => Math.min(s, add(next.position, rotate(next.q, sub(vec(v.x, v.y, v.z), inertia.cg))).y), Infinity)));
+    // 几何最低点接触(5.14):起止两端都用实际折叠顶点,插值按最低点过零比例
+    const lowest = lowestPointY(next, faces, inertia.cg);
     const outOfBounds = Math.abs(next.position.x) > env.bounds.x || Math.abs(next.position.z) > env.bounds.z;
     if (lowest <= 0 || next.position.y > env.ceiling || outOfBounds) {
-      const frac = lowest < start.position.y ? Math.max(0, Math.min(1, start.position.y / Math.max(1e-9, start.position.y - lowest))) : 1;
+      const frac = lowest < lastLowest ? Math.max(0, Math.min(1, lastLowest / Math.max(1e-9, lastLowest - lowest))) : 1;
       const point = add(start.position, scale(sub(next.position, start.position), frac));
       contact = {
         kind: lowest <= 0 ? 'ground' : next.position.y > env.ceiling ? 'ceiling' : 'wall',
@@ -359,6 +376,7 @@ export function simulate3D(
     turns += delta;
     lastHeading = heading;
     st = next;
+    lastLowest = lowest;
     if (i % sampleEvery === 0) samples.push(sample(st, d1.a));
   }
   if (!contact) {

@@ -96,4 +96,52 @@ describe('精准着陆赛(Phase 07 纯逻辑)', () => {
     expect(decodeCompetitionPb(encodeCompetitionPb(pb), 'accuracy')?.score).toBeCloseTo(1.2, 6);
     expect(decodeCompetitionPb(encodeCompetitionPb(pb), 'distance')).toBeNull();
   });
+
+  it('多回合排名按最优偏差优先、次优偏差决胜,bestScore 取最小值', () => {
+    let match = createCompetitionMatch({
+      event: 'accuracy',
+      paper: 'a4',
+      gsm: 80,
+      seed: 8,
+      players: [
+        {id: 'a', name: '选手 A', plane: 'dart'},
+        {id: 'b', name: '选手 B', plane: 'dart'},
+      ],
+    });
+    const target = match.accuracyTarget!;
+    const throwAt = (miss: number) => {
+      const turn = currentTurn(match)!;
+      const flight = {distance: target + miss, duration: 2, height: 2, landed: true, drift: 0};
+      match = recordCompetitionThrow(match, {angle: 20, speed: 15, wind: turn.wind, crosswind: turn.crosswind}, flight).match;
+    };
+    // A 三回合偏差 [1,5,9],B [1,4,10]:同为 1 时 B 的次优 4 更接近靶线。
+    throwAt(1); throwAt(1);
+    throwAt(5); throwAt(4);
+    throwAt(9); throwAt(10);
+    const standings = computeStandings(match);
+    expect(standings[0].player.id).toBe('b');
+    expect(standings[0].rank).toBe(1);
+    expect(standings[1].player.id).toBe('a');
+    expect(standings[1].rank).toBe(2);
+    expect(standings[0].bestScore).toBeCloseTo(1, 6);
+    expect(standings[0].bestThrow?.score).toBeCloseTo(1, 6);
+    expect(standings[1].bestScore).toBeCloseTo(1, 6);
+  });
+
+  it('精准赛满分(偏差 0)可以存档,距离赛零分仍被拒绝', () => {
+    const pb = {
+      event: 'accuracy' as const,
+      score: 0,
+      playerName: '满分选手',
+      plane: 'dart' as const,
+      paper: 'a4' as const,
+      gsm: 80 as const,
+      seed: 5,
+      modelVersion: FLIGHT_MODEL_VERSION,
+      recordedAt: '2026-11-26T00:00:00Z',
+    };
+    expect(decodeCompetitionPb(encodeCompetitionPb(pb), 'accuracy')?.score).toBe(0);
+    expect(decodeCompetitionPb(encodeCompetitionPb(pb), 'distance')).toBeNull();
+    expect(decodeCompetitionPb(encodeCompetitionPb({...pb, event: 'distance', score: 0}), 'distance')).toBeNull();
+  });
 });

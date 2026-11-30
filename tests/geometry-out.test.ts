@@ -42,6 +42,22 @@ describe('统一三维几何输出(Phase 03 / 3.11)', () => {
     }
   });
 
+  it('面片来源按几何匹配,与拓扑面片一一对应(含拆半机身机型)', () => {
+    for (const def of Object.values(planes)) {
+      const state = replay(sheet, def.steps.length, def.steps);
+      const topo = traceTopology(sheet, def.steps);
+      const geo = foldedGeometry3D(state, sheet, def.steps, topo.patches);
+      const byId = new Map(topo.patches.map(p => [p.id, p]));
+      expect(geo.faces.length, def.id).toBe(topo.patches.length);
+      expect(new Set(geo.faces.map(f => f.sourcePatchId)).size, def.id).toBe(topo.patches.length);
+      for (const face of geo.faces) {
+        const patch = byId.get(face.sourcePatchId!);
+        expect(patch, def.id).toBeDefined();
+        expect(area(patch!.polygon), def.id).toBeCloseTo(face.area, 9);
+      }
+    }
+  });
+
   it('任意倾斜翼根(openRoot):展翼面积守恒且输出 3D 几何', () => {
     const steps: FoldStep[] = [
       {title: '中线', description: '', kind: 'valley', a: [0.5, 0], b: [0.5, 1], sign: 1},

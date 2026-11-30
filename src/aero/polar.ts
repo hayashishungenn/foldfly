@@ -1,6 +1,19 @@
 import type {Aero} from './extract';
-import {simulate, type Flight, type Throw} from './integrator';
-import {defaultEnvironment, prepareSolver, solveAero, type SolverContext} from './solver';
+import {simulate, type Flight, type Throw, type SimulationOptions} from './integrator';
+import {defaultEnvironment, prepareSolver, solveAero, type SolverContext, type SolverOptions} from './solver';
+
+/** 求解器上下文缓存键:同一几何在不同阻力模型/材质/折痕质量下不得复用。 */
+function solverContextKey(options: SolverOptions): string {
+  const m = options.material;
+  return JSON.stringify([
+    options.model ?? 'v5',
+    options.dragModel ?? 'empirical',
+    m ? `${m.grade.id}:${m.gsm}` : '',
+    options.foldQuality ?? 1,
+    options.legacyQualityChannel ?? false,
+    options.experimentalHeightMoment ?? false,
+  ]);
+}
 
 export type PolarPoint = {
   alphaDeg: number;
@@ -124,17 +137,23 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
  * and airspeed `v` (m/s), including the geometry-derived folded-leading-edge camber
  * and Oswald efficiency from the flight integrator.
  */
-const solverContexts = new WeakMap<Aero, SolverContext>();
+const solverContexts = new WeakMap<Aero, Map<string, SolverContext>>();
 
 /**
  * 条件化参考系数(2.11):固定水平姿态、高度 1.5 m、无角速度的稳态参考曲线,
  * 由统一求解器给出;**不是任意时刻的非定常实时气动力**(那由 Flight.samples 记录)。
  */
-export function effectiveCoefficients(alpha: number, a: Aero, v = 6): {cl: number; cd: number} {
-  let ctx = solverContexts.get(a);
+export function effectiveCoefficients(alpha: number, a: Aero, v = 6, options: SolverOptions = {}): {cl: number; cd: number} {
+  const key = solverContextKey(options);
+  let byKey = solverContexts.get(a);
+  if (!byKey) {
+    byKey = new Map();
+    solverContexts.set(a, byKey);
+  }
+  let ctx = byKey.get(key);
   if (!ctx) {
-    ctx = prepareSolver(a, {});
-    solverContexts.set(a, ctx);
+    ctx = prepareSolver(a, options);
+    byKey.set(key, ctx);
   }
   const sol = solveAero(ctx, {
     position: {x: 0, y: 1.5, z: 0},
@@ -224,7 +243,7 @@ export function computeStabilityModes(a: Aero, speed = 5, maxLd = 6): StabilityM
   };
 }
 
-const polarCache = new WeakMap<Aero, Map<number, AeroPolar>>();
+const polarCache = new WeakMap<Aero, Map<string, AeroPolar>>();
 const phaseCache = new WeakMap<Flight, Map<string, TrajectoryBreakdown>>();
 const sweepCache = new WeakMap<Aero, Map<string, LaunchSweepResult>>();
 
@@ -233,10 +252,11 @@ const sweepCache = new WeakMap<Aero, Map<string, LaunchSweepResult>>();
  * locating Best Glide (max L/D), Wind-Corrected Best Glide (origin/wind tangent per
  * tfraudet/glider-polar-analysis), Minimum Sink Rate (max CL^1.5/CD), and Stall.
  */
-export function computeAeroPolar(a: Aero, wind = 0): AeroPolar {
+export function computeAeroPolar(a: Aero, wind = 0, options: SolverOptions = {}): AeroPolar {
+  const key = `${wind}|${solverContextKey(options)}`;
   let byWind = polarCache.get(a);
   if (byWind) {
-    const cached = byWind.get(wind);
+    const cached = byWind.get(key);
     if (cached) return cached;
   } else {
     byWind = new Map();
@@ -257,13 +277,13 @@ export function computeAeroPolar(a: Aero, wind = 0): AeroPolar {
     // Two-step fixed-point iteration for equilibrium airspeed at this incidence
     let estV = refNomSpeed;
     for (let iter = 0; iter < 2; iter++) {
-      const {cl, cd} = effectiveCoefficients(rad, a, estV);
+      const {cl, cd} = effectiveCoefficients(rad, a, estV, options);
       const cR = Math.hypot(cl, cd);
       if (cl > 0.02 && cR > 0.02) {
         estV = Math.sqrt((2 * wingLoadingPa) / (rho * cR));
       }
     }
-    const {cl, cd} = effectiveCoefficients(rad, a, estV);
+    const {cl, cd} = effectiveCoefficients(rad, a, estV, options);
     if (cl > clMax && deg <= 25) {
       clMax = cl;
       stallAngleDeg = deg;
@@ -328,9 +348,15 @@ export function computeAeroPolar(a: Aero, wind = 0): AeroPolar {
     vortexLiftSharePct,
     stability,
   };
-  byWind.set(wind, result);
+  byWind.set(key, result);
   return result;
 }
+
+export type PhaseAnalysisContext = SolverOptions & {
+  windSeed?: number;
+  trim?: unknown;
+  grade?: string;
+};
 
 /**
  * Perform an energy-state and flight-phase breakdown of a simulated trajectory,
@@ -340,8 +366,14 @@ export function analyzeTrajectoryPhases(
   flight: Flight,
   a: Aero,
   launch: Throw,
+  context: PhaseAnalysisContext = {},
 ): TrajectoryBreakdown {
-  const key = `${a.mass}:${launch.angle}:${launch.speed}:${launch.wind}`;
+  const key = JSON.stringify([
+    a.mass, launch.angle, launch.speed, launch.wind, launch.crosswind ?? 0,
+    context.windSeed ?? 0, context.trim ?? null,
+    context.material?.grade.id ?? context.grade ?? '', context.foldQuality ?? 1,
+    solverContextKey(context),
+  ]);
   let byKey = phaseCache.get(flight);
   if (byKey) {
     const cached = byKey.get(key);
@@ -380,7 +412,7 @@ export function analyzeTrajectoryPhases(
     const airSpeed = Math.hypot(ux, vy);
     const gamma = airSpeed > 1e-4 ? Math.atan2(vy, ux) : s.pitch;
     const alpha = Math.atan2(Math.sin(s.pitch - gamma), Math.cos(s.pitch - gamma));
-    const {cl, cd} = effectiveCoefficients(alpha, a, airSpeed);
+    const {cl, cd} = effectiveCoefficients(alpha, a, airSpeed, context);
     const ld = cd > 1e-5 ? cl / cd : 0;
     const pot = g * Math.max(0, s.y);
     const kin = 0.5 * (vx * vx + vy * vy);
@@ -516,8 +548,13 @@ export function analyzeTrajectoryPhases(
  * Sweep launch angles (0°..60° in 5° steps) at the given speed and wind to identify
  * the optimal launch angle for maximum distance and maximum duration.
  */
-export function sweepLaunchAngles(a: Aero, speed: number, wind = 0): LaunchSweepResult {
-  const key = `${speed}:${wind}`;
+export function sweepLaunchAngles(a: Aero, speed: number, wind = 0, options: SimulationOptions & {crosswind?: number} = {}): LaunchSweepResult {
+  const key = JSON.stringify([
+    speed, wind, options.crosswind ?? 0, options.windSeed ?? 0,
+    options.dragModel ?? '', options.foldQuality ?? 1,
+    options.material?.grade.id ?? '', options.legacyQualityChannel ?? false,
+    options.experimentalHeightMoment ?? false,
+  ]);
   let byKey = sweepCache.get(a);
   if (byKey) {
     const cached = byKey.get(key);
@@ -529,7 +566,7 @@ export function sweepLaunchAngles(a: Aero, speed: number, wind = 0): LaunchSweep
 
   const points: LaunchAngleSweepPoint[] = [];
   for (let angle = 0; angle <= 60; angle += 5) {
-    const res = simulate(a, {angle, speed, wind});
+    const res = simulate(a, {angle, speed, wind, crosswind: options.crosswind}, options);
     points.push({
       angle,
       distance: res.distance,

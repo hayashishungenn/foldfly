@@ -37,4 +37,12 @@ describe('积分步长验证',()=>{
   expect(standard.landed&&reference.landed).toBe(true);
   expect(Math.abs(standard.distance-reference.distance)).toBeLessThan(.1);
  });
+ it('P-01 固定工况复核:陡爬升 240/960 Hz 落点差仍低于 0.1 m(G6c,不放宽阈值)',()=>{
+  const paper=papers[0],plane=planes.nakamura;
+  const aero=extract(replay(paper,plane.steps.length,plane.steps),80);
+  const throwing={angle:75,speed:28,wind:0};
+  const standard=simulate(aero,throwing,{pitchModel:'geometry',stepsPerSecond:240});
+  const reference=simulate(aero,throwing,{pitchModel:'geometry',stepsPerSecond:960});
+  expect(Math.abs(standard.distance-reference.distance)).toBeLessThan(.1);
+ });
 });

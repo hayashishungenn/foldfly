@@ -493,3 +493,30 @@ input[type=range]{display:block;min-height:32px;margin:2px 0}
 @media (max-width: 370px) {
   .fold-preview { gap: 8px; padding-inline: 8px; }
 }
+
+.hangar-panel { margin-top: 18px; border-top: 1px dashed var(--grid-line); padding-top: 20px; }
+.hangar-panel .section-head { margin-bottom: 12px; }
+.hangar-panel input, .hangar-panel textarea {
+  font: inherit;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1.5px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 12px;
+  min-height: 44px;
+}
+.hangar-panel input { min-width: 180px; flex: 1; }
+.hangar-panel textarea { width: 100%; margin: 10px 0; font-family: var(--mono); font-size: 12px; resize: vertical; }
+.hangar-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.hangar-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  text-align: left;
+}
+.hangar-card span { font-size: 12px; color: var(--pencil); }
+.hangar-card.selected { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 10%, var(--paper)); }
+.hangar-detail { margin-top: 16px; border-top: 1px dashed var(--grid-line); padding-top: 8px; }
+.hangar-detail h4 { font-weight: 400; margin: 6px 0; }
+.hangar-detail ol { margin: 6px 0; padding-left: 22px; font-size: 13px; color: var(--pencil); }

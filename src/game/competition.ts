@@ -273,13 +273,20 @@ function quantizeScore(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function compareScoreArrays(a: readonly number[], b: readonly number[]): number {
+/** 统一排序量:数值越小表示成绩越好,量化后按升序比较。 */
+function rankScore(value: number, lowerBetter: boolean): number {
+  return lowerBetter ? value : -value;
+}
+
+function compareScoreArrays(a: readonly number[], b: readonly number[], lowerBetter: boolean): number {
   const maxLen = Math.max(a.length, b.length);
+  // 缺回合按最差处理:高分优为 -∞,低分优为 +∞(不能用固定 -1,取反后会变成最好)。
+  const missing = lowerBetter ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
   for (let i = 0; i < maxLen; i++) {
-    const va = a[i] === undefined ? -1 : quantizeScore(a[i]);
-    const vb = b[i] === undefined ? -1 : quantizeScore(b[i]);
+    const va = a[i] === undefined ? missing : quantizeScore(rankScore(a[i], lowerBetter));
+    const vb = b[i] === undefined ? missing : quantizeScore(rankScore(b[i], lowerBetter));
     if (va !== vb) {
-      return vb - va; // higher is better (quantized grid)
+      return va - vb; // lower rank value is better
     }
   }
   return 0;
@@ -293,10 +300,12 @@ function compareScoreArrays(a: readonly number[], b: readonly number[]): number 
  * - Players with zero valid throws rank last.
  */
 export function computeStandings(match: CompetitionMatch): PlayerStanding[] {
+  const lowerBetter = isLowerBetter(match.event);
   const raw = match.players.map(player => {
     const throws = match.records.filter(r => r.playerId === player.id);
     const validThrows = throws.filter(r => r.valid && r.score !== null);
-    const sortedValid = [...validThrows].sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    // 从最优到最差排列,bestThrow 与 bestScore 始终取首项。
+    const sortedValid = [...validThrows].sort((a, b) => rankScore(a.score ?? 0, lowerBetter) - rankScore(b.score ?? 0, lowerBetter));
     const bestThrow = sortedValid[0] ?? null;
     return {
       player,
@@ -311,8 +320,8 @@ export function computeStandings(match: CompetitionMatch): PlayerStanding[] {
     if (a.bestScore === null && b.bestScore === null) return 0;
     if (a.bestScore === null) return 1;
     if (b.bestScore === null) return -1;
-    const cmp = compareScoreArrays(a.sortedValidScores, b.sortedValidScores);
-    return isLowerBetter(match.event) ? -cmp : cmp;
+    const cmp = compareScoreArrays(a.sortedValidScores, b.sortedValidScores, lowerBetter);
+    return cmp;
   });
 
   const standings: PlayerStanding[] = [];
@@ -324,7 +333,7 @@ export function computeStandings(match: CompetitionMatch): PlayerStanding[] {
       ((item.bestScore === null && prev.bestScore === null) ||
         (item.bestScore !== null &&
           prev.bestScore !== null &&
-          compareScoreArrays(item.sortedValidScores, prev.sortedValidScores) === 0));
+          compareScoreArrays(item.sortedValidScores, prev.sortedValidScores, lowerBetter) === 0));
     const rank = sameAsPrev ? prev.rank : i + 1;
     standings.push({
       ...item,
@@ -354,7 +363,7 @@ export function decodeCompetitionPb(raw: string | null, event: CompetitionEvent)
       parsed.event !== event ||
       typeof parsed.score !== 'number' ||
       !Number.isFinite(parsed.score) ||
-      parsed.score <= 0 ||
+      (event === 'accuracy' ? parsed.score < 0 : parsed.score <= 0) ||
       parsed.modelVersion !== FLIGHT_MODEL_VERSION ||
       typeof parsed.plane !== 'string' ||
       typeof parsed.playerName !== 'string'

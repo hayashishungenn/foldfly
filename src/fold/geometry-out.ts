@@ -4,7 +4,7 @@
  */
 import type {FoldState, Sheet} from './engine';
 import type {Point3} from './geometry3d';
-import {signedArea, type Polygon} from './geometry';
+import {signedArea, area as polygonArea, type Polygon} from './geometry';
 import {traceTopology} from './topology';
 import type {FoldStep} from './types';
 import type {PaperPatch} from './topology';
@@ -46,6 +46,40 @@ function polyArea3(face: readonly Point3[]): number {
   return total;
 }
 
+type Bounds = {x0: number; y0: number; x1: number; y1: number};
+
+function bounds2(points: readonly {x: number; y: number}[]): Bounds {
+  const b: Bounds = {x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity};
+  for (const p of points) {
+    b.x0 = Math.min(b.x0, p.x); b.y0 = Math.min(b.y0, p.y);
+    b.x1 = Math.max(b.x1, p.x); b.y1 = Math.max(b.y1, p.y);
+  }
+  return b;
+}
+
+/** 面片→拓扑来源:按面积 + 投影包围盒(多边形/原始 sourceBox)匹配,允许多面片共享父 patch。 */
+function matchPatches(faces3d: readonly Point3[][], patches: readonly PaperPatch[]): (PaperPatch | null)[] {
+  if (!patches.length) return faces3d.map(() => null);
+  const used = new Set<string>();
+  const scoreFor = (face: Bounds, target: Bounds): number =>
+    Math.abs(face.y0 - target.y0) * 10 + Math.abs(face.y1 - target.y1) * 10 +
+    Math.abs((face.x1 - face.x0) - (target.x1 - target.x0)) + Math.abs(face.x0 - target.x0) * 0.1;
+  return faces3d.map(face => {
+    const a = polyArea3(face);
+    const candidates = patches.filter(p => Math.abs(polygonArea(p.polygon) - a) <= Math.max(1e-12, a * 1e-6));
+    const pool = candidates.length ? candidates : patches;
+    const sorted = [...pool].sort((left, right) => {
+      const fb = bounds2(face);
+      const sl = Math.min(scoreFor(fb, bounds2(left.polygon)), scoreFor(fb, left.sourceBox));
+      const sr = Math.min(scoreFor(fb, bounds2(right.polygon)), scoreFor(fb, right.sourceBox));
+      return sl - sr || left.ancestry.length - right.ancestry.length;
+    });
+    const picked = sorted.find(p => !used.has(p.id)) ?? sorted[0];
+    used.add(picked.id);
+    return picked;
+  });
+}
+
 /** 从折叠状态生成统一 3D 几何(纯函数)。 */
 export function foldedGeometry3D(
   state: FoldState,
@@ -56,6 +90,7 @@ export function foldedGeometry3D(
   const source = state.viewFaces3d ? 'viewFaces3d' : 'massFaces3d';
   const faces3d = state.viewFaces3d ?? state.massFaces3d ?? [];
   const patches = topologyPatches ?? (program ? traceTopology(sheet, program, state.step).patches : []);
+  const patchOfFace = matchPatches(faces3d, patches);
   const min = {x: Infinity, y: Infinity, z: Infinity};
   const max = {x: -Infinity, y: -Infinity, z: -Infinity};
   const triangles: number[] = [];
@@ -76,8 +111,8 @@ export function foldedGeometry3D(
       vertices: face.map(v => ({...v})),
       normal: normalOf(face),
       area: polyArea3(face),
-      layer: patches[i]?.layer ?? 0,
-      sourcePatchId: patches[i]?.id ?? null,
+      layer: patchOfFace[i]?.layer ?? 0,
+      sourcePatchId: patchOfFace[i]?.id ?? null,
       kind: isBody ? 'body' : isWing ? 'wing' : 'folded',
     };
   });

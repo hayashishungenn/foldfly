@@ -56,13 +56,13 @@ export function createFlight3DView(canvas: HTMLCanvasElement): Flight3DControlle
   renderer.setClearColor('#8FC7E8');
 
   const scene = new THREE.Scene();
-  scene.add(new THREE.HemisphereLight('#ffffff', '#7FA86B', 1.1));
-  const sun = new THREE.DirectionalLight('#ffffff', 1.4);
+  scene.add(new THREE.HemisphereLight('#FAF6EE', '#7FA86B', 1.1));
+  const sun = new THREE.DirectionalLight('#FAF6EE', 1.4);
   sun.position.set(8, 14, -6);
   scene.add(sun);
 
   // 地面参考网格(米制;草地色,与侧视图的地面一致)
-  const grid = new THREE.GridHelper(60, 60, '#4C6B3F', '#7FA86B');
+  const grid = new THREE.GridHelper(60, 60, '#C9DCEB', '#7FA86B');
   grid.position.y = 0;
   scene.add(grid);
 

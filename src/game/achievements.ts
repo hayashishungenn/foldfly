@@ -13,6 +13,7 @@
 import {careerChallenges, careerProgress, type CareerState} from './career';
 import type {CompetitionEvent} from './competition';
 import type {PlaneId} from '../fold/planes';
+import {FLIGHT_MODEL_VERSION} from '../aero/integrator';
 
 export type GhostSummary = {distance: number | null; duration: number | null};
 
@@ -60,6 +61,8 @@ export function evaluateAchievements(ctx: AchievementContext): Record<string, bo
 }
 
 const GHOST_KEY_PREFIX = 'foldfly-ghost-v';
+/** 旧飞行模型版本的成绩按设计归档,不跨版本参与成就判定。 */
+const CURRENT_AERO_TAG = `-a${FLIGHT_MODEL_VERSION}`;
 
 /** 从 localStorage 聚合可观察状态(容错:任何损坏条目跳过)。UI 层调用。 */
 export function collectAchievementContext(read: (key: string) => string | null = key => localStorage.getItem(key), keys?: string[]): AchievementContext {
@@ -78,6 +81,7 @@ export function collectAchievementContext(read: (key: string) => string | null =
       const raw = read(key);
       if (!raw) continue;
       if (key.startsWith(GHOST_KEY_PREFIX)) {
+        if (!key.endsWith(CURRENT_AERO_TAG)) continue;
         const data = JSON.parse(raw) as {mode?: string; flight?: {distance?: number; duration?: number}};
         const planeMatch = key.match(/-v\d+-([a-z]+)-(distance|duration)-/);
         if (!planeMatch || (data.mode !== 'distance' && data.mode !== 'duration') || typeof data.flight?.distance !== 'number' || typeof data.flight?.duration !== 'number') continue;
@@ -88,8 +92,8 @@ export function collectAchievementContext(read: (key: string) => string | null =
         ctx.ghosts[planeId] = existing;
       } else if (key.startsWith('foldfly.competition.pb.v1.')) {
         const event = key.slice('foldfly.competition.pb.v1.'.length) as CompetitionEvent;
-        const data = JSON.parse(raw) as {score?: number; playerName?: string};
-        if (typeof data.score === 'number' && Number.isFinite(data.score) && typeof data.playerName === 'string') {
+        const data = JSON.parse(raw) as {score?: number; playerName?: string; modelVersion?: number};
+        if (data.modelVersion === FLIGHT_MODEL_VERSION && typeof data.score === 'number' && Number.isFinite(data.score) && typeof data.playerName === 'string') {
           ctx.competitionPbs[event] = {score: data.score, playerName: data.playerName};
         }
       } else if (key === 'foldfly-career-v1') {

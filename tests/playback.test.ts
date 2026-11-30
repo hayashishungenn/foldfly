@@ -1,5 +1,6 @@
 import {it,expect} from 'vitest';
 import {playback} from '../src/game/playback';
+import type {Sample} from '../src/aero/integrator';
 import {simulate} from '../src/aero/integrator';
 import {extract} from '../src/aero/extract';
 import {replay} from '../src/fold/engine';
@@ -26,4 +27,26 @@ it('回放插值保留侧向漂移', () => {
   const withCrosswind = {...f, samples: f.samples.map(sample => ({...sample, z: -3 * sample.t}))};
   expect(playback(withCrosswind, 0.5).sample.z).toBe(-1.5);
   expect(playback(withCrosswind, 2).sample.z).toBe(-6);
+});
+
+it('二分回放与朴素实现逐位一致(G5c)', () => {
+  const a = extract(replay(papers[0], 6), 80);
+  const flight = simulate(a, {angle: 24, speed: 22, wind: -2});
+  const naive = (time: number) => {
+    const t = Math.max(0, Math.min(time, flight.duration));
+    const samples = flight.samples;
+    const end = samples.findIndex(p => p.t >= t);
+    const b = samples[end < 0 ? samples.length - 1 : end];
+    const idx = Math.max(0, end - 1);
+    const a2 = samples[idx];
+    const u = b.t === a2.t ? 0 : (t - a2.t) / (b.t - a2.t);
+    const sample: Sample = {t, x: a2.x + (b.x - a2.x) * u, y: a2.y + (b.y - a2.y) * u, pitch: a2.pitch + (b.pitch - a2.pitch) * u};
+    if (a2.z !== undefined || b.z !== undefined) sample.z = (a2.z ?? 0) + ((b.z ?? 0) - (a2.z ?? 0)) * u;
+    const finished = t >= flight.duration;
+    return {sample, finished, height: finished ? flight.height : Math.max(sample.y, ...samples.filter(p => p.t <= t).map(p => p.y))};
+  };
+  for (let i = 0; i <= 40; i++) {
+    const t = (flight.duration * i) / 40;
+    expect(playback(flight, t)).toEqual(naive(t));
+  }
 });

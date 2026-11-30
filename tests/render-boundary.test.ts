@@ -1,5 +1,7 @@
 import {describe, it, expect} from 'vitest';
 import flight3dSource from '../src/render/flight3d.ts?raw';
+import flight2dSource from '../src/render/flight2d.ts?raw';
+import fold2dSource from '../src/render/fold2d.ts?raw';
 import {replay} from '../src/fold/engine';
 import {area} from '../src/fold/geometry';
 import type {Point3} from '../src/fold/geometry3d';
@@ -31,6 +33,26 @@ describe('Phase 05 三维渲染层边界', () => {
     }
     // three 是渲染依赖,允许;引擎模块只允许类型导入
     expect(source).toContain("from 'three'");
+  });
+
+  it('渲染层 6 位 hex 色值全部来自 DESIGN 色板(G5c)', () => {
+    const sources: Record<string, string> = {
+      'src/render/flight3d.ts': flight3dSource,
+      'src/render/flight2d.ts': flight2dSource,
+      'src/render/fold2d.ts': fold2dSource,
+    };
+    const palette = new Set([
+      '#FAF6EE', '#C9DCEB', '#1F3A5F', '#6B7280', '#8FC7E8',
+      '#DCEFF9', '#7FA86B', '#D9482B', '#C9A227', '#E8E2D4',
+    ]);
+    let count = 0;
+    for (const [path, source] of Object.entries(sources)) {
+      for (const match of source.matchAll(/#[0-9A-Fa-f]{6}\b/g)) {
+        count++;
+        expect(palette.has(match[0].toUpperCase()), `${path}:${match[0]}`).toBe(true);
+      }
+    }
+    expect(count).toBeGreaterThan(0);
   });
 
   it('全部机型的 viewFaces3d 面积守恒(3D 面片总面积 = 纸张面积)', () => {

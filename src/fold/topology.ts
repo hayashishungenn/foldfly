@@ -133,13 +133,12 @@ export function traceTopology(sheet: Sheet, program: readonly FoldStep[], upTo =
         const key = base?.id ?? 'root';
         const idx = used.get(key) ?? 0;
         used.set(key, idx + 1);
-        const movingSide = out.moving ? (op.kind === 'valley' ? -1 : 1) : base?.side ?? 1;
         nextPatches.push({
           id: `${base?.id ?? 'root'}@${step}.${oi}.${idx}`,
           ancestry: [...(base?.ancestry ?? ['root']), `${step}.${oi}.${idx}`],
           sourceBox: out.moving && base ? base.sourceBox : boxOf(out.polygon),
           polygon: out.polygon,
-          side: signedArea(out.polygon) >= 0 ? (movingSide === -1 ? -1 : 1) : movingSide,
+          side: signedArea(out.polygon) >= 0 ? 1 : -1,
           layer: 0,
           createdAtStep: out.moving ? step : (base?.createdAtStep ?? -1),
           creaseId: out.moving ? creaseId : (base?.creaseId ?? null),

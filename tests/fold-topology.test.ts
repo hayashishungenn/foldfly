@@ -5,7 +5,7 @@ import {replay} from '../src/fold/engine';
 import {traceTopology, topologyMaterialArea, provenanceOf, type FoldTopology} from '../src/fold/topology';
 import {createFoldHistory, pushHistory, undoHistory, redoHistory} from '../src/fold/interact';
 import {decodeFoldSession, encodeFoldSession} from '../src/fold/history-io';
-import {area} from '../src/fold/geometry';
+import {area, signedArea} from '../src/fold/geometry';
 
 const sheet = papers[0];
 const defs = Object.values(planes);
@@ -81,6 +81,7 @@ describe('纸面拓扑与来源追踪(Phase 03 / 3.1–3.3, 3.14)', () => {
         expect(Number.isFinite(area(p.polygon))).toBe(true);
         expect(Number.isInteger(p.layer)).toBe(true);
         expect(p.layer).toBeGreaterThanOrEqual(0);
+        expect(p.side).toBe(signedArea(p.polygon) >= 0 ? 1 : -1);
       }
     }
   });

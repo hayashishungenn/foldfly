@@ -10,9 +10,9 @@ const aero = (plane: PlaneId, gsm = 80) =>
 
 const base: Throw = {angle: 20, speed: 15, wind: 0};
 
-describe('v5 侧向物理(侧滑/偏航/横滚)', () => {
-  it('版本号已递增到 5', () => {
-    expect(FLIGHT_MODEL_VERSION).toBe(5);
+describe('v6 侧向物理(侧滑/偏航/横滚)', () => {
+  it('版本号已递增到 6', () => {
+    expect(FLIGHT_MODEL_VERSION).toBe(6);
   });
 
   it('无侧风时全部侧向状态恒为零,轨迹与纵向 2D 等价', () => {

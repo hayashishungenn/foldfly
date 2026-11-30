@@ -1,8 +1,12 @@
 /** 个人机库(Phase 06 / 6.18–6.19):用户机型的本地持久化、检索、分类与版本对比。 */
 import {CUSTOM_PLANE_MAX_VERSIONS, currentVersion, validatePlane, type CustomPlane, type CustomPlaneVersion} from './custom-plane';
 
-export const HANGAR_VERSION = 1;
+/** v2 存档信封:非法条目进入隔离区而不是被静默丢弃/覆盖。 */
+export const HANGAR_VERSION = 2;
 export const hangarStorageKey = `foldfly-hangar-v${HANGAR_VERSION}`;
+export const legacyHangarStorageKey = 'foldfly-hangar-v1';
+
+type HangarStore = {version: 2; planes: CustomPlane[]; quarantined: string[]};
 
 export type HangarFilter = {
   category?: 'all' | 'original' | 'derived' | 'favorite' | 'recent';
@@ -10,29 +14,51 @@ export type HangarFilter = {
   sort?: 'modified' | 'created' | 'name';
 };
 
-/** 严格消毒:任何非法条目被丢弃,不静默修复数据。 */
-export function decodeHangar(raw: string | null): CustomPlane[] {
-  if (!raw || raw.length > 4_000_000) return [];
+/** 严格消毒:非法条目进隔离区并给出原因,不静默修复。 */
+export function decodeHangarDetailed(raw: string | null): {planes: CustomPlane[]; rejected: string[]} {
+  if (!raw || raw.length > 4_000_000) return {planes: [], rejected: []};
   try {
     const data: unknown = JSON.parse(raw);
-    if (!Array.isArray(data)) return [];
-    return data.filter(validatePlane);
+    const entries: unknown[] = Array.isArray(data)
+      ? data // v1 兼容:裸数组
+      : data && typeof data === 'object' && (data as HangarStore).version === 2 && Array.isArray((data as HangarStore).planes)
+        ? [...(data as HangarStore).planes, ...((data as HangarStore).quarantined ?? [])]
+        : [];
+    const planes: CustomPlane[] = [];
+    const rejected: string[] = [];
+    for (const entry of entries) {
+      if (validatePlane(entry)) planes.push(entry);
+      else rejected.push(typeof entry === 'string' ? entry : JSON.stringify(entry));
+    }
+    return {planes, rejected};
   } catch {
-    return [];
+    return {planes: [], rejected: []};
   }
 }
 
-export function encodeHangar(planes: readonly CustomPlane[]): string {
-  return JSON.stringify(planes.filter(validatePlane));
+export function decodeHangar(raw: string | null): CustomPlane[] {
+  return decodeHangarDetailed(raw).planes;
+}
+
+export function encodeHangar(planes: readonly CustomPlane[], quarantined: readonly string[] = []): string {
+  const kept: CustomPlane[] = [];
+  const rejected: string[] = [...quarantined];
+  for (const plane of planes) {
+    if (validatePlane(plane)) kept.push(plane);
+    else rejected.push(JSON.stringify(plane));
+  }
+  const store: HangarStore = {version: HANGAR_VERSION, planes: kept, quarantined: rejected};
+  return JSON.stringify(store);
 }
 
 export function loadHangar(get: (key: string) => string | null = key => localStorage.getItem(key)): CustomPlane[] {
-  return decodeHangar(get(hangarStorageKey));
+  const current = get(hangarStorageKey);
+  return decodeHangar(current ?? get(legacyHangarStorageKey));
 }
 
-export function saveHangar(planes: readonly CustomPlane[], set: (key: string, value: string) => void = (key, value) => localStorage.setItem(key, value)): boolean {
+export function saveHangar(planes: readonly CustomPlane[], set: (key: string, value: string) => void = (key, value) => localStorage.setItem(key, value), quarantined: readonly string[] = []): boolean {
   try {
-    set(hangarStorageKey, encodeHangar(planes));
+    set(hangarStorageKey, encodeHangar(planes, quarantined));
     return true;
   } catch {
     return false;
@@ -92,6 +118,12 @@ export type PlaneVersionDiff = {
   preview: {from?: string; to?: string};
 };
 
+/** 版本序号:由 geometryVersion 与当前保留版本数反推,裁剪后仍稳定。 */
+function versionNumber(plane: CustomPlane, version: CustomPlaneVersion): number {
+  const index = plane.versions.indexOf(version);
+  return plane.geometryVersion - (plane.versions.length - 1 - index);
+}
+
 /** 版本对比:只比较几何/材料事实,不声称性能提升。 */
 export function compareVersions(plane: CustomPlane, fromId: string, toId: string): PlaneVersionDiff {
   const from = plane.versions.find(v => v.id === fromId);
@@ -107,7 +139,7 @@ export function compareVersions(plane: CustomPlane, fromId: string, toId: string
     materialChanged: from.grade !== to.grade,
     gsmChanged: from.gsm !== to.gsm,
     creaseCountDelta: to.creases.length - from.creases.length,
-    geometryVersionDelta: plane.geometryVersion - Math.max(1, plane.versions.indexOf(from) + 1),
+    geometryVersionDelta: versionNumber(plane, to) - versionNumber(plane, from),
     preview: {from: fmt(from), to: fmt(to)},
   };
 }
@@ -115,7 +147,9 @@ export function compareVersions(plane: CustomPlane, fromId: string, toId: string
 /** 历史版本与当前版本成绩引用隔离验证:修改当前版本不改写历史 flightIds。 */
 export function historicalFlightIds(plane: CustomPlane, versionId: string): string[] {
   const v = plane.versions.find(item => item.id === versionId);
-  return v ? [...v.flightIds] : [];
+  if (v) return [...v.flightIds];
+  const retired = plane.retiredVersions?.find(t => t.id === versionId);
+  return retired ? [...retired.flightIds] : [];
 }
 
 export {currentVersion, CUSTOM_PLANE_MAX_VERSIONS};

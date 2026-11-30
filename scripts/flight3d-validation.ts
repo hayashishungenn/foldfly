@@ -21,7 +21,7 @@ const run = (label: string, throwInput: Throw3D, environment = env, trim = DEFAU
   return f;
 };
 
-console.log('=== FoldFly 三维飞行独立验证矩阵(模型 v1,实验性,非纪录成绩) ===');
+console.log('=== FoldFly 三维飞行独立验证矩阵(模型 v2,实验性,非纪录成绩) ===');
 run('对称/无风/水平', base);
 run('右风 +3', base, {...env, wind: p => ({x: 0, y: 0, z: 3})});
 run('左风 −3', base, {...env, wind: p => ({x: 0, y: 0, z: -3})});
