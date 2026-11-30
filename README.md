@@ -1,6 +1,8 @@
 # 一纸冲天 FoldFly
 
-TypeScript + Vite + Canvas 2D 的网页纸飞机工坊与几何驱动气动模拟。
+目标技术栈:**Go 1.27.4 + WebAssembly(GOOS=js GOARCH=wasm)** 的网页纸飞机工坊与几何驱动气动模拟。
+
+> 全量 Go 重写已于 2026-11-30 立项,路线见 [docs/GO-REWRITE-PLAN.md](docs/GO-REWRITE-PLAN.md)。当前工作树仍是 TS/v6 基线;下列 `npm` 命令是迁移期基线门禁,Go 门禁(G0a 已冻结基线、G0b 已修政策)随 G2–G12 逐步启用;分阶段 Go 验收项是迁移门禁,技术栈唯一门禁仍以 `go-cutover` 为准。
 
 ## 本地运行
 
@@ -22,6 +24,8 @@ npm run perf-bench          # 串行引擎基准;可传基线 JSON 比较
 npm run flight3d-validate
 npx playwright test   # 浏览器端到端(需系统 Chrome)
 ```
+
+以下为 TS/v6 基线现状（迁移期只读），Go 目标架构见 [docs/GO-REWRITE-PLAN.md](docs/GO-REWRITE-PLAN.md)。
 
 ## 纸张材料、折叠精度与调校
 

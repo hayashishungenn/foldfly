@@ -1,0 +1,14 @@
+{
+  "firstFrameAtMs": 77.29999999701977,
+  "sampledFrames": 146,
+  "elapsedMs": 1014.2999999970198,
+  "fps": 143.94163462528735,
+  "frameBudgetMs": 6.94726027395219,
+  "wasmBytes": 5008317,
+  "threeBytes": 658900,
+  "threeProbe": {
+    "available": true,
+    "reason": ""
+  },
+  "node": "v26.13.1"
+}

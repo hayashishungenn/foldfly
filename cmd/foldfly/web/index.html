@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FoldFly G2 wasm spike</title>
+  <style>
+    body { margin: 0; background: #FAF6EE; color: #1F3A5F; font-family: ui-sans-serif, system-ui, sans-serif; }
+    canvas { display: block; width: 960px; height: 600px; }
+  </style>
+</head>
+<body>
+  <canvas id="frame" width="960" height="600"></canvas>
+  <script src="wasm_exec.js"></script>
+  <script type="module" src="three-bridge.js"></script>
+  <script>
+    window.__wasmReady = false;
+    const go = new Go();
+    WebAssembly.instantiateStreaming(fetch('main.wasm'), go.importObject)
+      .then(({instance}) => { window.__wasmReady = true; go.run(instance); })
+      .catch((error) => { window.__wasmError = String(error); });
+  </script>
+</body>
+</html>

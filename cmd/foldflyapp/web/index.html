@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>一纸冲天 FoldFly · Go wasm</title>
+  <style>
+    :root {
+      --paper: #FAF6EE;
+      --grid-line: #C9DCEB;
+      --ink: #1F3A5F;
+      --pencil: #6B7280;
+      --sky: #8FC7E8;
+      --sky-hi: #DCEFF9;
+      --grass: #7FA86B;
+      --mark-red: #D9482B;
+      --gold: #C9A227;
+      --paper-back: #E8E2D4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: 'LXGW WenKai', 'PingFang SC', 'Noto Sans SC', sans-serif;
+    }
+    main { max-width: 1040px; margin: 0 auto; padding: 24px 16px 48px; }
+    h2 { margin: 0 0 16px; font-size: 28px; }
+    section { margin-bottom: 24px; }
+    .config, .controls, .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    button {
+      border: 1px solid var(--grid-line);
+      background: var(--paper-back);
+      color: var(--ink);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font: inherit;
+      cursor: pointer;
+    }
+    button[aria-pressed="true"] { border-color: var(--mark-red); color: var(--mark-red); }
+    label { display: inline-flex; align-items: center; gap: 6px; }
+    input[type="range"] { accent-color: var(--ink); }
+    canvas { display: block; max-width: 100%; height: auto; border: 1px solid var(--grid-line); background: var(--paper); }
+    .flight-status { color: var(--mark-red); min-height: 24px; }
+    .results { display: flex; gap: 24px; font-family: 'IBM Plex Mono', monospace; }
+    .shared-result { color: var(--gold); }
+    [hidden] { display: none !important; }
+    @media (max-width: 640px) { h2 { font-size: 22px; } }
+  </style>
+</head>
+<body>
+  <main id="app"></main>
+  <canvas id="frame" width="960" height="600" aria-label="折纸与飞行画布"></canvas>
+  <script src="wasm_exec.js"></script>
+  <script>
+    window.__wasmReady = false;
+    const go = new Go();
+    WebAssembly.instantiateStreaming(fetch('main.wasm'), go.importObject)
+      .then(({instance}) => { window.__wasmReady = true; go.run(instance); })
+      .catch((error) => { window.__wasmError = String(error); });
+  </script>
+</body>
+</html>

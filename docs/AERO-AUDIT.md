@@ -1,6 +1,7 @@
 # FoldFly 气动物理审查报告（P1 Audit）
 
 > 审查范围：`src/aero/extract.ts`、`src/aero/model.ts`、`src/aero/integrator.ts`、`src/aero/calibrate.ts`、`src/aero/polar.ts`。
+> Go 迁移映射（G3 启动）：`extract.ts`→`internal/aero/extract.go` + `internal/geomunion/martinez.go`、`model.ts`→`internal/aero/model.go`、`integrator.ts`→`internal/aero/integrator.go`、`calibrate.ts`→`cmd/tools/calibrate`、`polar.ts`→`internal/aero/polar.go`。映射只表目标路径，实现与验证以 GO-REWRITE-PLAN.md 阶段门禁为准。
 > 审查原则：区分几何直接测量量与经验修正项，诚实标注近似与过拟合风险，不以降低测试要求换取表面吻合。
 
 ---

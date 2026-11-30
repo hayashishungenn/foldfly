@@ -1,0 +1,27 @@
+{
+  "counts": {
+    "fixtureFiles": 3,
+    "flightModelVersion": 7,
+    "fnvEntries": 21,
+    "foldEngineVersion": 6,
+    "planes": 7,
+    "rawByteCases": 8
+  },
+  "files": [
+    {
+      "path": "signatures.json",
+      "bytes": 1919,
+      "sha256": "e6f4083b26eb995d76e28a99aa3542e61893e97c5f962251db63b7dfc5bdbb72"
+    },
+    {
+      "path": "fnv.json",
+      "bytes": 603,
+      "sha256": "e1697cefb23551228d9309f60252ef5c9cd5c319b68b44ee53034026fe808d64"
+    },
+    {
+      "path": "rawbytes.json",
+      "bytes": 2376,
+      "sha256": "2aefdabfee7a6f7c6beb6b300b3a7da0921559bd13a5ea2f01e50936bf18573a"
+    }
+  ]
+}

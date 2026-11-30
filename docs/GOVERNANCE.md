@@ -2,6 +2,8 @@
 
 > 依据《Phase 01 — 工程基线、缺陷修复与架构治理》指令建立。基线先行,已确认缺陷与潜在风险分开记录;所有修复经全量回归与原子提交。
 
+> **阅读提示**：§一–§八为 TS/v6 基线历史交付记录，不再是 Go 迁移门禁；目标栈与现行门禁见 §九及 [GO-REWRITE-PLAN.md](GO-REWRITE-PLAN.md)。`当前 = 6` 等版本串为历史记录原文，保留以维持版本一致性测试。
+
 ## 一、工程基线(治理开始时,commit `7b75272`)
 
 | 项 | 值 |
@@ -120,3 +122,11 @@
 | R-15 | challenge/achievements/career | 88.05 m 在判定与文案中口径不一 | `WORLD_RECORDS` 唯一权威，校准锚点分离 | ✅ world-records 边界测试 |
 
 **Phase 08 最终门禁（2026-11-30）**：`npm test` 62 文件 / 561 用例；`npm run build`（index 346.79 kB / flight3d 531.39 kB）；`npm run e2e` 30/30；`npm run calibrate` 六锚点 dart 11.68 m、suzanne 68.33 m·7.94 s、mach5 88.08 m、skyking 29.36 s、zerofighter 28.98 s；`npm run flight3d-validate` v2 确定性一致；`npm run convergence` 最大落点差 0.1032 m；`npm run perf-bench` simulate 0.8613 ms、回放单帧 0.0001 ms。所有模型/存档版本常量未升级。
+
+## 九、全量 Go 重写治理（2026-11-30 Gate 0 确认）
+
+- **路线**：[GO-REWRITE-PLAN.md](GO-REWRITE-PLAN.md) 为唯一迁移基准；G0a 冻结 TS/v6 基线，G0b 修订政策，Go 侧版本常量在 G8 翻转、对外可见键在 G11 运行时切换时原子翻转，G12 双跑通过后删除 TS 运行时并打 `go-cutover`。迁移期 G0–`go-cutover` 内 TS 基线维护、黄金夹具导出脚本与 Playwright e2e 属明示豁免，不判返工。
+- **G0a 实跑**：`pre-go-baseline` 标签已创建；`npm test -- --maxWorkers=2` 62 文件 / 561 用例通过；`npm run e2e` 30/30；`npm run calibrate` 六锚点 11.68 / 68.33·7.94 / 88.08 / 29.36 / 28.98 与基线一致。工具链 go1.27.4、node v26.13.1、npm 11.20.0；回滚包 `D:/foldfly-rollback/pre-go-baseline/` 含 `dist/` 快照、`package-lock.json`（随 tag 跟踪）、工具链说明与逐文件 SHA-256 MANIFEST；已用全新 worktree checkout + `npm ci` + 单测 + e2e + 校准重建实证。
+- **版本纪律**：G0b 只写政策，不改代码常量与被测文档版本串；Go 侧版本常量在 G8 翻转（Go 测试/CLI 与黄金向量），对外可见键与运行时切换在 G11 同批翻到 `FLIGHT_MODEL_VERSION=7` / `FOLD_ENGINE_VERSION=6`；旧数据只读识别与禁自动升标必须在 G8 同批进入 TS 基线，避免仅翻常量就拒绝或重标旧档。
+- **数据纪律**：v6 全精度值与 SHA-256 只进 `tests/golden/v6/` 只读夹具；三层门禁 A 位级（序列化/签名）、B 容差（物理量，先测后冻结）、C 区间+target（六锚点红线）；越界回滚实现，禁止调参或放宽锚点。`GHOST_VERSION`/`HANGAR_VERSION`/`TRIM_VERSION`/`TOPOLOGY_VERSION` 因 schema 未变保持，靠新键后缀隔离并新增显式只读层。
+- **删除条件**：连续两次发布 CI 全绿 + e2e 30/30 + 六锚点与 FNV/签名对照通过 + 预算达标 + 无 P0，独立评审提交后删除 TS 资产；`pre-go-baseline` 与回滚包保留。
