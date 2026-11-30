@@ -1,3 +1,4 @@
+import {COARSE_CONVERGENCE_STEPS_PER_SECOND, GAMEPLAY_STEPS_PER_SECOND, REFERENCE_STEPS_PER_SECOND} from './constants';
 import {planes,type PlaneId} from '../fold/planes';
 import {replay} from '../fold/engine';
 import {papers} from '../paper/papers';
@@ -10,7 +11,9 @@ export type CalibrationRow={
  note:string;
 };
 
-/** Fixed scenarios for tracking calibration progress, not reconstructions of record throws. */
+/** Fixed scenarios for tracking calibration progress, not reconstructions of record throws.
+ * target 是几何驱动引擎的物理拟合锚点,与 src/game/challenge.ts 的 WORLD_RECORDS
+ * UI/成就里程碑口径不同,禁止用 WORLD_RECORDS 覆盖这些 target(会导致六锚点漂移)。 */
 export function calibrationReport():CalibrationRow[] {
  const scenarios:Omit<CalibrationRow,'result'|'empiricalResult'>[]=[
   {id:'dart',metric:'distance',target:15,settings:{angle:0,speed:20,wind:0},gsm:80,note:'水平投掷 20 m/s；任务书中等力度约 10–20 m 的中点'},
@@ -47,12 +50,12 @@ export function sweepLaunches(id:PlaneId,gsm:number,pitchModel:'empirical'|'geom
 }
 
 export type ConvergenceRow={id:PlaneId;metric:'distance'|'duration';model:'empirical'|'geometry';values:number[];allLanded:boolean};
-/** Compare fixed physical scenarios at 120, 240 and 960 integration steps/s. */
+/** Compare fixed physical scenarios at COARSE/GAMEPLAY/REFERENCE integration steps/s. */
 export function convergenceReport():ConvergenceRow[] {
  return calibrationReport().filter(row=>Object.hasOwn(planes,row.id)).flatMap(row=>{
   const id=row.id as PlaneId,plane=planes[id],aero=extract(replay(papers[0],plane.steps.length,plane.steps),row.gsm);
   return (['empirical','geometry'] as const).map(model=>{
-   const flights=[120,240,960].map(stepsPerSecond=>simulate(aero,row.settings,{pitchModel:model,stepsPerSecond}));
+   const flights=[COARSE_CONVERGENCE_STEPS_PER_SECOND, GAMEPLAY_STEPS_PER_SECOND, REFERENCE_STEPS_PER_SECOND].map(stepsPerSecond=>simulate(aero,row.settings,{pitchModel:model,stepsPerSecond}));
    return {id,metric:row.metric,model,values:flights.map(f=>f[row.metric]),allLanded:flights.every(f=>f.landed)};
   });
  });
@@ -65,8 +68,8 @@ export function convergenceGrid(inputs:readonly Throw[]=[0,20,45,75].flatMap(ang
  for(const plane of Object.values(planes))for(const paper of papers)for(const gsm of weights){
   const aero=extract(replay(paper,plane.steps.length,plane.steps),gsm);
   for(const input of inputs){
-   const standard=simulate(aero,input,{pitchModel:'geometry',stepsPerSecond:240});
-   const reference=simulate(aero,input,{pitchModel:'geometry',stepsPerSecond:960});
+   const standard=simulate(aero,input,{pitchModel:'geometry',stepsPerSecond:GAMEPLAY_STEPS_PER_SECOND});
+   const reference=simulate(aero,input,{pitchModel:'geometry',stepsPerSecond:REFERENCE_STEPS_PER_SECOND});
    result.push({id:plane.id,paper:paper.id,gsm,input,standard,reference,distanceDifference:Math.abs(standard.distance-reference.distance)});
   }
  }

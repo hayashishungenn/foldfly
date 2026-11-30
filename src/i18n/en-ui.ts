@@ -2,7 +2,6 @@
 export const enUi: Record<string, string> = {
   // renderAeroDeepHtml
   '自由设计台': 'Free Design Studio',
-  '自定义折序:升阻特性完全由折叠几何实时提取。建议从 15°–20° 仰角、中速开始试探;若爬升后扎头,把重心前移(多折几道机头配重折);若下沉过快,尝试加大翼展(展翼折痕更靠外)。': 'Custom fold sequence: lift-to-drag characteristics are extracted live from the folded geometry. Start probing around a 15°–20° launch angle at medium speed; if it nose-dives after climbing, shift the center of gravity forward (add more nose-weight folds); if it sinks too quickly, try increasing the wingspan (move the wing-spreading crease farther out).',
   '（占 {share}%）': '({share}% of total distance)',
   '基于薄翼升阻极曲线 CL(CD)、Polhamus 前缘涡升力模型与 Stengel 纵向动力学实时解算：': 'Computed in real time from the thin-airfoil drag polar CL(CD), the Polhamus leading-edge vortex lift model, and Stengel longitudinal dynamics:',
   '最大滑翔比': 'Best glide ratio',

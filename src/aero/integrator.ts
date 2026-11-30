@@ -1,7 +1,9 @@
 import type {Aero} from './extract';
 import {coefficients, pitchAcceleration} from './model';
+import {empiricalCorrections} from './empirical';
 import {defaultEnvironment, prepareSolver, solveAero, type Environment, type SolverContext, type AeroSolution} from './solver';
 import type {MaterialProfile} from '../paper/material';
+import {GRAVITY, LAUNCH_HEIGHT_M, GAMEPLAY_STEPS_PER_SECOND, HEIGHT_MOMENT_STEPS_PER_SECOND, MIN_STEPS_PER_SECOND, MAX_STEPS_PER_SECOND, TELEMETRY_SAMPLES_PER_SECOND, MAX_FLIGHT_SECONDS} from './constants';
 
 /** Increment when gameplay physics changes enough to alter shared trajectories.
  * v6: default 2D gameplay no longer applies the v4/v5 crease-quality lift/drag
@@ -13,11 +15,15 @@ export type Sample = {
   z?: number; psi?: number; phi?: number;
   /** 统一遥测(2.10):实际参与积分的状态与气动力,避免低频位置差分反推 */
   vx?: number; vy?: number; vz?: number;
+  /** 与 cl/cd/q 同一次 solveAero 的相对风与力方向,供遥测同源插值 */
+  rvx?: number; rvy?: number; rvz?: number;
+  liftDirX?: number; liftDirY?: number;
+  dragDirX?: number; dragDirY?: number;
   alpha?: number; beta?: number; airSpeed?: number;
   q?: number; cl?: number; cd?: number;
   ax?: number; ay?: number; az?: number;
 };
-/** Alternate rates are for numerical verification; gameplay uses 240 Hz. */
+/** Alternate rates are for numerical verification; gameplay uses GAMEPLAY_STEPS_PER_SECOND Hz. */
 export type SimulationOptions = {
   pitchModel?: 'empirical' | 'geometry';
   dragModel?: 'empirical' | 'skin-friction';
@@ -60,15 +66,24 @@ function makeSample(
   return {
     t, x, y, pitch, z, psi, phi,
     vx: velocity.x, vy: velocity.y, vz: velocity.z,
+    rvx: sol.relativeVelocity.x, rvy: sol.relativeVelocity.y, rvz: sol.relativeVelocity.z,
+    liftDirX: sol.liftDirection.x, liftDirY: sol.liftDirection.y,
+    dragDirX: sol.dragDirection.x, dragDirY: sol.dragDirection.y,
     alpha: sol.alpha, beta: sol.beta, airSpeed: sol.relativeSpeed,
     q: sol.dynamicPressure, cl: sol.cl, cd: sol.cd,
-    ax: f.x / ctx.aero.mass, ay: f.y / ctx.aero.mass - 9.81, az: f.z / ctx.aero.mass,
+    ax: f.x / ctx.aero.mass, ay: f.y / ctx.aero.mass - GRAVITY, az: f.z / ctx.aero.mass,
   };
 }
 
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
+/** 环境装配的唯一入口:simulate 与极曲线/扫描缓存键共用同一覆盖优先级。 */
+export function flightEnvironment(input: Throw, options: SimulationOptions = {}): Environment {
+  return {
+    ...defaultEnvironment(),
+    wind: input.wind,
+    crosswind: input.crosswind ?? 0,
+    seed: options.windSeed ?? 0,
+    ...options.environment,
+  };
 }
 
 /**
@@ -98,10 +113,10 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
   const windSeed = options.windSeed ?? 0;
   if (!Number.isFinite(windSeed)) throw new Error('风场种子必须为有限数');
   // The optional height-moment approximation needs finer steps near its
-  // high-angle transition; the validated gameplay model remains at 240 Hz.
-  const hz = options.stepsPerSecond ?? (options.experimentalHeightMoment ? 480 : 240);
-  if (!Number.isInteger(hz) || hz < 60 || hz > 1920 || hz % 30 !== 0) {
-    throw new Error('积分频率必须是 60–1920 内的 30 的倍数');
+  // high-angle transition; the validated gameplay model remains at GAMEPLAY_STEPS_PER_SECOND Hz.
+  const hz = options.stepsPerSecond ?? (options.experimentalHeightMoment ? HEIGHT_MOMENT_STEPS_PER_SECOND : GAMEPLAY_STEPS_PER_SECOND);
+  if (!Number.isInteger(hz) || hz < MIN_STEPS_PER_SECOND || hz > MAX_STEPS_PER_SECOND || hz % TELEMETRY_SAMPLES_PER_SECOND !== 0) {
+    throw new Error('积分频率必须是 MIN_STEPS_PER_SECOND–MAX_STEPS_PER_SECOND 内的 TELEMETRY_SAMPLES_PER_SECOND 的倍数');
   }
   const solverCtx: SolverContext = prepareSolver(a, {
     dragModel: options.dragModel,
@@ -110,15 +125,9 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
     legacyQualityChannel: options.legacyQualityChannel,
     ...(options.material ? {material: options.material} : {}),
   });
-  const env: Environment = {
-    ...defaultEnvironment(),
-    wind: input.wind,
-    crosswind,
-    seed: windSeed,
-    ...options.environment,
-  };
+  const env: Environment = flightEnvironment(input, options);
   const dt = 1 / hz;
-  const launchHeight = 1.5;
+  const launchHeight = LAUNCH_HEIGHT_M;
   const rad = (input.angle * Math.PI) / 180;
   let x = 0;
   let y = launchHeight;
@@ -147,7 +156,7 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
   const {cambered, enduranceMode, penetratorMode, distanceGliderMode, shapeKeep, clSlope} = gates;
   const forceScale = {lift: gates.forceLift, drag: gates.forceDrag};
   const samples: Sample[] = [makeSample(t, x, y, pitch, z, psi, phi, {x: vx, y: vy, z: vz}, solverCtx, env, t)];
-  for (let i = 0; i < hz * 60; i++) {
+  for (let i = 0; i < hz * MAX_FLIGHT_SECONDS; i++) {
     const oldX = x;
     const oldY = y;
     const oldZ = z;
@@ -179,53 +188,25 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
             const cd = base.cd * forceScale.drag;
             return {
               ax: v ? (((-cd * vax - cl * vw) / v) * q) / a.mass : 0,
-              ay: (v ? (((-cd * vw + cl * vax) / v) * q) / a.mass : 0) - 9.81,
+              ay: (v ? (((-cd * vw + cl * vax) / v) * q) / a.mass : 0) - GRAVITY,
               az: 0,
               angular: pitchAcceleration(alpha, rate, v, a, options.dragModel, options.experimentalHeightMoment, forceScale),
               yawAcc: 0,
               rollAcc: 0,
             };
           }
-          const speedGate = (v * v) / (v * v + 0.08);
-          const attached = Math.exp(-((alpha / 0.24) ** 2)) * speedGate;
-          const climbUnload = smoothstep(0.24, -0.02, gamma);
-          const shallowGlide = smoothstep(-1.0, -0.30, vw) * smoothstep(3.4, 2.5, alt);
-          const activeEndurance = enduranceMode * smoothstep(0.08, -0.02, gamma) * shallowGlide;
-          const slowEndurance = activeEndurance * Math.exp(-((v / 3.4) ** 2)) * attached * shapeKeep;
-          const clCamber = 1.92 * slowEndurance;
-          const cl = (base.cl + clCamber) * forceScale.lift;
-          const steepClimbPenalty =
-            (1 - penetratorMode) * (1 - enduranceMode) * smoothstep(0.016, 0.22, gamma) * 0.024;
-          const weightSupport = 0.76 + 0.0512 * distanceGliderMode - 0.0285 * penetratorMode + 0.224 * slowEndurance;
-          const neededCl = Math.max(0, (a.mass * 9.81 * Math.max(0.2, Math.cos(gamma)) * weightSupport) / Math.max(1e-4, q) - clCamber);
-          const alphaEq = neededCl / clSlope;
-          const maxTrim = 0.10 + 0.12 * slowEndurance;
-          const glideTrim = Math.min(maxTrim, alphaEq);
-          const trim = cambered * speedGate * (climbUnload * glideTrim + steepClimbPenalty);
-          const highSpeedEnduranceBrake =
-            enduranceMode * (smoothstep(2.0, 3.8, v) * 0.035 + smoothstep(0.35, 0.50, gamma) * 0.55);
-          const overSteepPenetrator = penetratorMode * smoothstep(0.70, 0.92, gamma) * 0.12;
-          const finenessPenalty = 1 + 0.45 * Math.max(0, 1.05 - slenderness) + 0.25 * bodyRatio;
-          const cd0Clean =
-            (0.0165 - 0.0031 * distanceGliderMode + 0.00090 * penetratorMode - 0.0138 * slowEndurance) *
-              finenessPenalty *
-              (1 + 0.2 * (1 - shapeKeep)) +
-            highSpeedEnduranceBrake +
-            overSteepPenetrator;
-          const eOswald =
-            (0.80 + 0.15 * distanceGliderMode + 0.05 * penetratorMode + 7.20 * slowEndurance) * (1 - 0.15 * (1 - shapeKeep));
-          const cdClean = (cd0Clean + (cl * cl) / (Math.PI * ar * eOswald)) * forceScale.drag;
-          const climbDragOpen =
-            (1 - penetratorMode) * (1 - enduranceMode) * smoothstep(0.016, 0.22, gamma) * 0.62;
-          const cdBlend = cambered * attached * (1 - climbDragOpen);
-          const cd = base.cd * (1 - cdBlend) + cdClean * cdBlend;
-          const ayApprox = (v ? (((-cd * vw + cl * vax) / v) * q) / a.mass : 0) - 9.81;
-          const axApprox = v ? (((-cd * vax - cl * vw) / v) * q) / a.mass : 0;
-          const gammaDot = (vax * ayApprox - vw * axApprox) / (v * v + 2.5);
-          const effectiveRate = rate - cambered * climbUnload * 0.85 * gammaDot;
+          const corr = empiricalCorrections({
+            mass: a.mass,
+            gates: {cambered, enduranceMode, penetratorMode, distanceGliderMode, shapeKeep, clSlope, ar, slenderness, bodyRatio},
+            forceScale,
+            alpha, gamma, v, alt, q, rate,
+            vx: vax, vy: vw,
+            baseCl: base.cl, baseCd: base.cd,
+          });
+          const {cl, cd, trim, effectiveRate} = corr;
           return {
             ax: v ? (((-cd * vax - cl * vw) / v) * q) / a.mass : 0,
-            ay: (v ? (((-cd * vw + cl * vax) / v) * q) / a.mass : 0) - 9.81,
+            ay: (v ? (((-cd * vw + cl * vax) / v) * q) / a.mass : 0) - GRAVITY,
             az: 0,
             angular: pitchAcceleration(alpha - trim, effectiveRate, v, a, options.dragModel, options.experimentalHeightMoment, forceScale),
             yawAcc: 0,
@@ -243,7 +224,7 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
         const f = solution.totalAerodynamicForce;
         return {
           ax: f.x / a.mass,
-          ay: f.y / a.mass - 9.81,
+          ay: f.y / a.mass - GRAVITY,
           az: f.z / a.mass,
           angular: solution.pitchMoment / a.pitchInertia,
           yawAcc: solution.yawMoment / solverCtx.gates.yawInertia,
@@ -299,7 +280,7 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
       const fx = v ? ((-cdE * ux - clE * uy) / v) * q : 0;
       const fy = v ? ((-cdE * uy + clE * ux) / v) * q : 0;
       vx += (fx / a.mass) * dt;
-      vy += (fy / a.mass - 9.81) * dt;
+      vy += (fy / a.mass - GRAVITY) * dt;
       x += vx * dt;
       y += vy * dt;
       const cgFraction = (a.cg.y - a.noseY) / a.chord;
@@ -328,7 +309,7 @@ export function simulate(a: Aero, input: Throw, options: SimulationOptions = {})
       samples.push(makeSample(t, x, y, pitch, z, psi, phi, {x: vx, y: vy, z: vz}, solverCtx, env, t));
       break;
     }
-    if (i % (hz / 30) === 0) samples.push(makeSample(t, x, y, pitch, z, psi, phi, {x: vx, y: vy, z: vz}, solverCtx, env, t));
+    if (i % (hz / TELEMETRY_SAMPLES_PER_SECOND) === 0) samples.push(makeSample(t, x, y, pitch, z, psi, phi, {x: vx, y: vy, z: vz}, solverCtx, env, t));
   }
   return {samples, distance: Math.hypot(x, z), duration: t, height, landed, drift: z};
 }

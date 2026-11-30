@@ -29,8 +29,14 @@ export function decodeGhost(serialized:string,mode:Challenge):Flight|null {
   if(data.version!==GHOST_VERSION||data.mode!==mode||!f||f.landed!==true||!Array.isArray(f.samples)||f.samples.length<2||f.samples.length>2000)return null;
   if(![f.distance,f.duration,f.height].every(Number.isFinite)||f.duration<=0||f.duration>60||f.height<0)return null;
   let previous=-1;
+  const optional=['z','psi','phi','vx','vy','vz','rvx','rvy','rvz','liftDirX','liftDirY','dragDirX','dragDirY','alpha','beta','airSpeed','q','cl','cd','ax','ay','az'] as const;
   for(const p of f.samples){
    if(!p||![p.t,p.x,p.y,p.pitch].every(Number.isFinite)||p.t<=previous||p.t>f.duration+1e-6||p.y< -1e-6)return null;
+   // 渲染器直接对这些可选遥测调用 toFixed/Math.abs;类型或数值非法会让飞行页抛错。
+   for(const field of optional){
+    const v=(p as Record<string,unknown>)[field];
+    if(v!==undefined&&(typeof v!=='number'||!Number.isFinite(v)))return null;
+   }
    previous=p.t;
   }
   const first=f.samples[0],last=f.samples[f.samples.length-1];

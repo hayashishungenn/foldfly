@@ -8,6 +8,7 @@
  */
 import type {FoldStep} from './types';
 import {papers, type Paper} from '../paper/papers';
+import {replay} from './engine';
 
 export const FREESTYLE_DESIGN_VERSION = 1;
 /** 序列化上界:防止退化链接超长,也对应真实手工折的合理复杂度。 */
@@ -59,6 +60,18 @@ export function buildDesign(sheet: Paper['id'], name: string, creases: readonly 
 export function designToSteps(design: FreestyleDesign): FoldStep[] {
   return design.creases.map((crease, index) => ({
     title: `第 ${index + 1} 道折痕`,
+    i18n: {
+      title: {key: '第 {n} 道折痕', vars: {n: index + 1}},
+      description: {
+        key: '{kind} · {layer}{open}',
+        varsAreKeys: true,
+        vars: {
+          kind: crease.kind === 'valley' ? '谷折' : '山折',
+          layer: crease.layer === 'top' ? '仅顶层' : '全部纸层',
+          open: crease.open ? ' · 折后展开双翼' : '',
+        },
+      },
+    },
     description: `${crease.kind === 'valley' ? '谷折' : '山折'} · ${crease.layer === 'top' ? '仅顶层' : '全部纸层'}${crease.open ? ' · 折后展开双翼' : ''}`,
     kind: crease.kind,
     a: crease.a,
@@ -86,6 +99,21 @@ export function designSignature(design: FreestyleDesign): string {
 /** Serialize for localStorage / URL sharing; signature verifies content integrity. */
 export function encodeDesign(design: FreestyleDesign): string {
   return JSON.stringify({...design, signature: designSignature(design)});
+}
+
+/** Decode + replay preflight: malformed or engine-incompatible links never reach render(). */
+export function decodeDesignChecked(raw: string | null): FreestyleDesign | null {
+  const design = decodeDesign(raw);
+  if (!design) return null;
+  try {
+    const sheet = papers.find(p => p.id === design.sheet);
+    if (!sheet) return null;
+    const steps = designToSteps(design);
+    replay(sheet, steps.length, steps);
+    return design;
+  } catch {
+    return null;
+  }
 }
 
 /** Decode and fully validate; anything malformed returns null instead of partial data. */

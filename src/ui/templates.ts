@@ -10,7 +10,7 @@ import {FREESTYLE_PLANE_ID} from '../fold/freestyle';
 import {papers, weights} from '../paper/papers';
 import {paperGrade, materialProfile, type PaperGradeId} from '../paper/material';
 import {escapeHtml} from './safe';
-import {t} from '../i18n';
+import {t, tMeta, tWith} from '../i18n';
 import {ghostStorageKey, decodeGhost} from '../game/ghost';
 import {achievements, collectAchievementContext, evaluateAchievements} from '../game/achievements';
 import {careerChallenges, careerProgress} from '../game/career';
@@ -69,18 +69,18 @@ export function renderAeroDeepHtml(
   const trimNote: {source: string; trim: string} =
     planeId === FREESTYLE_PLANE_ID
       ? {
-          source: t('自由设计台'),
-          trim: t('自定义折序:升阻特性完全由折叠几何实时提取。建议从 15°–20° 仰角、中速开始试探;若爬升后扎头,把重心前移(多折几道机头配重折);若下沉过快,尝试加大翼展(展翼折痕更靠外)。'),
+          source: '自由设计台',
+          trim: '自定义折序:升阻特性完全由折叠几何实时提取。建议从 15°–20° 仰角、中速开始试探;若爬升后扎头,把重心前移(多折几道机头配重折);若下沉过快,尝试加大翼展(展翼折痕更靠外)。',
         }
       : DESIGNER_TRIM_NOTES[planeId as PlaneId];
 
   const phaseCards = phases.phases
     .map(
-      p => `<div class="phase-card"><div class="phase-head"><strong>${p.label}</strong><span class="mono">${p.startTime.toFixed(1)}s → ${p.endTime.toFixed(1)}s · ${p.startX.toFixed(1)}m → ${p.endX.toFixed(1)}m${t('（占 {share}%）', {share: p.distanceShare.toFixed(0)})}</span></div><p>${p.summary}</p></div>`,
+      p => `<div class="phase-card"><div class="phase-head"><strong>${tWith(p.labelKey, p.label)}</strong><span class="mono">${p.startTime.toFixed(1)}s → ${p.endTime.toFixed(1)}s · ${p.startX.toFixed(1)}m → ${p.endX.toFixed(1)}m${t('（占 {share}%）', {share: p.distanceShare.toFixed(0)})}</span></div><p>${tWith(p.summaryKey, p.summary, p.summaryVars)}</p></div>`,
     )
     .join('');
 
-  return `<p class="aero-deep-intro">${t('基于薄翼升阻极曲线 CL(CD)、Polhamus 前缘涡升力模型与 Stengel 纵向动力学实时解算：')}</p><div class="phase-list">${phaseCards}</div><div class="physics-grid aero-polar-grid"><span>${t('最大滑翔比')} <b class="mono">${polar.bestGlide.ld.toFixed(2)} (@ ${polar.bestGlide.alphaDeg.toFixed(1)}°, ${polar.bestGlide.speed.toFixed(1)} m/s)</b></span><span>${t('最小沉降率')} <b class="mono">${polar.minSink.sinkRate.toFixed(2)} m/s (@ ${polar.minSink.alphaDeg.toFixed(1)}°, ${polar.minSink.speed.toFixed(1)} m/s)</b></span><span>${t('临界失速点')} <b class="mono">α=${polar.stallAngleDeg.toFixed(1)}° (CL=${polar.clMax.toFixed(2)}, V_s=${polar.stallSpeed.toFixed(1)} m/s)</b></span><span>${t('短周期俯仰模态')} <b class="mono">T_sp=${polar.stability.shortPeriodPeriod.toFixed(2)} s (ζ=${polar.stability.shortPeriodDamping.toFixed(2)})</b></span><span>${t('长周期 Phugoid')} <b class="mono">T_ph=${polar.stability.phugoidPeriod.toFixed(2)} s (ζ=${polar.stability.phugoidDamping.toFixed(3)})</b></span><span>${t('当前力度最佳角')} <b class="mono">${t('距离 {distanceAngle}° ({distance}m) · 滞空 {durationAngle}° ({duration}s)', {distanceAngle: sweep.bestDistance.angle, distance: sweep.bestDistance.distance.toFixed(1), durationAngle: sweep.bestDuration.angle, duration: sweep.bestDuration.duration.toFixed(1)})}</b></span><span>${t('配平弦雷诺数')} <b class="mono">Re ≈ ${(polar.reynoldsAtBestGlide / 1000).toFixed(1)}×10³ (${t('低雷诺数层流区')})</b></span><span>${t('Polhamus 前缘涡升')} <b class="mono">${t('占总升力 {share}% (@ 配平攻角)', {share: polar.vortexLiftSharePct.toFixed(1)})}</b></span><span>${t('近地效应区高度')} <b class="mono">h &lt; ${(aero.span * 100).toFixed(1)} cm (${t('McCormick 减阻垫升')})</b></span></div><div class="trim-note-box"><small class="mono">${t('设计者调校手记 · {source}', {source: trimNote.source})}</small><p>${trimNote.trim}</p></div>`;
+  return `<p class="aero-deep-intro">${t('基于薄翼升阻极曲线 CL(CD)、Polhamus 前缘涡升力模型与 Stengel 纵向动力学实时解算：')}</p><div class="phase-list">${phaseCards}</div><div class="physics-grid aero-polar-grid"><span>${t('最大滑翔比')} <b class="mono">${polar.bestGlide.ld.toFixed(2)} (@ ${polar.bestGlide.alphaDeg.toFixed(1)}°, ${polar.bestGlide.speed.toFixed(1)} m/s)</b></span><span>${t('最小沉降率')} <b class="mono">${polar.minSink.sinkRate.toFixed(2)} m/s (@ ${polar.minSink.alphaDeg.toFixed(1)}°, ${polar.minSink.speed.toFixed(1)} m/s)</b></span><span>${t('临界失速点')} <b class="mono">α=${polar.stallAngleDeg.toFixed(1)}° (CL=${polar.clMax.toFixed(2)}, V_s=${polar.stallSpeed.toFixed(1)} m/s)</b></span><span>${t('短周期俯仰模态')} <b class="mono">T_sp=${polar.stability.shortPeriodPeriod.toFixed(2)} s (ζ=${polar.stability.shortPeriodDamping.toFixed(2)})</b></span><span>${t('长周期 Phugoid')} <b class="mono">T_ph=${polar.stability.phugoidPeriod.toFixed(2)} s (ζ=${polar.stability.phugoidDamping.toFixed(3)})</b></span><span>${t('当前力度最佳角')} <b class="mono">${t('距离 {distanceAngle}° ({distance}m) · 滞空 {durationAngle}° ({duration}s)', {distanceAngle: sweep.bestDistance.angle, distance: sweep.bestDistance.distance.toFixed(1), durationAngle: sweep.bestDuration.angle, duration: sweep.bestDuration.duration.toFixed(1)})}</b></span><span>${t('配平弦雷诺数')} <b class="mono">Re ≈ ${(polar.reynoldsAtBestGlide / 1000).toFixed(1)}×10³ (${t('低雷诺数层流区')})</b></span><span>${t('Polhamus 前缘涡升')} <b class="mono">${t('占总升力 {share}% (@ 配平攻角)', {share: polar.vortexLiftSharePct.toFixed(1)})}</b></span><span>${t('近地效应区高度')} <b class="mono">h &lt; ${(aero.span * 100).toFixed(1)} cm (${t('McCormick 减阻垫升')})</b></span></div><div class="trim-note-box"><small class="mono">${t('设计者调校手记 · {source}', {source: t(trimNote.source)})}</small><p>${t(trimNote.trim)}</p></div>`;
 }
 
 
@@ -90,7 +90,7 @@ export function slider(id: string, label: string, min: number, max: number, valu
 /** Material parameter block under the grade selector (Phase 01: display only, no physics coupling yet). */
 export function renderMaterialInfo(id: PaperGradeId, gsm: number): string {
   const p = materialProfile(id, gsm);
-  return `<p class="weight-hint">${p.grade.hint}</p><p class="weight-hint mono">${t('厚度 {thickness} µm · 挺度 MD {md} / CD {cd} mN·m · 各向异性 {anisotropy} · 最小折痕半径 {radius} mm · 折痕利落度 {crispness}%', {thickness: (p.thickness * 1e6).toFixed(0), md: (p.bendingStiffnessMD * 1e3).toFixed(2), cd: (p.bendingStiffnessCD * 1e3).toFixed(2), anisotropy: p.anisotropy.toFixed(2), radius: (p.minFoldRadius * 1000).toFixed(2), crispness: (p.creaseCrispness * 100).toFixed(0)})} <small>${t('（经验参数库估算，非实测）')}</small></p>`;
+  return `<p class="weight-hint">${t(p.grade.hint)}</p><p class="weight-hint mono">${t('厚度 {thickness} µm · 挺度 MD {md} / CD {cd} mN·m · 各向异性 {anisotropy} · 最小折痕半径 {radius} mm · 折痕利落度 {crispness}%', {thickness: (p.thickness * 1e6).toFixed(0), md: (p.bendingStiffnessMD * 1e3).toFixed(2), cd: (p.bendingStiffnessCD * 1e3).toFixed(2), anisotropy: p.anisotropy.toFixed(2), radius: (p.minFoldRadius * 1000).toFixed(2), crispness: (p.creaseCrispness * 100).toFixed(0)})} <small>${t('（经验参数库估算，非实测）')}</small></p>`;
 }
 /** 纪录墙:自由挑战纪录 + 正式赛 PB + 生涯进度 + 成就(数据全部来自本地存档聚合)。 */
 export function renderRecordsWall(): string {
@@ -99,7 +99,7 @@ export function renderRecordsWall(): string {
   const planeRows = Object.values(planes)
     .map(p => {
       const g = ctx.ghosts[p.id];
-      return `<tr><td>${p.name}</td><td class="mono">${g?.distance ? g.distance.toFixed(1) + ' m' : '—'}</td><td class="mono">${g?.duration ? g.duration.toFixed(1) + ' s' : '—'}</td></tr>`;
+      return `<tr><td>${t(p.name)}</td><td class="mono">${g?.distance ? g.distance.toFixed(1) + ' m' : '—'}</td><td class="mono">${g?.duration ? g.duration.toFixed(1) + ' s' : '—'}</td></tr>`;
     })
     .join('');
   const pbRow = (event: 'distance' | 'duration' | 'accuracy', label: string) => {
@@ -108,7 +108,7 @@ export function renderRecordsWall(): string {
     return `<tr><td>${label}</td><td class="mono">${pb ? pb.score.toFixed(2) + unit : '—'}</td><td class="mono">${pb?.playerName ? escapeHtml(pb.playerName) : '—'}</td></tr>`;
   };
   const badges = achievements
-    .map(a => `<div class="achievement ${unlocked[a.id] ? 'unlocked' : ''}"><strong>${a.title}</strong><small>${a.description}</small></div>`)
+    .map(a => `<div class="achievement ${unlocked[a.id] ? 'unlocked' : ''}"><strong>${tMeta(a.i18n?.title, a.title)}</strong><small>${tMeta(a.i18n?.description, a.description)}</small></div>`)
     .join('');
   const progress = ctx.career ? careerProgress(ctx.career) : {done: 0, total: careerChallenges.length};
   return `<details class="records-wall"><summary>${t('🏆 纪录墙与成就')} <span class="mono">${t('{count}/{total} 成就', {count: unlocked[achievements[0].id] !== undefined ? Object.values(unlocked).filter(Boolean).length : 0, total: achievements.length})}</span></summary><div class="wall-grid"><div><h4>${t('自由挑战纪录')}</h4><table class="detail-table"><thead><tr><th>${t('机型')}</th><th>${t('距离')}</th><th>${t('滞空')}</th></tr></thead><tbody>${planeRows}</tbody></table><small class="mono">${t('来自本机自由挑战幽灵存档')}</small></div><div><h4>${t('正式赛个人最佳')}</h4><table class="detail-table"><thead><tr><th>${t('项目')}</th><th>${t('成绩')}</th><th>${t('选手')}</th></tr></thead><tbody>${pbRow('distance', t('距离赛'))}${pbRow('duration', t('滞空赛'))}${pbRow('accuracy', t('精准赛'))}</tbody></table><small class="mono">${t('生涯进度 {done}/{total} 关', {done: progress.done, total: progress.total})}</small></div><div><h4>${t('成就')}</h4><div class="achievement-grid">${badges}</div></div></div></details>`;
@@ -140,5 +140,5 @@ export function renderPlaneDetail(planeId: PlaneId, grade: PaperGradeId): string
       }
     })
     .join('');
-  return `<ol class="plane-steps">${def.steps.map(st => `<li>${st.title}</li>`).join('')}</ol><table class="detail-table"><thead><tr><th>${t('纸张（{name}）', {name: paperGrade(grade).name})}</th><th>${t('距离')}</th><th>${t('滞空')}</th></tr></thead><tbody>${rows}</tbody></table><p class="mono detail-pb">${t('本机最佳：')}${best.distance !== null ? t('距离 {distance} m', {distance: best.distance.toFixed(1)}) : t('距离 —')} · ${best.duration !== null ? t('滞空 {duration} s', {duration: best.duration.toFixed(1)}) : t('滞空 —')} <small>${t('（对照为示例投掷 {angle}°/{speed} m/s，非实测纪录条件）', {angle: def.recommendation.angle, speed: def.recommendation.speed})}</small></p>`;
+  return `<ol class="plane-steps">${def.steps.map(st => `<li>${tMeta(st.i18n?.title, st.title)}</li>`).join('')}</ol><table class="detail-table"><thead><tr><th>${t('纸张（{name}）', {name: t(paperGrade(grade).name)})}</th><th>${t('距离')}</th><th>${t('滞空')}</th></tr></thead><tbody>${rows}</tbody></table><p class="mono detail-pb">${t('本机最佳：')}${best.distance !== null ? t('距离 {distance} m', {distance: best.distance.toFixed(1)}) : t('距离 —')} · ${best.duration !== null ? t('滞空 {duration} s', {duration: best.duration.toFixed(1)}) : t('滞空 —')} <small>${t('（对照为示例投掷 {angle}°/{speed} m/s，非实测纪录条件）', {angle: def.recommendation.angle, speed: def.recommendation.speed})}</small></p>`;
 }

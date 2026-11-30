@@ -1,5 +1,6 @@
 import {normalizeOffset, type CreaseOffset, type FoldAdjustments} from '../fold/adjustments';
 import {FOLD_ENGINE_VERSION} from '../fold/engine';
+import {validateFoldHistory} from '../fold/history-io';
 import {programFoldQuality, stepOperations, type FoldCursor, type FoldHistory} from '../fold/interact';
 import {planes, type PlaneId} from '../fold/planes';
 import type {FoldStep} from '../fold/types';
@@ -103,7 +104,8 @@ export function decodeWorkshopDraft(raw: string | null): WorkshopDraft | null {
     const history = draft.history;
     if (!history || !Array.isArray(history.undoStack) || !Array.isArray(history.redoStack) ||
         history.undoStack.length > HISTORY_LIMIT || history.redoStack.length > HISTORY_LIMIT ||
-        ![history.cursor, ...history.undoStack, ...history.redoStack].every(item => validSnapshot(item, program))) return null;
+        ![history.cursor, ...history.undoStack, ...history.redoStack].every(item => validSnapshot(item, program)) ||
+        !validateFoldHistory(history, program)) return null;
     return draft;
   } catch {
     return null;

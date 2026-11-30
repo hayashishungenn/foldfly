@@ -14,6 +14,8 @@ import type {Aero} from './extract';
 import {coefficients} from './model';
 import type {MaterialProfile} from '../paper/material';
 import {creaseCrispness} from '../paper/material';
+import {empiricalCorrections} from './empirical';
+import {AIR_DENSITY, AIR_KINEMATIC_VISCOSITY, GRAVITY} from './constants';
 
 export type Vec3 = {x: number; y: number; z: number};
 
@@ -125,7 +127,7 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 
 /** 默认环境:标准海平面密度与 20°C 运动黏度(NASA),种子 0。 */
 export function defaultEnvironment(): Environment {
-  return {wind: 0, crosswind: 0, verticalWind: 0, density: 1.225, kinematicViscosity: 1.511e-5, seed: 0};
+  return {wind: 0, crosswind: 0, verticalWind: 0, density: AIR_DENSITY, kinematicViscosity: AIR_KINEMATIC_VISCOSITY, seed: 0};
 }
 
 /** 从几何与选项一次性准备门控/常数(纯函数,积分器每场飞行调用一次)。 */
@@ -243,41 +245,35 @@ export function solveAero(ctx: SolverContext, state: PhysicsState, env: Environm
     cdInduced = base.cl * base.cl / (Math.PI * gates.ar * 0.8);
     cdSeparated = Math.max(0, base.cd - cd0Clean - cdInduced);
   } else {
-    // 与 v5 integrator 逐式一致的历史兼容模型(经验门控分类见 AERO-FORMULAS.md §3)
-    const speedGate = (v * v) / (v * v + 0.08);
-    const attached = Math.exp(-((alpha / 0.24) ** 2)) * speedGate;
+    // 经验构型修正与纵向快速路径共用 empirical.ts 唯一来源(R-10)。
     const gamma = Math.atan2(relativeVelocity.y, Math.hypot(relativeVelocity.x, relativeVelocity.z));
-    const climbUnload = smoothstep(0.24, -0.02, gamma);
-    const shallowGlide = smoothstep(-1.0, -0.30, relativeVelocity.y) * smoothstep(3.4, 2.5, state.position.y);
-    const activeEndurance = gates.enduranceMode * smoothstep(0.08, -0.02, gamma) * shallowGlide;
-    const slowEndurance = activeEndurance * Math.exp(-((v / 3.4) ** 2)) * attached * gates.shapeKeep;
-    clCamber = 1.92 * slowEndurance;
-    cl = (base.cl + clCamber) * gates.forceLift;
-    const steepClimbPenalty = (1 - gates.penetratorMode) * (1 - gates.enduranceMode) * smoothstep(0.016, 0.22, gamma) * 0.024;
-    const weightSupport = 0.76 + 0.0512 * gates.distanceGliderMode - 0.0285 * gates.penetratorMode + 0.224 * slowEndurance;
-    const neededCl = Math.max(0, (aero.mass * 9.81 * Math.max(0.2, Math.cos(gamma)) * weightSupport) / Math.max(1e-4, q) - clCamber);
-    const alphaEq = neededCl / gates.clSlope;
-    const maxTrim = 0.10 + 0.12 * slowEndurance;
-    const glideTrim = Math.min(maxTrim, alphaEq);
-    trim = cambered * speedGate * (climbUnload * glideTrim + steepClimbPenalty);
-    const highSpeedEnduranceBrake = gates.enduranceMode * (smoothstep(2.0, 3.8, v) * 0.035 + smoothstep(0.35, 0.50, gamma) * 0.55);
-    const overSteepPenetrator = gates.penetratorMode * smoothstep(0.70, 0.92, gamma) * 0.12;
-    const finenessPenalty = 1 + 0.45 * Math.max(0, 1.05 - gates.slenderness) + 0.25 * gates.bodyRatio;
-    cd0Clean =
-      (0.0165 - 0.0031 * gates.distanceGliderMode + 0.00090 * gates.penetratorMode - 0.0138 * slowEndurance) *
-        finenessPenalty * (1 + 0.2 * (1 - gates.shapeKeep)) +
-      highSpeedEnduranceBrake + overSteepPenetrator;
-    eOswald = (0.80 + 0.15 * gates.distanceGliderMode + 0.05 * gates.penetratorMode + 7.20 * slowEndurance) * (1 - 0.15 * (1 - gates.shapeKeep));
-    const cdClean = (cd0Clean + (cl * cl) / (Math.PI * gates.ar * eOswald)) * gates.forceDrag;
-    const climbDragOpen = (1 - gates.penetratorMode) * (1 - gates.enduranceMode) * smoothstep(0.016, 0.22, gamma) * 0.62;
-    const cdBlend = cambered * attached * (1 - climbDragOpen);
-    cd = base.cd * (1 - cdBlend) + cdClean * cdBlend;
-    const ayApprox = (v ? (((-cd * relativeVelocity.y + cl * relativeVelocity.x) / v) * q) / aero.mass : 0) - 9.81;
-    const axApprox = v ? (((-cd * relativeVelocity.x - cl * relativeVelocity.y) / v) * q) / aero.mass : 0;
-    const gammaDot = (relativeVelocity.x * ayApprox - relativeVelocity.y * axApprox) / (v * v + 2.5);
-    effectiveRate = state.angularVelocity.pitch - cambered * climbUnload * 0.85 * gammaDot;
-    cdInduced = cl * cl / (Math.PI * gates.ar * eOswald);
-    cdSeparated = 0; // 已并入 cdClean 的分离/零升部分,不重复累加
+    const corr = empiricalCorrections({
+      mass: aero.mass,
+      gates: {
+        cambered,
+        enduranceMode: gates.enduranceMode,
+        penetratorMode: gates.penetratorMode,
+        distanceGliderMode: gates.distanceGliderMode,
+        shapeKeep: gates.shapeKeep,
+        clSlope: gates.clSlope,
+        ar: gates.ar,
+        slenderness: gates.slenderness,
+        bodyRatio: gates.bodyRatio,
+      },
+      forceScale: {lift: gates.forceLift, drag: gates.forceDrag},
+      alpha, gamma, v, alt: state.position.y, q, rate: state.angularVelocity.pitch,
+      vx: relativeVelocity.x, vy: relativeVelocity.y,
+      baseCl: base.cl, baseCd: base.cd,
+    });
+    clCamber = corr.clCamber;
+    cl = corr.cl;
+    cd = corr.cd;
+    trim = corr.trim;
+    cd0Clean = corr.cd0Clean;
+    cdInduced = corr.cdInduced;
+    cdSeparated = corr.cdSeparated;
+    eOswald = corr.eOswald;
+    effectiveRate = corr.effectiveRate;
   }
   const lift = q * cl;
   const drag = q * cd;
@@ -290,7 +286,7 @@ export function solveAero(ctx: SolverContext, state: PhysicsState, env: Environm
   const qMoment = q * aero.span;
   const yawMoment = qMoment * (gates.cnBeta * Math.sin(beta) + gates.cnrNorm * (state.angularVelocity.yaw * aero.span / (2 * Math.max(v, 0.5))));
   const rollMoment = qMoment * (gates.clBeta * Math.sin(beta) + gates.clpNorm * (state.angularVelocity.roll * aero.span / (2 * Math.max(v, 0.5))))
-    - aero.mass * 9.81 * Math.max(0, aero.cgDepth) * Math.sin(phi);
+    - aero.mass * GRAVITY * Math.max(0, aero.cgDepth) * Math.sin(phi);
   // 与 model.ts pitchAcceleration 逐式一致:在配平后的迎角处重算系数,
   // 阻尼斜率用经典有限翼 2πAR/(AR+2)(不是配平用的 clSlope,两者不可混用)。
   const momentAlpha = alpha - trim;

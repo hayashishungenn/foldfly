@@ -3,7 +3,7 @@ import {papers} from '../src/paper/papers';
 import {planes} from '../src/fold/planes';
 import {replay} from '../src/fold/engine';
 import {traceTopology, topologyMaterialArea, provenanceOf, type FoldTopology} from '../src/fold/topology';
-import {createFoldHistory, pushHistory, undoHistory, redoHistory} from '../src/fold/interact';
+import {createFoldHistory, pushHistory, undoHistory, redoHistory, stepOperations} from '../src/fold/interact';
 import {decodeFoldSession, encodeFoldSession} from '../src/fold/history-io';
 import {area, signedArea} from '../src/fold/geometry';
 
@@ -119,5 +119,22 @@ describe('折叠会话持久化(3.13)', () => {
     expect(decodeFoldSession(JSON.stringify({version: 99, cursor: {step: 0, subOp: 0}, undoStack: [], redoStack: []}))).toBeNull();
     expect(decodeFoldSession(JSON.stringify({version: 1, cursor: {step: -1, subOp: 0}, undoStack: [], redoStack: []}))).toBeNull();
     expect(decodeFoldSession(JSON.stringify({version: 1, cursor: {step: 0, subOp: 0}, undoStack: [{step: 999, subOp: 0}], redoStack: []}), 5)).toBeNull();
+  });
+
+  it('重做栈与子操作游标共用同一位置不变量', () => {
+    const wrap = (cursor: {step: number; subOp: number}) =>
+      JSON.stringify({version: 1, cursor: {step: 0, subOp: 0}, undoStack: [], redoStack: [cursor]});
+    expect(decodeFoldSession(wrap({step: 999, subOp: 0}), program)).toBeNull();
+    expect(decodeFoldSession(wrap({step: program.length, subOp: 0}), program)).not.toBeNull();
+    expect(decodeFoldSession(wrap({step: program.length, subOp: 1}), program)).toBeNull();
+    expect(decodeFoldSession(wrap({step: 0, subOp: Number.MAX_SAFE_INTEGER + 1}), program)).toBeNull();
+    const tooManySubOps = stepOperations(program[0]).length;
+    expect(decodeFoldSession(wrap({step: 0, subOp: tooManySubOps}), program)).toBeNull();
+
+    let h = createFoldHistory(0, 0);
+    h = pushHistory(h, {step: 2, subOp: 0});
+    h = undoHistory(h);
+    expect(h.redoStack.length).toBe(1);
+    expect(decodeFoldSession(encodeFoldSession(h), program)).toEqual(h);
   });
 });

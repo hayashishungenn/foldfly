@@ -55,3 +55,17 @@ export const t = translate;
 export function dictionary(language: Language): Record<string, string> {
   return language === 'en' ? en : zh;
 }
+
+/** 动态文案元数据:纯逻辑层给出 key+vars,UI 层在渲染时翻译。 */
+export function tMeta(meta: {key: string; vars?: TranslateVars; varsAreKeys?: boolean} | undefined, fallback: string): string {
+  if (!meta) return t(fallback);
+  const vars = meta.varsAreKeys && meta.vars
+    ? Object.fromEntries(Object.entries(meta.vars).map(([name, value]) => [name, t(String(value))]))
+    : meta.vars;
+  return t(meta.key, vars);
+}
+
+/** 动态文案:纯逻辑层给出 key+vars,UI 层在渲染时翻译。 */
+export function tWith(key: string | undefined, fallback: string, vars?: TranslateVars): string {
+  return key ? t(key, vars) : t(fallback);
+}

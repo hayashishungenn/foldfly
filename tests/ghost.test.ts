@@ -17,6 +17,27 @@ describe('个人纪录幽灵',()=>{
   expect(decodeGhost(encodeGhost('distance',{...a,samples:[a.samples[1],a.samples[0]]}),'distance')).toBeNull();
   expect(decodeGhost(encodeGhost('distance',{...a,samples:[a.samples[0],{...a.samples[1],x:NaN}]}),'distance')).toBeNull();
  });
+ it('拒绝可选遥测字段类型错误(渲染器直接调用 toFixed/Math.abs)',()=>{
+  const a=flight(10,4);
+  const serialized=encodeGhost('distance',a);
+  const withZ=JSON.parse(serialized);
+  withZ.flight.samples[0].z='x';
+  expect(decodeGhost(JSON.stringify(withZ),'distance')).toBeNull();
+  const withAlpha=JSON.parse(serialized);
+  withAlpha.flight.samples[1].alpha=NaN;
+  expect(decodeGhost(JSON.stringify(withAlpha),'distance')).toBeNull();
+  const withPsi=JSON.parse(serialized);
+  withPsi.flight.samples[0].psi=0;
+  expect(decodeGhost(JSON.stringify(withPsi),'distance')).not.toBeNull();
+  for (const field of ['rvx','rvy','rvz','liftDirX','liftDirY','dragDirX','dragDirY']) {
+    const bad=JSON.parse(serialized);
+    bad.flight.samples[0][field]='x';
+    expect(decodeGhost(JSON.stringify(bad),'distance'),field).toBeNull();
+  }
+  const good=JSON.parse(serialized);
+  good.flight.samples[0].rvx=0;
+  expect(decodeGhost(JSON.stringify(good),'distance')).not.toBeNull();
+ });
 });
 it('旧飞行模型的个人纪录不能混入新模型比较',()=>{
  const serialized=encodeGhost('distance',flight(10,4));

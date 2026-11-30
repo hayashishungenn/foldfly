@@ -1,3 +1,4 @@
+import {AIR_DENSITY, GRAVITY} from './constants';
 import polygonClipping from 'polygon-clipping';
 import {area,centroid,clip,type Polygon} from '../fold/geometry';
 import type {FoldState} from '../fold/engine';
@@ -172,11 +173,11 @@ export type AeroMetrics = {
 /** Compute dimensionless geometric ratios and characteristic flight metrics from extracted Aero. */
 export function aeroMetrics(a: Aero): AeroMetrics {
  const staticMargin = (a.aerodynamicCenter.y - a.cg.y) / Math.max(1e-6, a.chord);
- const wingLoading = (a.mass * 9.81) / Math.max(1e-6, a.wingArea);
+ const wingLoading = (a.mass * GRAVITY) / Math.max(1e-6, a.wingArea);
  const fullness = a.wingArea / Math.max(1e-6, a.span * a.chord);
  const slenderness = a.chord / Math.max(1e-6, a.span);
  const keelRatio = (a.bodySideArea ?? 0) / Math.max(1e-6, a.wingArea);
  const keelDepth = a.bodySideArea > 0 ? (2 * a.bodySideArea) / Math.max(1e-6, a.chord) : Math.max(0.015, a.cgDepth * 2.5);
- const nominalGlideSpeed = Math.sqrt((2 * wingLoading) / (1.225 * 0.6));
+ const nominalGlideSpeed = Math.sqrt((2 * wingLoading) / (AIR_DENSITY * 0.6));
  return {staticMargin, wingLoading, fullness, slenderness, keelRatio, keelDepth, nominalGlideSpeed};
 }

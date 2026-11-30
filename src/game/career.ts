@@ -1,4 +1,5 @@
 import type {CompetitionEvent} from './competition';
+import {WORLD_RECORDS, formatRecord, type RecordKey} from './challenge';
 import type {PaperGradeId} from '../paper/material';
 import type {PlaneId} from '../fold/planes';
 import type {Paper} from '../paper/papers';
@@ -37,6 +38,8 @@ export type CareerChallenge = {
   event: CompetitionEvent;
   /** 达标线:距离/滞空为下限,精准为上限(距靶米数)。 */
   target: number;
+  /** 关联的历史里程碑(仅用于展示口径,不改变训练目标 target)。 */
+  milestone?: RecordKey;
   /** 精准赛靶线距起点的距离(m);非精准赛为 undefined。 */
   targetLine?: number;
 };
@@ -64,12 +67,12 @@ export const careerChallenges: readonly CareerChallenge[] = [
   {
     id: 'suzanne-glide', title: '滑翔教材 · Suzanne', description: 'A4 100g 的 Suzanne 平射 55 m 以上。',
     plane: 'suzanne', paper: 'a4', gsm: 100, angle: 0, speed: 28, wind: 0, crosswind: 0, seed: 3,
-    event: 'distance', target: 55,
+    event: 'distance', target: 55, milestone: 'distanceSuzanneMilestone',
   },
   {
     id: 'skyking-hover', title: '室内滞空 · Sky King', description: 'A4 80g 的 Sky King 轻抛滞空 20 s 以上。',
     plane: 'skyking', paper: 'a4', gsm: 80, angle: 20, speed: 8, wind: 0, crosswind: 0, seed: 4,
-    event: 'duration', target: 20,
+    event: 'duration', target: 20, milestone: 'durationSkyKing',
   },
   {
     id: 'accuracy-warmup', title: '落靶热身', description: '尖头机落点投到 14 m 靶线 3 m 以内(角度与力度自行调整)。',
@@ -79,12 +82,12 @@ export const careerChallenges: readonly CareerChallenge[] = [
   {
     id: 'mach5-penetration', title: '穿透爬升 · Mach 5', description: 'A4 100g 的 Mach 5 以 40° 全力投出 75 m 以上。',
     plane: 'mach5', paper: 'a4', gsm: 100, angle: 40, speed: 28, wind: 0, crosswind: 0, seed: 6,
-    event: 'distance', target: 75,
+    event: 'distance', target: 75, milestone: 'distanceMach5Milestone',
   },
   {
     id: 'zerofighter-endurance', title: '零战长夜', description: 'Zero Fighter(工程近似)轻抛滞空 22 s 以上。',
     plane: 'zerofighter', paper: 'a4', gsm: 80, angle: 20, speed: 8, wind: 0, crosswind: 0, seed: 7,
-    event: 'duration', target: 22,
+    event: 'duration', target: 22, milestone: 'durationZeroFighter',
   },
   {
     id: 'crosswind-drift', title: '侧风之壁', description: 'Suzanne 在 3 m/s 侧风中仍滑出 45 m 以上。',
@@ -105,6 +108,29 @@ export const careerChallenges: readonly CareerChallenge[] = [
 
 export const careerChallengeById = (id: string): CareerChallenge | undefined =>
   careerChallenges.find(c => c.id === id);
+
+/** 生涯目标文案的唯一出口:训练目标仍是 c.target,历史里程碑只作括注。 */
+export function careerGoalText(c: CareerChallenge): string {
+  const i18n = careerGoalI18n(c);
+  return tSource(i18n.key, i18n.vars);
+}
+
+/** UI 用 t(key, vars) 翻译;纯逻辑层只给 key+vars。 */
+export function careerGoalI18n(c: CareerChallenge): {key: string; vars: Record<string, string | number>} {
+  if (c.event === 'accuracy') return {key: '≤ {target} m(距靶)', vars: {target: c.target}};
+  const unit = c.event === 'duration' ? 's' : 'm';
+  if (!c.milestone) return {key: '≥ {target} {unit}', vars: {target: c.target, unit}};
+  return {
+    key: '≥ {target} {unit}（历史里程碑 {milestone} {unit}）',
+    vars: {target: c.target, unit, milestone: formatRecord(WORLD_RECORDS[c.milestone].value)},
+  };
+}
+
+/** 与 i18n 占位符插值等价的纯字符串版本(默认中文,不依赖 i18n 运行时)。 */
+function tSource(key: string, vars: Record<string, string | number>): string {
+  return key.replace(/\{(\w+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match);
+}
 
 export function createCareerState(): CareerState {
   return {version: CAREER_SAVE_VERSION, completed: {}};

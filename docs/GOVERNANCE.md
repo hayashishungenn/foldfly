@@ -93,3 +93,30 @@
 **P-01 复核**：当前最差收敛工况为 nakamura / A4 / 80 gsm / 75° / 28 m/s，240 vs 960 Hz 落点差 0.0111 m（阈值 0.1 m 未放宽）；已在 `tests/integrator-convergence.test.ts` 加固定工况守卫。性能基线见 `docs/PERF-BASELINE.json`（三次独立运行中位数，批量计时）；`npm run perf-bench -- docs/PERF-BASELINE.json` 输出趋势比值。本机无代码变动的连续运行波动可达 ±20%，比值仅作提示，发布门禁以锚点、全量测试与 P-01 固定工况为准。
 
 **i18n 边界**：界面文案集中在 `src/i18n/`，中文默认、英文完整；`src/fold/`、`src/aero/`、`src/paper/` 中的机型名/纸张资料/图鉴史料是静态数据，英译界面保留原文，不翻译专有名词与出处。
+
+## 八、新指令 Phase 08 运行时健壮性（2026-11-30，分支 `phase08-runtime-hardening`）
+
+| 编号 | 位置 | 问题 | 处置 | 验收 |
+|---|---|---|---|---|
+| R-01 | main.ts / freestyle.ts | `#design=` 形状合法但引擎无法重放时异常穿透 `render()`，外壳按钮全失效 | `decodeDesignChecked()` 启动前 `decode → designToSteps → replay` 预检；`decodeURIComponent` 异常同样返回 null | ✅ e2e 路径19 + 单测 |
+| R-02 | main.ts | 动画中切语言取消唯一复位 rAF，折叠会话永久软锁 | 动画中延迟渲染，`render()` 不取消活跃 rAF，两个完成分支统一 `completeFoldAnimation()` | ✅ e2e 路径20 |
+| R-03 | main.ts | `careerActive/flightDesign/activeMatch/flightMode` 无统一出口，生涯可隐形接管自由飞行 | `clearFlightSession()` + `gotoStage()` 统一清理；入口先切阶段后设会话；中途退赛保留配置页 | ✅ e2e 路径21 |
+| R-04 | main.ts | 生涯成绩写进自由幽灵/PB | 幽灵写入加 `!careerActive` 守卫 | ✅ e2e 路径23 |
+| R-05 | ghost.ts | 可选遥测字段篡改后渲染器抛错 | 16 个可选字段必须为有限数字 | ✅ 单测 + e2e 路径22 |
+| R-06 | hangar.ts | 整档 JSON 损坏被静默清空并覆写 | 解析/信封异常保留原文进隔离区 | ✅ 单测 |
+| R-07 | custom-plane.ts | 机库 trim 自造 ±90 规则宽于物理层 | 改用权威 `validateTrim()` | ✅ 单测 |
+| R-08 | achievements.ts | 成就正则漏掉 `mach5`，88 m 永不解锁 | 支持含数字 ID，用导出键常量反向校验 | ✅ 单测 |
+| R-09 | main.ts | 渲染缓存键漏折痕质量与模型版本 | 键补入 `foldQuality`/`sharedFoldQuality`/折叠与飞行版本 | ✅ 构建 + 全量回归 |
+
+**版本纪律**：P0-1/P0-2 均为 UI/数据边界修复，不升 `FLIGHT_MODEL_VERSION`；`npm run calibrate` 六锚点逐位不变。后续 P0-3 为等价重构，若锚点漂移一律回退，不调参。
+
+| 编号 | 位置 | 问题 | 处置 | 验收 |
+|---|---|---|---|---|
+| R-10 | integrator/polar/diagnostics | 遥测二次求解、缓存键漏环境与材质 | 采样同源化 + `flightEnvironment()`/`simulationCacheKey()` 单一入口 | ✅ 哈希零漂移 + 单测 |
+| R-11 | history-io/fold-draft | 折叠历史游标无统一校验，时间轴回写误判 | `validateFoldHistory()` 只校验位置合法性 | ✅ 单测 |
+| R-12 | main.ts | 无隔离条目时 `#quarantine-drop` 为 null，机库按钮集体失效 | 可选查询 + 守卫 | ✅ e2e 路径 15 |
+| R-13 | flight-view/main.ts | 落地后 PB/生涯结算未同步 patch context | 写回 context 后再 `applyFlightView()` | ✅ e2e 路径 9/23 |
+| R-14 | i18n/* | 数据层中文在 EN 模式残留、10 个重复键 | `en-data.ts` + 去重 + 消费点 `t/tWith/tMeta` | ✅ i18n-data 反向测试 + e2e 27/28 |
+| R-15 | challenge/achievements/career | 88.05 m 在判定与文案中口径不一 | `WORLD_RECORDS` 唯一权威，校准锚点分离 | ✅ world-records 边界测试 |
+
+**Phase 08 最终门禁（2026-11-30）**：`npm test` 62 文件 / 561 用例；`npm run build`（index 346.79 kB / flight3d 531.39 kB）；`npm run e2e` 30/30；`npm run calibrate` 六锚点 dart 11.68 m、suzanne 68.33 m·7.94 s、mach5 88.08 m、skyking 29.36 s、zerofighter 28.98 s；`npm run flight3d-validate` v2 确定性一致；`npm run convergence` 最大落点差 0.1032 m；`npm run perf-bench` simulate 0.8613 ms、回放单帧 0.0001 ms。所有模型/存档版本常量未升级。

@@ -8,7 +8,7 @@ import {
 } from '../src/game/custom-plane';
 import {
   decodeHangar, decodeHangarDetailed, encodeHangar, upsert, removePlane, renamePlane, toggleFavorite, markUsed,
-  listHangar, compareVersions, historicalFlightIds, hangarStorageKey, legacyHangarStorageKey,
+  listHangar, compareVersions, historicalFlightIds, hangarStorageKey, legacyHangarStorageKey, saveHangar,
 } from '../src/game/hangar';
 
 const creases = [{a: [0.5, 0] as [number, number], b: [0.5, 1] as [number, number], kind: 'valley' as const, layer: 'all' as const}];
@@ -157,6 +157,30 @@ describe('机库版本迁移与数据安全(新 Phase 07 / G2)', () => {
     expect(detailed.rejected).toContain('unparseable');
     expect(detailed.rejected.some(s => s.includes('bad'))).toBe(true);
     expect(decodeHangar(JSON.stringify([p, {id: 'bad'}]))).toHaveLength(1);
+    expect(decodeHangarDetailed('{').rejected).toContain('{');
+    expect(decodeHangarDetailed('{"version":9,"planes":[]}').rejected).toContain('{"version":9,"planes":[]}');
+    expect(decodeHangarDetailed('x'.repeat(4_000_001)).rejected[0]).toHaveLength(4_000_001);
+    const badQuarantine = '{"version":2,"planes":[],"quarantined":"bad"}';
+    expect(decodeHangarDetailed(badQuarantine).rejected).toContain(badQuarantine);
+    const quarantineRaw = JSON.stringify({version: 2, planes: [], quarantined: ['broken']});
+    const roundTrip = decodeHangarDetailed(encodeHangar([], decodeHangarDetailed(quarantineRaw).rejected));
+    expect(roundTrip.rejected).toContain('broken');
+    const store = new Map<string, string>();
+    expect(saveHangar([], (key, value) => { store.set(key, value); }, ['kept'])).toBe(true);
+    expect(decodeHangarDetailed(store.get(hangarStorageKey) ?? null).rejected).toContain('kept');
     expect(legacyHangarStorageKey).toContain('v1');
+  });
+
+  it('机库 trim 使用权威边界,不接受物理层会抛错的数值', () => {
+    const p = base();
+    for (const trim of [
+      {...DEFAULT_TRIM, dihedralLeft: 45},
+      {...DEFAULT_TRIM, trailingEdge: 45},
+      {...DEFAULT_TRIM, winglet: Number.NaN},
+    ]) {
+      const raw = JSON.stringify({...p, versions: [{...p.versions[0], trim}]});
+      expect(importPlane(raw).ok).toBe(false);
+    }
+    expect(importPlane(JSON.stringify({...p, versions: [{...p.versions[0], trim: {...DEFAULT_TRIM, winglet: 90}}]}))).toMatchObject({ok: true});
   });
 });

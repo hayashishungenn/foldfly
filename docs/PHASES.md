@@ -227,3 +227,15 @@
 - **性能变化**：性能基线见 `docs/PERF-BASELINE.json`（G6c 三次独立运行中位数、批量计时；同机无代码变动波动可达 ±20%，比值仅作趋势提示）；3D 验证矩阵 v2 整表见 `docs/FLIGHT3D-VALIDATION.md`；主包 256.44 kB → 285.81 kB（gzip 92.86 → 103.90 kB，i18n 字典与接线），CSS 23.88 kB、3D 分包 530.87 kB 不变。
 - **已知限制**：实验 6-DOF 3D 引擎不参与 gameplay 成绩；英文界面仅覆盖 UI 文案层，机型名/纸张资料/图鉴史料等静态数据保留中文；幽灵/PB 存档跨版本按设计归档；未提交 commit（工作区改动）。
 - **下一阶段依赖条件**：新 Phase 07 收口完成后方可开启下一阶段；不再使用旧编号 Phase 10–12。
+
+---
+
+## 新指令 Phase 08 — 运行时健壮性与完整性（2026-11-30 定义）
+
+- **目标**：收口 P0 会话/成绩归属缺陷；消除遥测与缓存键不同源、存档输入校验不足、飞行页状态多出口；统一常数/色板 token；补齐 i18n 数据与里程碑常量口径。
+- **版本纪律**：全部为等价重构与 UI/数据修复，`FLIGHT_MODEL_VERSION=6`、`GHOST_VERSION=4`、`HANGAR_VERSION=2`、`FOLD_ENGINE_VERSION=5`、`FLIGHT_3D_MODEL_VERSION=2` 均不升级；六锚点与经验等价哈希逐位不变。
+- **任务分组**：P0-1 会话与渲染生命周期、P0-2 成绩归属、P0-3 经验公式单一来源；P1-1 同源遥测/缓存键、P1-2 存档校验/隔离、P1-3 飞行页状态单一来源；P2-1 常数与色板 token、P2-2 i18n 完整性、P2-3 里程碑常量统一。
+- **关键文件**：`src/aero/{integrator,polar,diagnostics,constants}.ts`、`src/game/{challenge,career,achievements,hangar,custom-plane}.ts`、`src/fold/{history-io,freestyle,types}.ts`、`src/i18n/en-data.ts`、`src/ui/{flight-view,theme,templates,workshop}.ts`、`src/render/{fold2d,flight2d}.ts`、`src/main.ts`、`e2e/smoke.spec.ts`。
+- **最终门禁**：`npm test` **62 文件 / 561 用例全部通过**；`npm run build` 通过（index 346.79 kB、flight3d 531.39 kB）；`npm run e2e` **30/30 通过**（新增 EN 图鉴/生涯无中文、EN 折序/飞行提示无中文两条路径）；`npm run calibrate` 六锚点逐位不变；`npm run flight3d-validate` v2 矩阵确定性一致；`npm run convergence` 最大落点差 0.1032 m；`npm run sensitivity` 无 NaN；`npm run perf-bench` simulate 0.8613 ms、回放单帧 0.0001 ms。
+- **修复问题及根因**：见 `docs/GOVERNANCE.md` 第八节 R-01…R-15。新增根因：机库隔离按钮在无隔离条目时为 null，导致所有机库 handler 未绑定；落地写 PB/结算只更新存档未更新渲染 context；88.05 m 在挑战判定与文案中混用 88/88.31 两套阈值。
+- **已知限制**：动态诊断/折序通过 key+vars 在 UI 层翻译，纯逻辑仍输出中文默认文案；`WORLD_RECORDS` 是 UI/成就口径，校准锚点 88 m/27.9 s 不得替换；3D 分包超过 Vite 500 kB 提示阈值但为实验性模块，不影响 gameplay。

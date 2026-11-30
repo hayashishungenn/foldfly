@@ -1,3 +1,4 @@
+import {DESIGN_COLORS, monoFont, handFont, rgbChannels} from '../ui/theme';
 import * as THREE from 'three';
 import type {Point3} from '../fold/geometry3d';
 import type {Flight} from '../aero/integrator';
@@ -53,16 +54,16 @@ export function createFlight3DView(canvas: HTMLCanvasElement): Flight3DControlle
   } catch {
     return null; // WebGL 不可用 → 调用方回退 Canvas 2D
   }
-  renderer.setClearColor('#8FC7E8');
+  renderer.setClearColor(DESIGN_COLORS.sky);
 
   const scene = new THREE.Scene();
-  scene.add(new THREE.HemisphereLight('#FAF6EE', '#7FA86B', 1.1));
-  const sun = new THREE.DirectionalLight('#FAF6EE', 1.4);
+  scene.add(new THREE.HemisphereLight(DESIGN_COLORS.paper, DESIGN_COLORS.grass, 1.1));
+  const sun = new THREE.DirectionalLight(DESIGN_COLORS.paper, 1.4);
   sun.position.set(8, 14, -6);
   scene.add(sun);
 
   // 地面参考网格(米制;草地色,与侧视图的地面一致)
-  const grid = new THREE.GridHelper(60, 60, '#C9DCEB', '#7FA86B');
+  const grid = new THREE.GridHelper(60, 60, DESIGN_COLORS.gridLine, DESIGN_COLORS.grass);
   grid.position.y = 0;
   scene.add(grid);
 
@@ -87,7 +88,7 @@ export function createFlight3DView(canvas: HTMLCanvasElement): Flight3DControlle
   const marker = new THREE.Group();
   const markerMesh = new THREE.Mesh(
     new THREE.ConeGeometry(0.12, 0.5, 10),
-    new THREE.MeshLambertMaterial({color: '#1F3A5F'}),
+    new THREE.MeshLambertMaterial({color: DESIGN_COLORS.ink}),
   );
   markerMesh.rotation.x = Math.PI / 2; // 锥尖指向 +Z(顺风)
   marker.add(markerMesh);
@@ -96,15 +97,15 @@ export function createFlight3DView(canvas: HTMLCanvasElement): Flight3DControlle
 
   const previewLine = new THREE.Line(
     new THREE.BufferGeometry(),
-    new THREE.LineDashedMaterial({color: '#1F3A5F', transparent: true, opacity: 0.45, dashSize: 0.4, gapSize: 0.3}),
+    new THREE.LineDashedMaterial({color: DESIGN_COLORS.ink, transparent: true, opacity: 0.45, dashSize: 0.4, gapSize: 0.3}),
   );
   const ghostLine = new THREE.Line(
     new THREE.BufferGeometry(),
-    new THREE.LineDashedMaterial({color: '#6B7280', transparent: true, opacity: 0.6, dashSize: 0.3, gapSize: 0.4}),
+    new THREE.LineDashedMaterial({color: DESIGN_COLORS.pencil, transparent: true, opacity: 0.6, dashSize: 0.3, gapSize: 0.4}),
   );
   const actualLine = new THREE.Line(
     new THREE.BufferGeometry(),
-    new THREE.LineBasicMaterial({color: '#1F3A5F'}),
+    new THREE.LineBasicMaterial({color: DESIGN_COLORS.ink}),
   );
   scene.add(previewLine, ghostLine, actualLine);
 
@@ -168,11 +169,11 @@ export function createFlight3DView(canvas: HTMLCanvasElement): Flight3DControlle
       const geometry = facesToGeometry(faces);
       const mesh = new THREE.Mesh(
         geometry,
-        new THREE.MeshLambertMaterial({color: '#FAF6EE', side: THREE.DoubleSide}),
+        new THREE.MeshLambertMaterial({color: DESIGN_COLORS.paper, side: THREE.DoubleSide}),
       );
       const edges = new THREE.LineSegments(
         new THREE.EdgesGeometry(geometry, 20),
-        new THREE.LineBasicMaterial({color: '#1F3A5F'}),
+        new THREE.LineBasicMaterial({color: DESIGN_COLORS.ink}),
       );
       planeGroup.add(mesh, edges);
       planeGroup.position.set(0, 1.5, 0);

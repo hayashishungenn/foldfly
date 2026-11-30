@@ -1,3 +1,5 @@
+import {t} from '../i18n';
+import {DESIGN_COLORS, monoFont, handFont, rgbChannels} from '../ui/theme';
 import {extract, aeroMetrics, type Aero} from '../aero/extract';
 import {foldFrame, unfoldFrame, wingOpeningFrame} from '../fold/animate';
 import {analyzeCreaseTopology, extractCreasePattern, foldStackStats} from '../fold/crease-pattern';
@@ -41,14 +43,14 @@ export function foldViewport(sheet: Sheet) {
 }
 
 /**
- * Darken a base paper color (--paper #FAF6EE or --paper-back #E8E2D4) by 8% per
+ * Darken a base paper color (--paper DESIGN_COLORS.paper or --paper-back DESIGN_COLORS.paperBack) by 8% per
  * stacked layer depth to convey physical paper thickness and shadow.
  */
 export function layerFillColor(back: boolean, layerIndex: number): string {
-  const base = back ? [0xe8, 0xe2, 0xd4] : [0xfa, 0xf6, 0xee];
+  const base = back ? rgbChannels(DESIGN_COLORS.paperBack) : rgbChannels(DESIGN_COLORS.paper);
   const depth = Math.min(3, Math.max(0, layerIndex));
   const factor = 1 - depth * 0.08;
-  const [r, g, b] = base.map(ch => Math.round(ch * factor));
+  const [r, g, b] = [base.r, base.g, base.b].map(ch => Math.round(ch * factor));
   return `rgb(${r}, ${g}, ${b})`;
 }
 
@@ -65,8 +67,8 @@ export function renderPlaneBlueprintSvg(state: FoldState, aero: Aero, sheet: She
     .filter(p => p.length >= 3)
     .map((poly, i) => {
       const pts = poly.map(v => `${(v.x + pad).toFixed(4)},${(v.y + pad).toFixed(4)}`).join(' ');
-      const fill = i % 2 === 1 ? '#E8E2D4' : '#FAF6EE';
-      return `<polygon points="${pts}" fill="${fill}" stroke="#1F3A5F" stroke-width="0.0032" stroke-linejoin="round" />`;
+      const fill = i % 2 === 1 ? DESIGN_COLORS.paperBack : DESIGN_COLORS.paper;
+      return `<polygon points="${pts}" fill="${fill}" stroke=${DESIGN_COLORS.ink} stroke-width="0.0032" stroke-linejoin="round" />`;
     })
     .join('');
   const cx = (state.bodyAxisX ?? sheet.width / 2) + pad;
@@ -74,9 +76,9 @@ export function renderPlaneBlueprintSvg(state: FoldState, aero: Aero, sheet: She
   const acY = aero.aerodynamicCenter.y + pad;
   return `<svg class="plane-blueprint" viewBox="0 0 ${vbW.toFixed(4)} ${vbH.toFixed(4)}" aria-hidden="true" focusable="false">
     ${polys}
-    <line x1="${cx.toFixed(4)}" y1="${(aero.noseY + pad).toFixed(4)}" x2="${cx.toFixed(4)}" y2="${(aero.noseY + aero.chord + pad).toFixed(4)}" stroke="#1F3A5F" stroke-width="0.0022" stroke-dasharray="0.006 0.004" />
-    <circle cx="${cx.toFixed(4)}" cy="${cgY.toFixed(4)}" r="0.0075" fill="#D9482B" />
-    <circle cx="${cx.toFixed(4)}" cy="${acY.toFixed(4)}" r="0.0065" fill="none" stroke="#1F3A5F" stroke-width="0.0028" />
+    <line x1="${cx.toFixed(4)}" y1="${(aero.noseY + pad).toFixed(4)}" x2="${cx.toFixed(4)}" y2="${(aero.noseY + aero.chord + pad).toFixed(4)}" stroke=${DESIGN_COLORS.ink} stroke-width="0.0022" stroke-dasharray="0.006 0.004" />
+    <circle cx="${cx.toFixed(4)}" cy="${cgY.toFixed(4)}" r="0.0075" fill=${DESIGN_COLORS.markRed} />
+    <circle cx="${cx.toFixed(4)}" cy="${acY.toFixed(4)}" r="0.0065" fill="none" stroke=${DESIGN_COLORS.ink} stroke-width="0.0028" />
   </svg>`;
 }
 
@@ -134,7 +136,7 @@ export function renderFoldCanvas(
     c.closePath();
     c.fillStyle = layerFillColor(back, groupDepth);
     c.fill();
-    c.strokeStyle = '#1F3A5F';
+    c.strokeStyle = DESIGN_COLORS.ink;
     c.lineWidth = 1.5 / scale;
     c.lineCap = 'round';
     c.lineJoin = 'round';
@@ -208,7 +210,7 @@ export function renderFoldCanvas(
         c.beginPath();
         c.moveTo(a.x, a.y);
         c.lineTo(b.x, b.y);
-        c.strokeStyle = '#C9DCEB';
+        c.strokeStyle = DESIGN_COLORS.gridLine;
         c.lineWidth = 1.2 / scale;
         c.setLineDash([5 / scale, 5 / scale]);
         c.stroke();
@@ -231,7 +233,7 @@ export function renderFoldCanvas(
     c.beginPath();
     c.moveTo(a.x, a.y);
     c.lineTo(b.x, b.y);
-    c.strokeStyle = marker.kind === 'valley' ? '#1F3A5F' : '#D9482B';
+    c.strokeStyle = marker.kind === 'valley' ? DESIGN_COLORS.ink : DESIGN_COLORS.markRed;
     c.setLineDash(marker.kind === 'valley' ? [8 / scale, 6 / scale] : [10 / scale, 4 / scale, 2 / scale, 4 / scale]);
     c.lineWidth = 2 / scale;
     c.stroke();
@@ -262,10 +264,10 @@ export function renderFoldCanvas(
     c.lineTo(right.x, right.y);
     c.closePath();
     if (marker.kind === 'mountain') {
-      c.fillStyle = '#D9482B';
+      c.fillStyle = DESIGN_COLORS.markRed;
       c.fill();
     } else {
-      c.fillStyle = '#FAF6EE';
+      c.fillStyle = DESIGN_COLORS.paper;
       c.fill();
       c.stroke();
     }
@@ -274,13 +276,13 @@ export function renderFoldCanvas(
   // Interactive manual fold handles: grab point, drag path, and snap target
   if (interaction?.manualMode && interaction.target && step < program.length) {
     const t = interaction.target;
-    const accent = t.op.kind === 'mountain' ? '#D9482B' : '#1F3A5F';
+    const accent = t.op.kind === 'mountain' ? DESIGN_COLORS.markRed : DESIGN_COLORS.ink;
     const isSnapping = interaction.dragStatus === 'snapping';
     const isWrong = interaction.dragStatus === 'wrong-direction';
 
     // Dashed guide line from grab corner to target landing spot
     c.save();
-    c.strokeStyle = isWrong ? '#D9482B' : isSnapping ? '#C9A227' : accent;
+    c.strokeStyle = isWrong ? DESIGN_COLORS.markRed : isSnapping ? DESIGN_COLORS.gold : accent;
     c.lineWidth = (interaction.showHint ? 2.4 : 1.6) / scale;
     c.setLineDash([6 / scale, 5 / scale]);
     c.beginPath();
@@ -292,7 +294,7 @@ export function renderFoldCanvas(
     // Snap target ring
     const targetRadius = (isSnapping ? 13 : 10) / scale;
     c.fillStyle = isWrong ? 'rgba(217, 72, 43, 0.16)' : isSnapping ? 'rgba(201, 162, 39, 0.25)' : 'rgba(250, 246, 238, 0.85)';
-    c.strokeStyle = isWrong ? '#D9482B' : '#C9A227';
+    c.strokeStyle = isWrong ? DESIGN_COLORS.markRed : DESIGN_COLORS.gold;
     c.lineWidth = (isSnapping ? 2.4 : 1.8) / scale;
     c.beginPath();
     c.arc(t.targetPoint.x, t.targetPoint.y, targetRadius, 0, Math.PI * 2);
@@ -300,7 +302,7 @@ export function renderFoldCanvas(
     c.stroke();
 
     // Target crosshair dot
-    c.fillStyle = isWrong ? '#D9482B' : '#C9A227';
+    c.fillStyle = isWrong ? DESIGN_COLORS.markRed : DESIGN_COLORS.gold;
     c.beginPath();
     c.arc(t.targetPoint.x, t.targetPoint.y, 3.2 / scale, 0, Math.PI * 2);
     c.fill();
@@ -314,15 +316,15 @@ export function renderFoldCanvas(
       c.arc(gx, gy, (interaction.showHint ? 18 : 14) / scale, 0, Math.PI * 2);
       c.fill();
 
-      c.fillStyle = '#FAF6EE';
-      c.strokeStyle = isWrong ? '#D9482B' : accent;
+      c.fillStyle = DESIGN_COLORS.paper;
+      c.strokeStyle = isWrong ? DESIGN_COLORS.markRed : accent;
       c.lineWidth = 2.2 / scale;
       c.beginPath();
       c.arc(gx, gy, 8 / scale, 0, Math.PI * 2);
       c.fill();
       c.stroke();
 
-      c.fillStyle = isWrong ? '#D9482B' : accent;
+      c.fillStyle = isWrong ? DESIGN_COLORS.markRed : accent;
       c.beginPath();
       c.arc(gx, gy, 3 / scale, 0, Math.PI * 2);
       c.fill();
@@ -334,27 +336,34 @@ export function renderFoldCanvas(
   // Bottom interactive status banner in manual mode
   if (interaction?.manualMode && interaction.target && step < program.length) {
     c.save();
+    // hintText 来自 fold/interact(纯逻辑),此处按同名词条在绘制点翻译;带"（第 n/N 侧）"时走 {subLabel} 模板
+    const sideMatch = /（第 (\d+)\/(\d+) 侧）$/.exec(interaction.target.hintText);
+    const hintText = sideMatch
+      ? t(`${interaction.target.hintText.slice(0, sideMatch.index)}{subLabel}`, {
+          subLabel: t('（第 {step}/{total} 侧）', {step: Number(sideMatch[1]), total: Number(sideMatch[2])}),
+        })
+      : t(interaction.target.hintText);
     const msg =
       interaction.dragStatus === 'wrong-direction'
-        ? '方向偏了，请沿虚线指向拖动至金色目标点（松手可取消重试）'
+        ? t('方向偏了，请沿虚线指向拖动至金色目标点（松手可取消重试）')
         : interaction.dragStatus === 'snapping'
-          ? '✓ 已进入吸附区，松手即完成本步折叠'
-          : `手动折纸：${interaction.target.hintText}`;
-    c.font = "12px 'IBM Plex Mono', monospace";
+          ? t('✓ 已进入吸附区，松手即完成本步折叠')
+          : t('手动折纸：{hint}', {hint: hintText});
+    c.font = monoFont(12);
     const textW = Math.min(680, c.measureText(msg).width + 28);
     const bx = 480 - textW / 2;
     const by = 554;
     c.fillStyle = 'rgba(250, 246, 238, 0.94)';
     c.strokeStyle =
       interaction.dragStatus === 'wrong-direction'
-        ? '#D9482B'
+        ? DESIGN_COLORS.markRed
         : interaction.dragStatus === 'snapping'
-          ? '#C9A227'
-          : '#1F3A5F';
+          ? DESIGN_COLORS.gold
+          : DESIGN_COLORS.ink;
     c.lineWidth = 1.2;
     c.fillRect(bx, by, textW, 28);
     c.strokeRect(bx, by, textW, 28);
-    c.fillStyle = interaction.dragStatus === 'wrong-direction' ? '#D9482B' : '#1F3A5F';
+    c.fillStyle = interaction.dragStatus === 'wrong-direction' ? DESIGN_COLORS.markRed : DESIGN_COLORS.ink;
     c.textAlign = 'center';
     c.fillText(msg, 480, by + 18);
     c.restore();
@@ -363,14 +372,14 @@ export function renderFoldCanvas(
   // If the current step includes a sheet flip operation, display a clear callout badge
   if (operations.some(o => o.flip)) {
     c.save();
-    c.font = "12px 'IBM Plex Mono', monospace";
-    c.fillStyle = '#FAF6EE';
-    c.strokeStyle = '#D9482B';
+    c.font = monoFont(12);
+    c.fillStyle = DESIGN_COLORS.paper;
+    c.strokeStyle = DESIGN_COLORS.markRed;
     c.lineWidth = 1.5;
     c.fillRect(28, 42, 162, 26);
     c.strokeRect(28, 42, 162, 26);
-    c.fillStyle = '#D9482B';
-    c.fillText('↻ 本步含翻面操作', 40, 59);
+    c.fillStyle = DESIGN_COLORS.markRed;
+    c.fillText(t('↻ 本步含翻面操作'), 40, 59);
     c.restore();
   }
 
@@ -391,7 +400,7 @@ function drawPaperFiberGrain(c: CanvasRenderingContext2D, sheet: Sheet, scale: n
     return seed / 4294967296;
   };
   c.save();
-  c.strokeStyle = '#E8E2D4';
+  c.strokeStyle = DESIGN_COLORS.paperBack;
   c.lineWidth = 0.9 / scale;
   c.globalAlpha = 0.45;
   c.setLineDash([]);
@@ -427,8 +436,8 @@ function drawCreasePatternView(
   c.scale(scale, scale);
 
   // Unfolded flat paper sheet
-  c.fillStyle = '#FAF6EE';
-  c.strokeStyle = '#1F3A5F';
+  c.fillStyle = DESIGN_COLORS.paper;
+  c.strokeStyle = DESIGN_COLORS.ink;
   c.lineWidth = 1.8 / scale;
   c.fillRect(0, 0, sheet.width, sheet.height);
   drawPaperFiberGrain(c, sheet, scale);
@@ -440,15 +449,15 @@ function drawCreasePatternView(
     c.moveTo(seg.start.x, seg.start.y);
     c.lineTo(seg.end.x, seg.end.y);
     if (seg.precrease) {
-      c.strokeStyle = '#C9DCEB';
+      c.strokeStyle = DESIGN_COLORS.gridLine;
       c.lineWidth = 1.4 / scale;
       c.setLineDash([4 / scale, 4 / scale]);
     } else if (seg.kind === 'mountain') {
-      c.strokeStyle = '#D9482B';
+      c.strokeStyle = DESIGN_COLORS.markRed;
       c.lineWidth = 1.8 / scale;
       c.setLineDash([9 / scale, 4 / scale, 2 / scale, 4 / scale]);
     } else {
-      c.strokeStyle = '#1F3A5F';
+      c.strokeStyle = DESIGN_COLORS.ink;
       c.lineWidth = 1.8 / scale;
       c.setLineDash([7 / scale, 5 / scale]);
     }
@@ -457,18 +466,18 @@ function drawCreasePatternView(
 
     // Endpoint nodes
     for (const pt of [seg.start, seg.end]) {
-      c.fillStyle = seg.kind === 'mountain' ? '#D9482B' : '#1F3A5F';
+      c.fillStyle = seg.kind === 'mountain' ? DESIGN_COLORS.markRed : DESIGN_COLORS.ink;
       c.beginPath();
       c.arc(pt.x, pt.y, 2.6 / scale, 0, Math.PI * 2);
       c.fill();
     }
   }
 
-  // Interior crease intersection vertices (--gold #C9A227) per Kawasaki/Maekawa origametry
+  // Interior crease intersection vertices (--gold DESIGN_COLORS.gold) per Kawasaki/Maekawa origametry
   const topo = analyzeCreaseTopology(sheet, program, step || program.length);
   for (const v of topo.interiorVertices) {
-    c.fillStyle = '#FAF6EE';
-    c.strokeStyle = '#C9A227';
+    c.fillStyle = DESIGN_COLORS.paper;
+    c.strokeStyle = DESIGN_COLORS.gold;
     c.lineWidth = 1.6 / scale;
     c.beginPath();
     c.arc(v.x, v.y, 3.6 / scale, 0, Math.PI * 2);
@@ -479,27 +488,34 @@ function drawCreasePatternView(
 
   // Step number badges in screen coordinates along each crease
   c.save();
-  c.font = "11px 'IBM Plex Mono', monospace";
+  c.font = monoFont(11);
   c.textAlign = 'center';
   creases.forEach((seg, idx) => {
     const t = 0.35 + ((idx % 3) - 1) * 0.14;
     const mx = ox + (seg.start.x + (seg.end.x - seg.start.x) * t) * scale;
     const my = oy + (seg.start.y + (seg.end.y - seg.start.y) * t) * scale;
-    c.fillStyle = '#FAF6EE';
-    c.strokeStyle = seg.kind === 'mountain' ? '#D9482B' : '#1F3A5F';
+    c.fillStyle = DESIGN_COLORS.paper;
+    c.strokeStyle = seg.kind === 'mountain' ? DESIGN_COLORS.markRed : DESIGN_COLORS.ink;
     c.lineWidth = 1;
     c.beginPath();
     c.arc(mx, my, 9, 0, Math.PI * 2);
     c.fill();
     c.stroke();
-    c.fillStyle = seg.kind === 'mountain' ? '#D9482B' : '#1F3A5F';
+    c.fillStyle = seg.kind === 'mountain' ? DESIGN_COLORS.markRed : DESIGN_COLORS.ink;
     c.fillText(`${seg.stepIndex + 1}`, mx, my + 3.5);
   });
 
   c.textAlign = 'left';
-  c.fillStyle = '#6B7280';
+  c.fillStyle = DESIGN_COLORS.pencil;
   c.fillText(
-    `折痕图 (CP) · 永久谷折 V=${topo.activeValleyCount} / 山折 M=${topo.activeMountainCount} / 预折 P=${topo.precreaseCount} · 内交点 ${topo.interiorVertexCount} 个 · 总长 ${(topo.totalLengthM * 100).toFixed(0)} cm · ${topo.mirrorSymmetric ? '左右镜像对称' : '非对称'}`,
+    t('折痕图 (CP) · 永久谷折 V={valley} / 山折 M={mountain} / 预折 P={precrease} · 内交点 {vertices} 个 · 总长 {length} cm · {symmetry}', {
+      valley: topo.activeValleyCount,
+      mountain: topo.activeMountainCount,
+      precrease: topo.precreaseCount,
+      vertices: topo.interiorVertexCount,
+      length: (topo.totalLengthM * 100).toFixed(0),
+      symmetry: t(topo.mirrorSymmetric ? '左右镜像对称' : '非对称'),
+    }),
     28,
     578,
   );
@@ -521,7 +537,7 @@ function drawWorkbenchRulers(
 
   c.save();
   // Faint outline of the original unfolded sheet footprint
-  c.strokeStyle = '#C9DCEB';
+  c.strokeStyle = DESIGN_COLORS.gridLine;
   c.lineWidth = 1;
   c.setLineDash([4, 4]);
   c.strokeRect(ox, oy, pw, ph);
@@ -535,9 +551,9 @@ function drawWorkbenchRulers(
   c.setLineDash([]);
 
   // Top horizontal millimeter ruler
-  c.strokeStyle = '#6B7280';
-  c.fillStyle = '#6B7280';
-  c.font = "11px 'IBM Plex Mono', monospace";
+  c.strokeStyle = DESIGN_COLORS.pencil;
+  c.fillStyle = DESIGN_COLORS.pencil;
+  c.font = monoFont(11);
   c.textAlign = 'center';
   for (let mm = 0; mm <= widthMm; mm += 10) {
     const x = ox + (mm / 1000) * scale;
@@ -569,17 +585,23 @@ function drawWorkbenchRulers(
 
   // Top-left stack & crease telemetry badge (inspired by TaoweNlin/paperfold-lab)
   c.textAlign = 'left';
-  c.fillStyle = '#6B7280';
+  c.fillStyle = DESIGN_COLORS.pencil;
   c.fillText(
-    `叠层峰值 ${stats.maxStackLayers} 层 · 机头 ${stats.noseLayers} 层 · 折痕 ${stats.creaseCount} 道 (谷 ${stats.valleyCount} / 山 ${stats.mountainCount})`,
+    t('叠层峰值 {maxStack} 层 · 机头 {nose} 层 · 折痕 {creases} 道 (谷 {valley} / 山 {mountain})', {
+      maxStack: stats.maxStackLayers,
+      nose: stats.noseLayers,
+      creases: stats.creaseCount,
+      valley: stats.valleyCount,
+      mountain: stats.mountainCount,
+    }),
     28,
     28,
   );
 
   // Paper badge in top-right corner
   c.textAlign = 'right';
-  c.fillStyle = '#6B7280';
-  c.fillText(`展开尺寸 ${widthMm} × ${heightMm} mm`, 932, 28);
+  c.fillStyle = DESIGN_COLORS.pencil;
+  c.fillText(t('展开尺寸 {width} × {height} mm', {width: widthMm, height: heightMm}), 932, 28);
   c.restore();
 }
 
@@ -602,7 +624,7 @@ function drawCompletedFoldBlueprint(
 
   c.save();
   // 1. Centerline spine & CG / AC markers on the top-view planform
-  c.strokeStyle = '#1F3A5F';
+  c.strokeStyle = DESIGN_COLORS.ink;
   c.lineWidth = 1.2;
   c.setLineDash([6, 4]);
   c.beginPath();
@@ -611,35 +633,43 @@ function drawCompletedFoldBlueprint(
   c.stroke();
   c.setLineDash([]);
 
-  // CG marker (--mark-red #D9482B)
-  c.fillStyle = '#D9482B';
-  c.strokeStyle = '#FAF6EE';
+  // CG marker (--mark-red DESIGN_COLORS.markRed)
+  c.fillStyle = DESIGN_COLORS.markRed;
+  c.strokeStyle = DESIGN_COLORS.paper;
   c.lineWidth = 1.5;
   c.beginPath();
   c.arc(axisX, cgY, 6, 0, Math.PI * 2);
   c.fill();
   c.stroke();
 
-  c.font = "12px 'IBM Plex Mono', monospace";
-  c.fillStyle = '#D9482B';
+  c.font = monoFont(12);
+  c.fillStyle = DESIGN_COLORS.markRed;
   c.textAlign = 'left';
-  c.fillText(`⊕ CG 重心 (${((aero.cg.y - aero.noseY) * 100).toFixed(1)} cm)`, axisX + 12, cgY - 3);
+  c.fillText(
+    t('⊕ CG 重心 ({offset} cm)', {offset: ((aero.cg.y - aero.noseY) * 100).toFixed(1)}),
+    axisX + 12,
+    cgY - 3,
+  );
 
-  // AC marker (--ink #1F3A5F)
-  c.strokeStyle = '#1F3A5F';
-  c.fillStyle = '#FAF6EE';
+  // AC marker (--ink DESIGN_COLORS.ink)
+  c.strokeStyle = DESIGN_COLORS.ink;
+  c.fillStyle = DESIGN_COLORS.paper;
   c.lineWidth = 2;
   c.beginPath();
   c.arc(axisX, acY, 5.5, 0, Math.PI * 2);
   c.fill();
   c.stroke();
-  c.fillStyle = '#1F3A5F';
-  c.fillText(`◎ AC 焦点 (SM ${(metrics.staticMargin * 100).toFixed(1)}%)`, axisX + 12, acY + 13);
+  c.fillStyle = DESIGN_COLORS.ink;
+  c.fillText(
+    t('◎ AC 焦点 (SM {margin}%)', {margin: (metrics.staticMargin * 100).toFixed(1)}),
+    axisX + 12,
+    acY + 13,
+  );
 
   // Wingspan dimension callout below tail
   const halfSpanPx = (aero.span / 2) * scale;
   const dimY = Math.min(578, tailY + 26);
-  c.strokeStyle = '#1F3A5F';
+  c.strokeStyle = DESIGN_COLORS.ink;
   c.lineWidth = 1.2;
   c.beginPath();
   c.moveTo(axisX - halfSpanPx, dimY - 5);
@@ -650,8 +680,15 @@ function drawCompletedFoldBlueprint(
   c.lineTo(axisX + halfSpanPx, dimY);
   c.stroke();
   c.textAlign = 'center';
-  c.fillStyle = '#1F3A5F';
-  c.fillText(`翼展 b = ${(aero.span * 100).toFixed(1)} cm · AR ${aero.aspectRatio.toFixed(2)}`, axisX, dimY + 15);
+  c.fillStyle = DESIGN_COLORS.ink;
+  c.fillText(
+    t('翼展 b = {span} cm · AR {aspectRatio}', {
+      span: (aero.span * 100).toFixed(1),
+      aspectRatio: aero.aspectRatio.toFixed(2),
+    }),
+    axisX,
+    dimY + 15,
+  );
 
   // 2. Side-Profile Keel & Ballast Inset (bottom-right)
   if (state.bodySideLayers && state.bodySideLayers.length > 0) {
@@ -659,16 +696,16 @@ function drawCompletedFoldBlueprint(
     const boxY = 416;
     const boxW = 252;
     const boxH = 160;
-    c.fillStyle = '#FAF6EE';
-    c.strokeStyle = '#1F3A5F';
+    c.fillStyle = DESIGN_COLORS.paper;
+    c.strokeStyle = DESIGN_COLORS.ink;
     c.lineWidth = 1.2;
     c.fillRect(boxX, boxY, boxW, boxH);
     c.strokeRect(boxX, boxY, boxW, boxH);
 
-    c.fillStyle = '#6B7280';
+    c.fillStyle = DESIGN_COLORS.pencil;
     c.textAlign = 'left';
-    c.font = "11px 'IBM Plex Mono', monospace";
-    c.fillText('侧视龙骨剖面 (机头 ← → 机尾)', boxX + 10, boxY + 18);
+    c.font = monoFont(11);
+    c.fillText(t('侧视龙骨剖面 (机头 ← → 机尾)'), boxX + 10, boxY + 18);
 
     const maxKeel = Math.max(0.02, metrics.keelDepth, ...state.bodySideLayers.flat().map(pt => pt.x));
     const sideScale = Math.min((boxW - 36) / Math.max(0.08, aero.chord), (boxH - 64) / maxKeel);
@@ -687,7 +724,7 @@ function drawCompletedFoldBlueprint(
       c.closePath();
       c.fillStyle = layerFillColor(idx % 2 === 1, Math.min(3, Math.floor(idx / 2)));
       c.fill();
-      c.strokeStyle = '#1F3A5F';
+      c.strokeStyle = DESIGN_COLORS.ink;
       c.lineWidth = 1;
       c.stroke();
     });
@@ -695,14 +732,14 @@ function drawCompletedFoldBlueprint(
     // Mark CG and AC along the side profile
     const sideCgX = sideOx + (aero.cg.y - aero.noseY) * sideScale;
     const sideCgY = sideOy + aero.cgDepth * sideScale;
-    c.fillStyle = '#D9482B';
+    c.fillStyle = DESIGN_COLORS.markRed;
     c.beginPath();
     c.arc(sideCgX, sideCgY, 3.5, 0, Math.PI * 2);
     c.fill();
 
-    c.fillStyle = '#6B7280';
+    c.fillStyle = DESIGN_COLORS.pencil;
     c.fillText(
-      `龙骨高 ${(maxKeel * 100).toFixed(1)} cm · 层数 ${state.layers.length}`,
+      t('龙骨高 {height} cm · 层数 {layers}', {height: (maxKeel * 100).toFixed(1), layers: state.layers.length}),
       boxX + 10,
       boxY + boxH - 10,
     );
@@ -714,16 +751,16 @@ function drawCompletedFoldBlueprint(
     const boxY = 416;
     const boxW = 244;
     const boxH = 160;
-    c.fillStyle = '#FAF6EE';
-    c.strokeStyle = '#1F3A5F';
+    c.fillStyle = DESIGN_COLORS.paper;
+    c.strokeStyle = DESIGN_COLORS.ink;
     c.lineWidth = 1.2;
     c.fillRect(boxX, boxY, boxW, boxH);
     c.strokeRect(boxX, boxY, boxW, boxH);
 
-    c.fillStyle = '#6B7280';
+    c.fillStyle = DESIGN_COLORS.pencil;
     c.textAlign = 'left';
-    c.font = "11px 'IBM Plex Mono', monospace";
-    c.fillText('正视剖面与气动快览', boxX + 10, boxY + 18);
+    c.font = monoFont(11);
+    c.fillText(t('正视剖面与气动快览'), boxX + 10, boxY + 18);
 
     // Draw T / V cross-section schematic proportional to span & keelDepth
     const cx = boxX + boxW / 2;
@@ -732,7 +769,7 @@ function drawCompletedFoldBlueprint(
     const halfW = (aero.span / 2) * crossScale;
     const keelH = Math.max(8, metrics.keelDepth * crossScale);
 
-    c.strokeStyle = '#1F3A5F';
+    c.strokeStyle = DESIGN_COLORS.ink;
     c.lineWidth = 2.2;
     c.beginPath();
     // Left and right wings with slight dihedral lift
@@ -744,9 +781,20 @@ function drawCompletedFoldBlueprint(
     c.lineTo(cx, topY + keelH);
     c.stroke();
 
-    c.fillStyle = '#1F3A5F';
-    c.fillText(`质量 ${(aero.mass * 1000).toFixed(2)} g · 翼载 ${metrics.wingLoading.toFixed(2)} N/m²`, boxX + 10, boxY + 124);
-    c.fillText(`基准滑翔速 ~${metrics.nominalGlideSpeed.toFixed(1)} m/s`, boxX + 10, boxY + 144);
+    c.fillStyle = DESIGN_COLORS.ink;
+    c.fillText(
+      t('质量 {mass} g · 翼载 {loading} N/m²', {
+        mass: (aero.mass * 1000).toFixed(2),
+        loading: metrics.wingLoading.toFixed(2),
+      }),
+      boxX + 10,
+      boxY + 124,
+    );
+    c.fillText(
+      t('基准滑翔速 ~{speed} m/s', {speed: metrics.nominalGlideSpeed.toFixed(1)}),
+      boxX + 10,
+      boxY + 144,
+    );
   }
   c.restore();
 }

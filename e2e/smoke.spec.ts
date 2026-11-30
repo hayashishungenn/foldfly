@@ -12,6 +12,9 @@ import {resolveInteractiveTarget} from '../src/fold/interact';
 import {planes} from '../src/fold/planes';
 import {papers} from '../src/paper/papers';
 import {foldViewport} from '../src/render/fold2d';
+import {buildDesign, encodeDesign} from '../src/fold/freestyle';
+import {GHOST_VERSION, ghostStorageKey} from '../src/game/ghost';
+import {hangarStorageKey} from '../src/game/hangar';
 import {en} from '../src/i18n/en';
 
 const BASE = 'http://localhost:4173/';
@@ -445,5 +448,152 @@ test.describe('FoldFly 端到端冒烟', () => {
     await page.reload({waitUntil: 'domcontentloaded'});
     await page.locator('#career-start').click();
     await expect(page.locator('.career-card.done')).toHaveCount(1);
+  });
+
+  test('路径19:#design= 不兼容折序不死界面(R-01)', async ({page}) => {
+    await page.addInitScript(() => sessionStorage.setItem('fly-rate', '10'));
+    const bad = buildDesign('a4', '坏链接', [
+      {a: [0.5, 0], b: [0.5, 1], kind: 'valley', layer: 'all'},
+      {a: [0.5, 0.5], b: [1, 1], kind: 'valley', layer: 'all', open: true},
+    ]);
+    const hash = '#design=' + encodeURIComponent(encodeDesign(bad));
+    await page.goto(BASE + hash, {waitUntil: 'domcontentloaded'});
+    await expect(page.locator('h2')).toContainText('从一张纸开始'); // 死壳只会有外壳没有按钮
+    await page.locator('[data-plane="dart"]').click();
+    await page.locator('#start').click();
+    await expect(page.locator('#fold')).toBeVisible();
+  });
+
+  test('路径20:折叠动画中切语言不会软锁(R-02)', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#start').click();
+    await page.locator('#auto').click();
+    await page.locator('#lang-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    await page.locator('#auto').click(); // 停止自动演示,只等当前动画完成
+    await expect(page.locator('#finish-fold')).toBeEnabled({timeout: 15000});
+    await page.locator('#finish-fold').click();
+    await page.locator('#next').click();
+    await expect(page.locator('#throw')).toBeVisible();
+  });
+
+  test('路径21:生涯换纸重折后不串模式(R-03)', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#career-start').click();
+    await page.locator('[data-career-play="dart-basics"]').click();
+    await expect(page.locator('.comp-banner')).toContainText('第一架');
+    await page.locator('#change').click();
+    await quickFoldAndFly(page);
+    await expect(page.locator('.comp-banner')).toHaveCount(0);
+    await expect(page.locator('#mode-comp')).toBeVisible();
+    await expect(page.locator('#throw')).toBeVisible();
+  });
+
+  test('路径22:幽灵存档可选遥测损坏不会让飞行页抛错(R-05)', async ({page}) => {
+    const key = ghostStorageKey('dart', 'distance');
+    await page.addInitScript(({key, version}) => {
+      sessionStorage.setItem('fly-rate', '10');
+      localStorage.setItem(key, JSON.stringify({
+        version,
+        mode: 'distance',
+        flight: {
+          samples: [
+            {t: 0, x: 0, y: 1.5, pitch: 0, z: 'x'},
+            {t: 4, x: 10, y: 0, pitch: 0, z: 0},
+          ],
+          distance: 10, duration: 4, height: 1.5, landed: true,
+        },
+      }));
+    }, {key, version: GHOST_VERSION});
+    await page.goto(BASE, {waitUntil: 'domcontentloaded'});
+    await quickFoldAndFly(page);
+    await expect(page.locator('#throw')).toBeVisible();
+  });
+
+  test('路径23:生涯成绩不写自由幽灵(R-04)', async ({page}) => {
+    await gotoWorkshop(page);
+    const key = ghostStorageKey('dart', 'distance');
+    expect(await page.evaluate(k => localStorage.getItem(k), key)).toBeNull();
+    await page.locator('#career-start').click();
+    await page.locator('[data-career-play="dart-basics"]').click();
+    await page.locator('#throw').click();
+    await expect(page.locator('#challenge-result')).toContainText('关卡完成', {timeout: 15000});
+    expect(await page.evaluate(k => localStorage.getItem(k), key)).toBeNull();
+  });
+
+  test('路径24:整档机库损坏显示隔离原文且保存不覆盖(P1-2)', async ({page}) => {
+    await page.goto(BASE, {waitUntil: 'domcontentloaded'});
+    await page.evaluate(key => localStorage.setItem(key, '{broken'), hangarStorageKey);
+    await page.reload({waitUntil: 'domcontentloaded'});
+    await page.locator('#design-start').click();
+    await page.locator('#design-guide-center').click();
+    await page.locator('#design-hangar').click();
+    await expect(page.locator('.hangar-quarantine')).toContainText('{broken');
+    await page.locator('#hangar-save').click();
+    const saved = await page.evaluate(key => localStorage.getItem(key) ?? '', hangarStorageKey);
+    expect(saved).toContain('{broken');
+    expect(saved).toContain('"version":2');
+  });
+
+  test('路径25:双标签机库写入经 storage 事件合并,不丢机型(P1-2)', async ({browser}) => {
+    const context = await browser.newContext();
+    const a = await context.newPage();
+    await a.addInitScript(() => sessionStorage.setItem('fly-rate', '10'));
+    await a.goto(BASE, {waitUntil: 'domcontentloaded'});
+    await a.evaluate(() => localStorage.clear());
+    await a.reload({waitUntil: 'domcontentloaded'});
+    const b = await context.newPage();
+    await b.addInitScript(() => sessionStorage.setItem('fly-rate', '10'));
+    await b.goto(BASE, {waitUntil: 'domcontentloaded'});
+
+    const saveFrom = async (page: Page) => {
+      await page.locator('#design-start').click();
+      await page.locator('#design-guide-center').click();
+      await page.locator('#design-hangar').click();
+      await page.locator('#hangar-save').click();
+    };
+    await saveFrom(a);
+    await saveFrom(b);
+    await expect(a.locator('.hangar-card')).toHaveCount(2, {timeout: 10000});
+    const saved = await a.evaluate(key => localStorage.getItem(key) ?? '', hangarStorageKey);
+    expect(JSON.parse(saved).planes).toHaveLength(2);
+    await context.close();
+  });
+
+  test('路径26:飞行页切语言后状态与按钮即时回译(P1-3)', async ({page}) => {
+    await gotoWorkshop(page);
+    await quickFoldAndFly(page);
+    await page.locator('#lang-toggle').click();
+    await expect(page.locator('.flight-status')).toContainText(en['准备起飞 · 拖动蓄力或调整滑块，查看虚线预演']);
+    await expect(page.locator('#throw')).toHaveText(en['投掷纸飞机 →']);
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+    await page.locator('#throw').click();
+    await expect(page.locator('.flight-status')).toContainText(en['试飞完成 · 调整参数，再挑战一次'], {timeout: 15000});
+    await expect(page.locator('#throw')).toHaveText(en['再次投掷 →']);
+    await page.locator('#lang-toggle').click();
+    await expect(page.locator('.flight-status')).toContainText('试飞完成 · 调整参数，再挑战一次');
+  });
+
+  test('路径27:EN 模式图鉴/生涯/纪录墙无中文(P2-2)', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#lang-toggle').click();
+    await expect(page.locator('#archive')).not.toHaveText(/[一-鿿]/);
+    await page.locator('#career-start').click();
+    await expect(page.locator('.career-grid')).not.toHaveText(/[一-鿿]/);
+    await expect(page.locator('.records-wall')).not.toHaveText(/[一-鿿]/);
+    await expect(page.locator('.career-grid')).toContainText(en['第一架 · 童年回忆']);
+    await expect(page.locator('.records-wall')).toContainText(en['第一次试飞']);
+  });
+
+  test('路径28:EN 模式折序与飞行提示无中文(P2-2)', async ({page}) => {
+    await gotoWorkshop(page);
+    await page.locator('#lang-toggle').click();
+    await page.locator('#start').click();
+    await expect(page.locator('.fold-panel .section-head')).not.toHaveText(/[一-鿿]/);
+    await page.locator('#finish-fold').click();
+    await page.locator('#next').click();
+    await expect(page.locator('.flight-panel .section-head')).not.toHaveText(/[一-鿿]/);
+    await expect(page.locator('.flight-status')).not.toHaveText(/[一-鿿]/);
+    await expect(page.locator('#challenge-result')).not.toHaveText(/[一-鿿]/);
   });
 });

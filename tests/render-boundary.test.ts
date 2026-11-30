@@ -1,7 +1,15 @@
 import {describe, it, expect} from 'vitest';
+import {readFileSync} from 'node:fs';
 import flight3dSource from '../src/render/flight3d.ts?raw';
 import flight2dSource from '../src/render/flight2d.ts?raw';
+import diagnosticsSource from '../src/aero/diagnostics.ts?raw';
+import integratorSource from '../src/aero/integrator.ts?raw';
 import fold2dSource from '../src/render/fold2d.ts?raw';
+import themeSource from '../src/ui/theme.ts?raw';
+import safeSource from '../src/ui/safe.ts?raw';
+import templatesSource from '../src/ui/templates.ts?raw';
+import workshopSource from '../src/ui/workshop.ts?raw';
+import {DESIGN_COLORS} from '../src/ui/theme';
 import {replay} from '../src/fold/engine';
 import {area} from '../src/fold/geometry';
 import type {Point3} from '../src/fold/geometry3d';
@@ -35,24 +43,39 @@ describe('Phase 05 三维渲染层边界', () => {
     expect(source).toContain("from 'three'");
   });
 
-  it('渲染层 6 位 hex 色值全部来自 DESIGN 色板(G5c)', () => {
+  it('src/render 与 src/ui 除 theme.ts 外禁止裸 hex,token 与规范双向一致(P2-1)', () => {
     const sources: Record<string, string> = {
       'src/render/flight3d.ts': flight3dSource,
       'src/render/flight2d.ts': flight2dSource,
       'src/render/fold2d.ts': fold2dSource,
+      'src/ui/safe.ts': safeSource,
+      'src/ui/templates.ts': templatesSource,
+      'src/ui/workshop.ts': workshopSource,
+      'src/ui/flight-view.ts': readFileSync(new URL('../src/ui/flight-view.ts', import.meta.url), 'utf8'),
     };
-    const palette = new Set([
-      '#FAF6EE', '#C9DCEB', '#1F3A5F', '#6B7280', '#8FC7E8',
-      '#DCEFF9', '#7FA86B', '#D9482B', '#C9A227', '#E8E2D4',
-    ]);
-    let count = 0;
+    const bareHex = /#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})\b/g;
     for (const [path, source] of Object.entries(sources)) {
-      for (const match of source.matchAll(/#[0-9A-Fa-f]{6}\b/g)) {
-        count++;
-        expect(palette.has(match[0].toUpperCase()), `${path}:${match[0]}`).toBe(true);
-      }
+      expect(source.match(bareHex) ?? [], `${path} 不得出现裸 hex`).toEqual([]);
     }
-    expect(count).toBeGreaterThan(0);
+    const tokens = themeSource.match(bareHex) ?? [];
+    expect(tokens).toHaveLength(Object.keys(DESIGN_COLORS).length);
+    const design = readFileSync(new URL('../docs/DESIGN.md', import.meta.url), 'utf8');
+    const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
+    for (const value of Object.values(DESIGN_COLORS)) {
+      expect(design, `${value} 必须在 DESIGN.md`).toContain(value);
+      expect(css, `${value} 必须在 style.css`).toContain(value);
+    }
+  });
+
+  it('遥测与极曲线实时点不再二次求解(P1-1)', () => {
+    expect(diagnosticsSource).not.toContain('effectiveCoefficients(');
+    expect(diagnosticsSource).not.toContain('solveAero(');
+    expect(diagnosticsSource).toContain('s0.rvx');
+    expect(flight2dSource).not.toContain('effectiveCoefficients(');
+    expect(flight2dSource).toContain('mapCd(telemetry.cd)');
+    expect(flight2dSource).toContain('mapCl(telemetry.cl)');
+    expect(integratorSource).toContain('export function flightEnvironment(');
+    expect(integratorSource).toContain('rvx: sol.relativeVelocity.x');
   });
 
   it('全部机型的 viewFaces3d 面积守恒(3D 面片总面积 = 纸张面积)', () => {

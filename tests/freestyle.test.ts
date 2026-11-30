@@ -2,6 +2,7 @@ import {describe, it, expect} from 'vitest';
 import {
   buildDesign,
   decodeDesign,
+  decodeDesignChecked,
   designSignature,
   designToSteps,
   encodeDesign,
@@ -80,6 +81,18 @@ describe('自由折纸设计(Phase 03 纯逻辑)', () => {
     ]);
     const program = designToSteps(design);
     expect(() => replay(papers[0], program.length, program)).toThrow();
+  });
+
+  it('分享链接解码在启动前试重放,不兼容折序不会进入渲染', () => {
+    const good = buildDesign('a4', '可飞设计', [centerFold, wingOpen]);
+    expect(decodeDesignChecked(encodeDesign(good))).toEqual(good);
+    const bad = buildDesign('a4', '非法展翼', [
+      centerFold,
+      {a: [0.5, 0.5], b: [1, 1], kind: 'valley', layer: 'all', open: true},
+    ]);
+    expect(decodeDesign(encodeDesign(bad))).not.toBeNull(); // 形状合法,只有几何预检能发现
+    expect(decodeDesignChecked(encodeDesign(bad))).toBeNull();
+    expect(decodeDesignChecked('not json')).toBeNull();
   });
 
   it('序列化往返一致,签名随内容变化', () => {

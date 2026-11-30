@@ -22,6 +22,11 @@ export type FoldOperation = FoldBoundary & {
 export type FoldStep = FoldOperation & {
   title: string;
   description: string;
+  /** 动态生成步骤的翻译元数据;纯逻辑不 import i18n,UI 侧用 t(key, vars) 渲染。 */
+  i18n?: {
+    title?: {key: string; vars: Record<string, string | number>; varsAreKeys?: boolean};
+    description?: {key: string; vars: Record<string, string | number>; varsAreKeys?: boolean};
+  };
   unfold?: boolean;
   unfoldToStep?: number;
   openToStep?: number;

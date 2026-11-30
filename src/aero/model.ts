@@ -1,3 +1,4 @@
+import {AIR_DENSITY, SKIN_FRICTION_VISCOSITY} from './constants';
 import type {Aero} from './extract';
 /**
  * Low-angle finite-wing lift with a smooth separated-flow flat-plate regime.
@@ -32,7 +33,7 @@ export function coefficients(alpha:number,a:Aero,speed=15,dragModel:'empirical'|
  * differences in the flow around the folded body are not resolved.
  * NASA: https://ntrs.nasa.gov/api/citations/20100031107/downloads/20100031107.pdf */
 export function skinFrictionCoefficient(a:Aero,speed:number):number {
- const cf=(length:number)=>1.328/Math.sqrt(Math.max(1,Math.abs(speed)*length/1.5e-5));
+ const cf=(length:number)=>1.328/Math.sqrt(Math.max(1,Math.abs(speed)*length/SKIN_FRICTION_VISCOSITY));
  const bodyWetted=2*a.bodySideArea,wingWetted=Math.max(0,a.wettedArea-bodyWetted);
  const bodyDrag=bodyWetted && a.bodyFrictionChord>0 ? bodyWetted*cf(a.bodyFrictionChord):0;
  return (wingWetted*cf(a.frictionChord)+bodyDrag)/a.wingArea;
@@ -48,7 +49,7 @@ export function pitchAcceleration(alpha:number,omega:number,speed:number,a:Aero,
  // This interpolation is an approximation, not a measured pressure curve.
  const pressureY=a.wingCentroid.y+(a.aerodynamicCenter.y-a.wingCentroid.y)*Math.cos(alpha);
  const lever=pressureY-a.cg.y;
- const dynamicPressure=.5*1.225*speed*speed*a.wingArea;
+ const dynamicPressure=.5*AIR_DENSITY*speed*speed*a.wingArea;
  // Local rotational velocity changes incidence across the wing. Integrating
  // the squared distance to the mass centre gives the damping arm directly.
  const dampingArm=a.wingPitchSecondMoment;

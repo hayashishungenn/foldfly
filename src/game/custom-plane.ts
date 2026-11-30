@@ -9,7 +9,7 @@ import {papers, weights, type Paper} from '../paper/papers';
 import {grades, type PaperGradeId} from '../paper/material';
 import {FOLD_ENGINE_VERSION} from '../fold/engine';
 import {FREESTYLE_DESIGN_VERSION, type FreestyleCrease} from '../fold/freestyle';
-import type {TrimConfig} from '../paper/trim';
+import {validateTrim, type TrimConfig} from '../paper/trim';
 import type {FoldAdjustments} from '../fold/adjustments';
 
 export const CUSTOM_PLANE_FORMAT_VERSION = 1;
@@ -107,10 +107,14 @@ function validAdjustments(a: unknown): boolean {
 }
 
 function validTrim(t: unknown): boolean {
-  if (!t || typeof t !== 'object') return false;
-  const v = t as Record<string, unknown>;
-  return ['dihedralLeft', 'dihedralRight', 'winglet', 'trailingEdge'].every(key =>
-    typeof v[key] === 'number' && Number.isFinite(v[key]) && Math.abs(v[key] as number) <= 90);
+  if (!t || typeof t !== 'object' || Array.isArray(t)) return false;
+  try {
+    // 与物理层共用权威边界(左上反 ±20°、后缘 ±10°),不再用旧的 ±90 自造规则。
+    validateTrim(t as TrimConfig);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function validVersion(v: unknown): v is CustomPlaneVersion {
@@ -180,7 +184,7 @@ function migratePlane(plane: CustomPlane): CustomPlane {
 }
 
 /** 导入:仅 JSON 结构校验,不执行内容;不兼容时返回明确原因。 */
-export function importPlane(raw: string): {ok: true; plane: CustomPlane} | {ok: false; reason: string} {
+export function importPlane(raw: string): {ok: true; plane: CustomPlane} | {ok: false; reason: string; reasonKey?: string; reasonVars?: Record<string, string | number>} {
   if (!raw || raw.length > CUSTOM_PLANE_MAX_IMPORT_BYTES) return {ok: false, reason: '文件为空或超过 200 KB 上限'};
   let parsed: unknown;
   try {
@@ -190,7 +194,7 @@ export function importPlane(raw: string): {ok: true; plane: CustomPlane} | {ok: 
   }
   if (!parsed || typeof parsed !== 'object') return {ok: false, reason: '文件结构无效'};
   const record = parsed as Record<string, unknown>;
-  if (record.formatVersion !== CUSTOM_PLANE_FORMAT_VERSION) return {ok: false, reason: `格式版本不兼容(需要 v${CUSTOM_PLANE_FORMAT_VERSION})`};
+  if (record.formatVersion !== CUSTOM_PLANE_FORMAT_VERSION) return {ok: false, reason: `格式版本不兼容(需要 v${CUSTOM_PLANE_FORMAT_VERSION})`, reasonKey: '格式版本不兼容(需要 v{version})', reasonVars: {version: CUSTOM_PLANE_FORMAT_VERSION}};
   if (!validatePlane(parsed)) return {ok: false, reason: '机型数据字段缺失或非法(纸张/材质/折痕/调校/版本)'};
   const migrated = migratePlane(structuredClone(parsed) as CustomPlane);
   if (!validatePlane(migrated)) return {ok: false, reason: '机型版本迁移失败'};

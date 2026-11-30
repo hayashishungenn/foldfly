@@ -1,6 +1,8 @@
 import {describe, it, expect, vi} from 'vitest';
 import {readFileSync} from 'node:fs';
 import {en} from '../src/i18n/en';
+import {enUi} from '../src/i18n/en-ui';
+import {enMain} from '../src/i18n/en-main';
 import {zh} from '../src/i18n/zh';
 import {t, getLanguage, setLanguage, toggleLanguage, dictionary, LANG_STORAGE_KEY} from '../src/i18n/index';
 
@@ -22,32 +24,34 @@ describe('Phase 07 G6a 国际化', () => {
   });
 
   it('目标 UI 源码中没有未包裹的用户可见中文字面量', () => {
-    for (const path of ['src/main.ts', 'src/ui/templates.ts', 'src/ui/workshop.ts']) {
+    const paths = ['src/main.ts', 'src/ui/templates.ts', 'src/ui/workshop.ts', 'src/ui/flight-view.ts', 'src/render/fold2d.ts', 'src/render/flight2d.ts'];
+    for (const path of paths) {
       const lines = readFileSync(new URL(`../${path}`, import.meta.url), 'utf8').split('\n');
-      let skipStaticData = false;
       lines.forEach((line, index) => {
         const trimmed = line.trim();
-        if (trimmed.includes('DESIGNER_TRIM_NOTES')) skipStaticData = true;
-        if (skipStaticData) {
-          if (trimmed.startsWith('};')) skipStaticData = false;
-          return;
-        }
         if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return;
         const code = line.replace(/\/\*.*?\*\//g, '').replace(/\/\/.*/, '');
-        if (!/[一-鿿]/.test(code)) return;
+        // 数据层中文原文(已登记 en-data)经 t() 消费,键本身就出现在源码中,不再特殊跳过。
+        const literals = [...code.matchAll(/'([^'\n]*[一-鿿][^'\n]*)'/g)].map(m => m[1]);
+        if (!literals.length) return;
         const context = lines.slice(Math.max(0, index - 1), index + 2).join('');
-        expect(context, `${path}:${index + 1}`).toMatch(/\bt\(/);
+        for (const literal of literals) {
+          if (literal in en) continue; // 已登记的数据文案键
+          expect(context, `${path}:${index + 1} ${literal}`).toMatch(/\bt\(/);
+        }
       });
     }
   });
 
-  it('每个登记键都在目标 UI 源码中实际调用', () => {
-    const source = ['src/main.ts', 'src/ui/templates.ts', 'src/ui/workshop.ts']
+  it('每个静态 UI 登记键都在目标 UI 源码中实际调用', () => {
+    const source = ['src/main.ts', 'src/ui/templates.ts', 'src/ui/workshop.ts', 'src/ui/flight-view.ts', 'src/render/fold2d.ts', 'src/render/flight2d.ts']
       .map(path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8').replace(/\s+/g, ''))
       .join('');
-    for (const key of Object.keys(en)) {
-      const normalized = key.replace(/\s+/g, '');
-      expect(source.includes(`t('${normalized}'`) || source.includes('t(`' + normalized + '`'), key).toBe(true);
+    for (const [moduleName, table] of [['en-ui', enUi], ['en-main', enMain]] as const) {
+      for (const key of Object.keys(table)) {
+        const normalized = key.replace(/\s+/g, '');
+        expect(source.includes(`t('${normalized}'`) || source.includes('t(`' + normalized + '`'), `${moduleName}:${key}`).toBe(true);
+      }
     }
   });
 

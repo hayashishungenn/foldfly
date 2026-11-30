@@ -1,17 +1,56 @@
+import {AIR_DENSITY, AIR_KINEMATIC_VISCOSITY, GAMEPLAY_STEPS_PER_SECOND, GRAVITY, HEIGHT_MOMENT_STEPS_PER_SECOND, LAUNCH_HEIGHT_M} from './constants';
 import type {Aero} from './extract';
-import {simulate, type Flight, type Throw, type SimulationOptions} from './integrator';
+import {FLIGHT_MODEL_VERSION, flightEnvironment, simulate, type Flight, type Throw, type SimulationOptions} from './integrator';
 import {defaultEnvironment, prepareSolver, solveAero, type SolverContext, type SolverOptions} from './solver';
+import type {MaterialProfile} from '../paper/material';
 
-/** 求解器上下文缓存键:同一几何在不同阻力模型/材质/折痕质量下不得复用。 */
-function solverContextKey(options: SolverOptions): string {
-  const m = options.material;
+/** JSON.stringify 会把 NaN/Infinity 都折叠成 null;键里用 String 保留区别。 */
+function keyNum(v: number | undefined): string {
+  return v === undefined ? 'undefined' : String(v);
+}
+
+/** 完整材质身份:同 grade/gsm 但物理字段不同的 profile 不得共享求解上下文。 */
+function materialKey(m: MaterialProfile | undefined): string {
+  if (!m) return '';
   return JSON.stringify([
+    m.grade.id, keyNum(m.gsm), keyNum(m.thickness), keyNum(m.bulkDensity),
+    keyNum(m.bendingStiffnessMD), keyNum(m.bendingStiffnessCD), keyNum(m.anisotropy),
+    keyNum(m.minFoldRadius), keyNum(m.creaseCrispness),
+  ]);
+}
+
+/** 求解器上下文缓存键:同一几何在不同版本/阻力模型/材质/折痕质量下不得复用。 */
+function solverContextKey(options: SolverOptions): string {
+  return JSON.stringify([
+    FLIGHT_MODEL_VERSION,
     options.model ?? 'v5',
     options.dragModel ?? 'empirical',
-    m ? `${m.grade.id}:${m.gsm}` : '',
-    options.foldQuality ?? 1,
+    materialKey(options.material),
+    keyNum(options.foldQuality ?? 1),
     options.legacyQualityChannel ?? false,
     options.experimentalHeightMoment ?? false,
+  ]);
+}
+
+/** 模拟类缓存(角度扫描/阶段分析)的共享键:覆盖所有会改变轨迹的输入。 */
+export type SimulationCacheInput = SimulationOptions & {crosswind?: number};
+export function simulationCacheKey(speed: number, wind: number, options: SimulationCacheInput = {}): string {
+  const env = flightEnvironment({angle: 0, speed, wind, crosswind: options.crosswind}, options);
+  return JSON.stringify([
+    FLIGHT_MODEL_VERSION,
+    keyNum(speed), keyNum(wind),
+    keyNum(options.crosswind ?? 0), keyNum(options.windSeed ?? 0),
+    options.pitchModel ?? 'geometry',
+    keyNum(options.stepsPerSecond ?? (options.experimentalHeightMoment ? HEIGHT_MOMENT_STEPS_PER_SECOND : GAMEPLAY_STEPS_PER_SECOND)),
+    options.experimentalHeightMoment ?? false,
+    options.dragModel ?? 'empirical',
+    keyNum(options.foldQuality ?? 1),
+    materialKey(options.material),
+    options.legacyQualityChannel ?? false,
+    // 原始风与生效环境分别入键:environment 可覆盖 wind/crosswind/seed,
+    // 而积分器阵风与 solveAero 分别读取不同来源。
+    [keyNum(env.wind), keyNum(env.crosswind), keyNum(env.verticalWind ?? 0),
+      keyNum(env.density), keyNum(env.kinematicViscosity), keyNum(env.seed)],
   ]);
 }
 
@@ -78,6 +117,7 @@ export type PolhamusBreakdown = {
 export type TrajectoryPhase = {
   kind: 'climb' | 'transition' | 'glide';
   label: string;
+  labelKey?: string;
   startTime: number;
   endTime: number;
   startX: number;
@@ -85,6 +125,8 @@ export type TrajectoryPhase = {
   distanceShare: number;
   energyLossPct: number;
   summary: string;
+  summaryKey?: string;
+  summaryVars?: Record<string, string | number>;
 };
 
 export type TrajectoryProfilePoint = {
@@ -156,7 +198,7 @@ export function effectiveCoefficients(alpha: number, a: Aero, v = 6, options: So
     byKey.set(key, ctx);
   }
   const sol = solveAero(ctx, {
-    position: {x: 0, y: 1.5, z: 0},
+    position: {x: 0, y: LAUNCH_HEIGHT_M, z: 0},
     velocity: {x: Math.max(0, v), y: 0, z: 0},
     attitude: {pitch: alpha, yaw: 0, roll: 0},
     angularVelocity: {pitch: 0, yaw: 0, roll: 0},
@@ -167,10 +209,10 @@ export function effectiveCoefficients(alpha: number, a: Aero, v = 6, options: So
 
 /**
  * Compute chord-based Reynolds number Re = V * c / nu in standard sea-level air
- * (kinematic viscosity nu = 1.511e-5 m^2/s at 20 °C, per NASA Glenn Research Center).
+ * (kinematic viscosity per ./constants.ts, 20 °C per NASA Glenn Research Center).
  */
 export function computeReynoldsNumber(airSpeed: number, chord: number): number {
-  const nu = 1.511e-5;
+  const nu = AIR_KINEMATIC_VISCOSITY;
   return (Math.max(0, airSpeed) * Math.max(1e-4, chord)) / nu;
 }
 
@@ -211,8 +253,8 @@ export function groundEffectDragFactor(heightM: number, spanM: number): number {
  * Reference: Robert F. Stengel, Flight Dynamics (Princeton University).
  */
 export function computeStabilityModes(a: Aero, speed = 5, maxLd = 6): StabilityModes {
-  const rho = 1.225;
-  const g = 9.81;
+  const rho = AIR_DENSITY;
+  const g = GRAVITY;
   const v = Math.max(1.5, speed);
   const slope = (2 * Math.PI * a.aspectRatio) / (a.aspectRatio + 2);
   const lever = Math.max(0, a.aerodynamicCenter.y - a.cg.y);
@@ -263,8 +305,8 @@ export function computeAeroPolar(a: Aero, wind = 0, options: SolverOptions = {})
     polarCache.set(a, byWind);
   }
 
-  const rho = 1.225;
-  const g = 9.81;
+  const rho = AIR_DENSITY;
+  const g = GRAVITY;
   const wingLoadingPa = (a.mass * g) / Math.max(1e-6, a.wingArea);
   const refNomSpeed = Math.sqrt((2 * wingLoadingPa) / (rho * 0.55));
 
@@ -352,7 +394,7 @@ export function computeAeroPolar(a: Aero, wind = 0, options: SolverOptions = {})
   return result;
 }
 
-export type PhaseAnalysisContext = SolverOptions & {
+export type PhaseAnalysisContext = SimulationCacheInput & {
   windSeed?: number;
   trim?: unknown;
   grade?: string;
@@ -369,10 +411,9 @@ export function analyzeTrajectoryPhases(
   context: PhaseAnalysisContext = {},
 ): TrajectoryBreakdown {
   const key = JSON.stringify([
-    a.mass, launch.angle, launch.speed, launch.wind, launch.crosswind ?? 0,
-    context.windSeed ?? 0, context.trim ?? null,
-    context.material?.grade.id ?? context.grade ?? '', context.foldQuality ?? 1,
-    solverContextKey(context),
+    simulationCacheKey(launch.speed, launch.wind, context),
+    a.mass, launch.angle, keyNum(launch.crosswind ?? 0),
+    keyNum(context.windSeed ?? 0), context.trim ?? null, context.grade ?? '',
   ]);
   let byKey = phaseCache.get(flight);
   if (byKey) {
@@ -382,11 +423,11 @@ export function analyzeTrajectoryPhases(
     byKey = new Map();
     phaseCache.set(flight, byKey);
   }
-  const g = 9.81;
+  const g = GRAVITY;
   const samples = flight.samples;
   const rad0 = (launch.angle * Math.PI) / 180;
   const v0 = launch.speed;
-  const y0 = samples[0]?.y ?? 1.5;
+  const y0 = samples[0]?.y ?? LAUNCH_HEIGHT_M;
   const initialSpecificEnergy = g * y0 + 0.5 * v0 * v0;
 
   let peakIdx = 0;
@@ -459,6 +500,7 @@ export function analyzeTrajectoryPhases(
     phases.push({
       kind: 'climb',
       label: isFlatPenetration ? '① 高速平射穿刺段' : '① 高速爬升转换段',
+      labelKey: isFlatPenetration ? '① 高速平射穿刺段' : '① 高速爬升转换段',
       startTime: 0,
       endTime: peakPt.t,
       startX: 0,
@@ -468,11 +510,18 @@ export function analyzeTrajectoryPhases(
       summary: isFlatPenetration
         ? `初速 ${v0} m/s 近水平低阻穿刺 ${peakPt.x.toFixed(1)} m 并微升至 ${peakPt.y.toFixed(1)} m，高动压动能直接转化为水平巡航航程（占 ${((peakPt.x / totalDist) * 100).toFixed(0)}%）。`
         : `初速 ${v0} m/s 冲高至 ${peakPt.y.toFixed(1)} m，约 ${apogeePotentialConversionPct.toFixed(0)}% 初始动能转化为重力势能，爬升耗散 ${climbDragLossPct.toFixed(0)}%。`,
+      summaryKey: isFlatPenetration
+        ? '初速 {speed} m/s 近水平低阻穿刺 {distance} m 并微升至 {height} m，高动压动能直接转化为水平巡航航程（占 {share}%）。'
+        : '初速 {speed} m/s 冲高至 {height} m，约 {conversion}% 初始动能转化为重力势能，爬升耗散 {loss}%。',
+      summaryVars: isFlatPenetration
+        ? {speed: v0, distance: peakPt.x.toFixed(1), height: peakPt.y.toFixed(1), share: ((peakPt.x / totalDist) * 100).toFixed(0)}
+        : {speed: v0, height: peakPt.y.toFixed(1), conversion: apogeePotentialConversionPct.toFixed(0), loss: climbDragLossPct.toFixed(0)},
     });
 
     phases.push({
       kind: 'transition',
       label: '② 顶点俯仰配平段',
+      labelKey: '② 顶点俯仰配平段',
       startTime: peakPt.t,
       endTime: transPt.t,
       startX: peakPt.x,
@@ -483,11 +532,14 @@ export function analyzeTrajectoryPhases(
         ((peakPt.specificEnergy - transPt.specificEnergy) / Math.max(1e-4, initialSpecificEnergy)) * 100,
       ),
       summary: `顶点空速降至 ${peakPt.airSpeed.toFixed(1)} m/s，焦点后置静稳定力矩压低机头，捕获配平滑翔角。`,
+      summaryKey: '顶点空速降至 {speed} m/s，焦点后置静稳定力矩压低机头，捕获配平滑翔角。',
+      summaryVars: {speed: peakPt.airSpeed.toFixed(1)},
     });
 
     phases.push({
       kind: 'glide',
       label: '③ 稳态滑翔巡航段',
+      labelKey: '③ 稳态滑翔巡航段',
       startTime: transPt.t,
       endTime: lastPt.t,
       startX: transPt.x,
@@ -498,6 +550,8 @@ export function analyzeTrajectoryPhases(
         ((transPt.specificEnergy - lastPt.specificEnergy) / Math.max(1e-4, initialSpecificEnergy)) * 100,
       ),
       summary: `利用 ${peakPt.y.toFixed(1)} m 势能储备滑翔 ${(lastPt.x - transPt.x).toFixed(1)} m（占总航程 ${(((lastPt.x - transPt.x) / totalDist) * 100).toFixed(0)}%）。`,
+      summaryKey: '利用 {height} m 势能储备滑翔 {distance} m（占总航程 {share}%）。',
+      summaryVars: {height: peakPt.y.toFixed(1), distance: (lastPt.x - transPt.x).toFixed(1), share: (((lastPt.x - transPt.x) / totalDist) * 100).toFixed(0)},
     });
   } else {
     const transIdx = Math.min(profile.length - 1, Math.max(1, Math.round(profile.length * 0.2)));
@@ -506,6 +560,7 @@ export function analyzeTrajectoryPhases(
     phases.push({
       kind: 'transition',
       label: '① 平飞释放过渡段',
+      labelKey: '① 平飞释放过渡段',
       startTime: 0,
       endTime: transPt.t,
       startX: 0,
@@ -516,10 +571,13 @@ export function analyzeTrajectoryPhases(
         ((initialSpecificEnergy - transPt.specificEnergy) / Math.max(1e-4, initialSpecificEnergy)) * 100,
       ),
       summary: `近水平高速释放（${launch.angle}°），动压迅速建立升力并进入浅下滑角配平。`,
+      summaryKey: '近水平高速释放（{angle}°），动压迅速建立升力并进入浅下滑角配平。',
+      summaryVars: {angle: launch.angle},
     });
     phases.push({
       kind: 'glide',
       label: '② 稳态低阻滑翔段',
+      labelKey: '② 稳态低阻滑翔段',
       startTime: transPt.t,
       endTime: lastPt.t,
       startX: transPt.x,
@@ -530,6 +588,8 @@ export function analyzeTrajectoryPhases(
         ((transPt.specificEnergy - lastPt.specificEnergy) / Math.max(1e-4, initialSpecificEnergy)) * 100,
       ),
       summary: `保持低零升阻力姿态滑翔 ${(lastPt.x - transPt.x).toFixed(1)} m（占总航程 ${(((lastPt.x - transPt.x) / totalDist) * 100).toFixed(0)}%）。`,
+      summaryKey: '保持低零升阻力姿态滑翔 {distance} m（占总航程 {share}%）。',
+      summaryVars: {distance: (lastPt.x - transPt.x).toFixed(1), share: (((lastPt.x - transPt.x) / totalDist) * 100).toFixed(0)},
     });
   }
 
@@ -549,12 +609,7 @@ export function analyzeTrajectoryPhases(
  * the optimal launch angle for maximum distance and maximum duration.
  */
 export function sweepLaunchAngles(a: Aero, speed: number, wind = 0, options: SimulationOptions & {crosswind?: number} = {}): LaunchSweepResult {
-  const key = JSON.stringify([
-    speed, wind, options.crosswind ?? 0, options.windSeed ?? 0,
-    options.dragModel ?? '', options.foldQuality ?? 1,
-    options.material?.grade.id ?? '', options.legacyQualityChannel ?? false,
-    options.experimentalHeightMoment ?? false,
-  ]);
+  const key = simulationCacheKey(speed, wind, options);
   let byKey = sweepCache.get(a);
   if (byKey) {
     const cached = byKey.get(key);

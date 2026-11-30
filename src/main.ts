@@ -1,4 +1,5 @@
-import {t} from './i18n';
+import {DESIGN_COLORS} from './ui/theme';
+import {t, tMeta, tWith} from './i18n';
 import {encodeFlight, decodeFlight, matchesSharedResult, resultForShare, type SharedResult} from './game/share';
 import {playback, airSpeedAt} from './game/playback';
 import {
@@ -6,8 +7,8 @@ import {
   snapshotAdjustments, snapshotAt, snapshotQuality, type FoldEdit, type WorkshopDraft,
 } from './game/fold-draft';
 import {Sound} from './audio/sound';
-import {challengeResult, type Challenge} from './game/challenge';
-import {bestFlight, decodeGhost, encodeGhost, ghostStorageKey} from './game/ghost';
+import {challengeRecordLabels, challengeResult, type Challenge} from './game/challenge';
+import {bestFlight, decodeGhost, encodeGhost, ghostStorageKey, GHOST_VERSION} from './game/ghost';
 import {mapDragToThrow, type CanvasPoint, type DragThrowResult} from './game/throw-control';
 import {accuracyMiss, accuracyTargetFromSeed} from './game/accuracy';
 import {
@@ -20,6 +21,7 @@ import {
   isChallengeMet,
   isChallengeUnlocked,
   careerProgress,
+  careerGoalI18n,
   careerStorageKey,
   migrateCareer,
   type CareerChallenge,
@@ -43,8 +45,9 @@ import {
   type ThrowRecord,
 } from './game/competition';
 import {escapeHtml} from './ui/safe';
-import {getLanguage, onLanguageChange, toggleLanguage} from './i18n';
+import {getLanguage, LANG_STORAGE_KEY, onLanguageChange, setLanguage, toggleLanguage} from './i18n';
 import {slider, renderRecordsWall, renderAeroDeepHtml, formatSigned} from './ui/templates';
+import {flightView, type FlightViewContext, type FlightViewResult} from './ui/flight-view';
 import {populatePlaneDetail, renderWorkshop} from './ui/workshop';
 import './style.css';
 import {papers, weights} from './paper/papers';
@@ -59,6 +62,7 @@ import {replay, FOLD_ENGINE_VERSION} from './fold/engine';
 import {
   buildDesign,
   decodeDesign,
+  decodeDesignChecked,
   designStorageKey,
   designToSteps,
   encodeDesign,
@@ -103,8 +107,16 @@ let flight3dModule: Flight3DModule | null = null;
 const app = document.querySelector<HTMLDivElement>('#app')!;
 document.documentElement.lang = getLanguage();
 document.title = t('一纸冲天 FoldFly');
+/** 动画中切语言只更新标题;rAF 完成出口统一补一次 render,避免取消唯一复位回调。 */
+let deferredLanguageRender = false;
+/** storage 事件在折叠动画中只置标志,由 completeFoldAnimation/gotoStage 统一补渲染。 */
+let storageRenderPending = false;
 onLanguageChange(() => {
   document.title = t('一纸冲天 FoldFly');
+  if (animating) {
+    deferredLanguageRender = true;
+    return;
+  }
   render();
 });
 const sound = new Sound();
@@ -137,6 +149,9 @@ let autoTimer: number | undefined;
 let animating = false;
 let flight: Flight | null = null;
 let previousFlight: Flight | null = null;
+/** 飞行页上下文由 render() 重建;动态量(paused/rate/frame)在调用 flightView 时传入。 */
+let flightViewContext: FlightViewContext | null = null;
+let careerResultNote = '';
 let showForces = false;
 let topView = false;
 let use3D = false;
@@ -198,6 +213,9 @@ let paperWarning = '';
 // 个人机库(新 Phase 07 / G3b)
 let hangarPlanes: CustomPlane[] | null = null;
 let hangarQuarantined: string[] = [];
+let hangarCorrupt = false;
+/** 删除标记:合并跨标签写入时避免复活刚被本标签删掉的机型。 */
+const hangarDeletedIds = new Set<string>();
 let hangarOpen = false;
 let hangarSearch = '';
 let hangarSelectedId: string | null = null;
@@ -271,9 +289,44 @@ function saveCompetitionPbIfBetter(match: CompetitionMatch): boolean {
   }
 }
 
+/**
+ * 飞行会话统一出口:生涯/自由设计/正式赛共用这四个互斥标志。
+ * `keepCompetitionMatch` 仅用于"中途退赛"——保留已中止的比赛对象让配置页继续显示。
+ */
+function clearFlightSession(options: {keepCompetitionMatch?: boolean} = {}) {
+  careerActive = null;
+  flightDesign = null;
+  if (!options.keepCompetitionMatch) {
+    activeMatch = null;
+    flightMode = 'free';
+  }
+  flight = null;
+  previousFlight = null;
+  careerEvaluated = false;
+  compThrowRecorded = false;
+  compLastRecord = null;
+  compThrowFlights.clear();
+  landingSoundPlayed = false;
+  celebrated = false;
+  careerResultNote = '';
+  flightViewContext = null;
+}
+
+/** 折叠动画完成出口:语言切换若发生在动画中,在此补渲染。 */
+function completeFoldAnimation() {
+  animating = false;
+  deferredLanguageRender = false;
+  storageRenderPending = false;
+  render();
+}
+
 /** 游戏阶段(治理 1.8):进入条件与出口清理集中于此,禁止散落赋值。 */
 type Stage = 'paper' | 'fold' | 'design' | 'career' | 'flight' | 'settlement';
 function gotoStage(next: Stage) {
+  // 结算页必须保留 activeMatch 与投掷缓存;其它阶段一律清空会话标志。
+  if (next !== 'settlement') clearFlightSession();
+  deferredLanguageRender = false;
+  storageRenderPending = false;
   // 统一出口清理:终止动画链与风声,复位瞬态交互状态
   cancelAnimationFrame(animation);
   clearTimeout(autoTimer);
@@ -284,7 +337,6 @@ function gotoStage(next: Stage) {
   chargeState = null;
   designSnap = null;
   sound.wind(0);
-  // 上一投回看与成绩提交标志属于比赛流程,由比赛控制器显式管理,不在此清
   if (next !== 'flight') {
     view3d?.ctrl.dispose();
     view3d = null;
@@ -328,7 +380,7 @@ function enterFolding(draft?: WorkshopDraft) {
     planes[draft?.plane ?? plane].steps,
   );
   if (!compat.ok) {
-    paperWarning = compat.reason ?? t('该纸张无法完成此折序');
+    paperWarning = t(compat.reason ?? t('该纸张无法完成此折序'));
     gotoStage('paper');
     render();
     return;
@@ -399,11 +451,17 @@ function bestLabel(): string {
   return record ? (challenge === 'distance' ? record.distance.toFixed(1) + ' m' : record.duration.toFixed(1) + ' s') : '—';
 }
 
+function careerGoalLabel(c: CareerChallenge): string {
+  const meta = careerGoalI18n(c);
+  return t(meta.key, meta.vars);
+}
+
 // 自由设计分享链接(#design=)优先于成绩分享链接解析
-function readSharedDesign(hash: string) {
+function readSharedDesign(hash: string): FreestyleDesign | null {
   if (!hash.startsWith('#design=')) return null;
   try {
-    return decodeDesign(decodeURIComponent(hash.slice(8)));
+    // decodeDesignChecked 在启动渲染前试重放,恶意/不兼容折序不会让 shell 变成死界面。
+    return decodeDesignChecked(decodeURIComponent(hash.slice(8)));
   } catch {
     return null;
   }
@@ -504,7 +562,8 @@ function shell(content: string) {
 }
 
 function render() {
-  cancelAnimationFrame(animation);
+  // 动画中的重渲染(如切语言)不能取消唯一负责复位 animating 的 rAF。
+  if (!animating) cancelAnimationFrame(animation);
   if (stage === 'paper') {
     shell(renderWorkshop({paper, gsm, grade, plane, invalidShare, invalidDesign, draft: workshopDraft}));
     if (paperWarning) document.querySelector('.section-head p')?.insertAdjacentHTML('afterend', `<p class="invalid-score">${escapeHtml(paperWarning)}</p>`);
@@ -586,11 +645,12 @@ function render() {
         const unlocked = isChallengeUnlocked(careerState, c.id);
         const done = careerState.completed[c.id];
         const unit = c.event === 'duration' ? ' s' : ' m';
-        const targetText = c.event === 'accuracy' ? t('距靶 ≤ {target} m', {target: c.target}) : `≥ ${c.target}${unit}`;
+        const goalMeta = careerGoalI18n(c);
+        const targetText = t(goalMeta.key, goalMeta.vars);
         return `<div class="career-card ${!unlocked ? 'locked' : ''} ${done ? 'done' : ''}">
-          <div class="career-head"><span class="mono career-no">${String(idx + 1).padStart(2, '0')}</span><strong>${c.title}</strong>${done ? `<span class="badge mono">✓ ${t('已完成')}</span>` : unlocked ? `<span class="badge mono unlocked">${t('进行中')}</span>` : '<span class="badge mono">🔒</span>'}</div>
-          <p>${c.description}</p>
-          <div class="career-meta mono">${planes[c.plane].name} · ${papers.find(p => p.id === c.paper)!.name} ${c.gsm}g${c.grade ? ` · ${paperGrade(c.grade).name}` : ''} · ${c.event === 'accuracy' ? t('靶线 {targetLine} m', {targetLine: c.targetLine ?? '—'}) : c.event === 'distance' ? t('距离赛') : t('滞空赛')}${c.wind !== 0 ? ` · ${t('逆风 {wind} m/s', {wind: c.wind})}` : ''}${c.crosswind !== 0 ? ` · ${t('侧风 {crosswind} m/s', {crosswind: c.crosswind})}` : ''} · ${t('目标 {target}', {target: targetText})}</div>
+          <div class="career-head"><span class="mono career-no">${String(idx + 1).padStart(2, '0')}</span><strong>${t(c.title)}</strong>${done ? `<span class="badge mono">✓ ${t('已完成')}</span>` : unlocked ? `<span class="badge mono unlocked">${t('进行中')}</span>` : '<span class="badge mono">🔒</span>'}</div>
+          <p>${t(c.description)}</p>
+          <div class="career-meta mono">${t(planes[c.plane].name)} · ${t(papers.find(p => p.id === c.paper)!.name)} ${c.gsm}g${c.grade ? ` · ${t(paperGrade(c.grade).name)}` : ''} · ${c.event === 'accuracy' ? t('靶线 {targetLine} m', {targetLine: c.targetLine ?? '—'}) : c.event === 'distance' ? t('距离赛') : t('滞空赛')}${c.wind !== 0 ? ` · ${t('逆风 {wind} m/s', {wind: c.wind})}` : ''}${c.crosswind !== 0 ? ` · ${t('侧风 {crosswind} m/s', {crosswind: c.crosswind})}` : ''} · ${t('目标 {target}', {target: targetText})}</div>
           ${done ? `<div class="career-best mono">${t('生涯最佳 {score}{unit}', {score: done.score.toFixed(2), unit})}</div>` : ''}
           ${unlocked && !done ? `<button class="primary" data-career-play="${c.id}">${t('开始挑战 →')}</button>` : done ? `<button data-career-play="${c.id}">${t('再试一次')}</button>` : ''}
         </div>`;
@@ -619,19 +679,16 @@ function render() {
         (el.onclick = () => {
           const challenge = careerChallengeById(el.dataset.careerPlay ?? '');
           if (!challenge || !isChallengeUnlocked(careerState, challenge.id)) return;
-          careerActive = challenge;
-          flightMode = 'free';
           paper = Math.max(0, papers.findIndex(p => p.id === challenge.paper));
           gsm = challenge.gsm;
           grade = challenge.grade ?? 'copy';
           plane = challenge.plane;
           angle = challenge.angle ?? planes[challenge.plane].recommendation.angle;
           speed = challenge.speed ?? planes[challenge.plane].recommendation.speed;
-          careerEvaluated = false;
-          flight = null;
-          previousFlight = null;
-          flightDesign = null;
+          // gotoStage 统一清掉上一会话;会话标志在进入飞行阶段之后设置。
           gotoStage('flight');
+          careerActive = challenge;
+          careerEvaluated = false;
           render();
         }),
     );
@@ -642,7 +699,7 @@ function render() {
     const sheet = papers[paper];
     const program = designToSteps(design);
     shell(
-      `<section><div class="section-head"><div><p class="eyebrow">02 / ${t('自由设计台')} · ${paperGrade(grade).name}</p><h2>${escapeHtml(design.name)}</h2><p>${t('{count} 道折痕', {count: design.creases.length})} · ${sheet.name} ${gsm} gsm · ${t('在画布上点两点定一道折痕')}${designError ? `<span class="invalid-score"> · ${escapeHtml(designError)}</span>` : ''}</p></div><div class="fold-head-tools"><button type="button" id="design-kind" class="${designKind === 'mountain' ? 'selected' : ''}">${designKind === 'valley' ? t('谷折') : t('山折')}</button><button type="button" id="design-layer" class="${designLayer === 'top' ? 'selected' : ''}">${designLayer === 'all' ? t('全部纸层') : t('仅顶层')}</button><button type="button" id="design-open" class="${designOpen ? 'selected' : ''}" aria-pressed="${designOpen}">${t('折后展翼：{state}', {state: designOpen ? t('开') : t('关')})}</button><button type="button" id="design-snap" class="${snapEnabled ? 'selected' : ''}" aria-pressed="${snapEnabled}">${t('折痕吸附：{state}', {state: snapEnabled ? t('开') : t('关')})}</button><button type="button" id="design-guide-h">${t('水平引导')}</button><button type="button" id="design-guide-v">${t('垂直引导')}</button><button type="button" id="design-guide-center">${t('中线引导')}</button><button type="button" id="design-hangar">${t('个人机库')}</button></div></div><div class="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="${t('自由设计台')}"></canvas></div><p class="ghost-note">${t('第一点为折痕起点，第二点为终点；山折将标记侧向背面折。引擎无法表达的折序会被明确拒绝，不会被静默近似。')}</p><div class="actions"><button id="design-undo" ${design.creases.length ? '' : 'disabled'}>${t('撤销上一道')}</button><button id="design-clear" ${design.creases.length ? '' : 'disabled'}>${t('清空重折')}</button><button id="design-save">${t('保存到本地')}</button><button id="design-load">${t('载入本地')}</button><button id="design-share">${t('复制设计链接')}</button><button id="design-back">${t('← 换纸重选')}</button><span class="spacer"></span><button class="primary" id="design-fly" ${design.creases.length ? '' : 'disabled'}>${t('试飞这架 →')}</button></div></section>${hangarOpen ? hangarPanelHtml() : ''}`,
+      `<section><div class="section-head"><div><p class="eyebrow">02 / ${t('自由设计台')} · ${t(paperGrade(grade).name)}</p><h2>${escapeHtml(design.name)}</h2><p>${t('{count} 道折痕', {count: design.creases.length})} · ${t(sheet.name)} ${gsm} gsm · ${t('在画布上点两点定一道折痕')}${designError ? `<span class="invalid-score"> · ${escapeHtml(designError)}</span>` : ''}</p></div><div class="fold-head-tools"><button type="button" id="design-kind" class="${designKind === 'mountain' ? 'selected' : ''}">${designKind === 'valley' ? t('谷折') : t('山折')}</button><button type="button" id="design-layer" class="${designLayer === 'top' ? 'selected' : ''}">${designLayer === 'all' ? t('全部纸层') : t('仅顶层')}</button><button type="button" id="design-open" class="${designOpen ? 'selected' : ''}" aria-pressed="${designOpen}">${t('折后展翼：{state}', {state: designOpen ? t('开') : t('关')})}</button><button type="button" id="design-snap" class="${snapEnabled ? 'selected' : ''}" aria-pressed="${snapEnabled}">${t('折痕吸附：{state}', {state: snapEnabled ? t('开') : t('关')})}</button><button type="button" id="design-guide-h">${t('水平引导')}</button><button type="button" id="design-guide-v">${t('垂直引导')}</button><button type="button" id="design-guide-center">${t('中线引导')}</button><button type="button" id="design-hangar">${t('个人机库')}</button></div></div><div class="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="${t('自由设计台')}"></canvas></div><p class="ghost-note">${t('第一点为折痕起点，第二点为终点；山折将标记侧向背面折。引擎无法表达的折序会被明确拒绝，不会被静默近似。')}</p><div class="actions"><button id="design-undo" ${design.creases.length ? '' : 'disabled'}>${t('撤销上一道')}</button><button id="design-clear" ${design.creases.length ? '' : 'disabled'}>${t('清空重折')}</button><button id="design-save">${t('保存到本地')}</button><button id="design-load">${t('载入本地')}</button><button id="design-share">${t('复制设计链接')}</button><button id="design-back">${t('← 换纸重选')}</button><span class="spacer"></span><button class="primary" id="design-fly" ${design.creases.length ? '' : 'disabled'}>${t('试飞这架 →')}</button></div></section>${hangarOpen ? hangarPanelHtml() : ''}`,
     );
     drawDesignCanvas();
 
@@ -650,7 +707,7 @@ function render() {
       if (!design) return;
       try {
         const drawn = validateDrawCrease(a, b, sheet);
-        if (!drawn.ok) throw new Error(drawn.reason);
+        if (!drawn.ok) throw new Error(t(drawn.reason));
         const crease = validateCrease({
           a: [a.x / sheet.width, a.y / sheet.height],
           b: [b.x / sheet.width, b.y / sheet.height],
@@ -665,7 +722,7 @@ function render() {
         designSnap = null;
         sound.fold();
       } catch (error) {
-        designError = error instanceof Error ? error.message : t('该折痕无法折叠');
+        designError = error instanceof Error ? t(error.message) : t('该折痕无法折叠');
       }
       render();
     };
@@ -771,7 +828,10 @@ function render() {
     };
     document.querySelector<HTMLButtonElement>('#design-hangar')!.onclick = () => {
       hangarOpen = !hangarOpen;
-      hangarMessage = '';
+      if (hangarOpen) {
+        ensureHangar();
+        if (!hangarCorrupt) hangarMessage = '';
+      }
       render();
       if (hangarOpen) document.querySelector<HTMLButtonElement>('#hangar-save')?.focus();
     };
@@ -785,17 +845,14 @@ function render() {
       const state = replay(sheet, program.length, program);
       const check = checkFlightReady(state, sheet, program, extract(state, gsm), gsm);
       if (check.level === 'block') {
-        designError = t('无法试飞:{issues}', {issues: check.issues.map(i => i.message).join('；')});
+        designError = t('无法试飞:{issues}', {issues: check.issues.map(i => t(i.message)).join('；')});
         render();
         return;
       }
-      if (check.level === 'caution') designError = t('试飞提示:{issues}', {issues: check.issues.map(i => i.message).join('；')});
-      flightDesign = design;
-      flightMode = 'free';
-      trim = {...DEFAULT_TRIM};
-      flight = null;
-      previousFlight = null;
+      if (check.level === 'caution') designError = t('试飞提示:{issues}', {issues: check.issues.map(i => t(i.message)).join('；')});
       gotoStage('flight');
+      flightDesign = design;
+      trim = {...DEFAULT_TRIM};
       render();
     };
     bindHangarHandlers();
@@ -821,7 +878,7 @@ function render() {
 
     shell(
       `<section class="play-panel fold-panel">
-        <div class="section-head"><div><p class="eyebrow">${currentPlane().name}</p><h2>${step === n ? t('折好了，准备试飞') : `${t('第 {step} 步', {step: step + 1})} · ${current.title}${subBadge}`}</h2><p>${step === n ? t('轻轻压平折痕，让机翼保持对称；画布已标出重心 CG、气动焦点 AC 与龙骨剖面。') : current.description}</p></div>
+        <div class="section-head"><div><p class="eyebrow">${t(currentPlane().name)}</p><h2>${step === n ? t('折好了，准备试飞') : `${t('第 {step} 步', {step: step + 1})} · ${tMeta(current.i18n?.title, current.title)}${subBadge}`}</h2><p>${step === n ? t('轻轻压平折痕，让机翼保持对称；画布已标出重心 CG、气动焦点 AC 与龙骨剖面。') : tMeta(current.i18n?.description, current.description)}</p></div>
         <div class="fold-head-tools"><button type="button" id="fold-workshop" ${animating ? 'disabled' : ''}>${t('返回工坊')}</button><button type="button" id="toggle-fold-mode" class="${manualFoldMode ? 'selected' : ''}" aria-pressed="${manualFoldMode}" ${animating ? 'disabled' : ''}>${manualFoldMode ? t('手动折纸') : t('自动教学')}</button><button type="button" id="toggle-cp" class="${foldViewMode === 'cp' ? 'selected' : ''}" aria-pressed="${foldViewMode === 'cp'}" ${animating ? 'disabled' : ''}>${foldViewMode === 'cp' ? t('返回折叠态') : t('折痕图 CP')}</button><span class="step-count mono">${t('{step} / {total} 步', {step, total: n})}</span></div></div>
         <div class="canvas-wrap fold-canvas"><canvas id="fold" class="${manualFoldMode && foldViewMode === 'folded' && step < n ? 'interactive-fold' : ''}" width="960" height="600" aria-label="${t('折纸工作台')}"></canvas></div>
         ${canPreview ? `<div class="fold-preview">
@@ -926,8 +983,7 @@ function render() {
               foldHint = false;
               dragStatus = 'idle';
               dragProgress = 0;
-              animating = false;
-              render();
+              completeFoldAnimation();
             }
           };
           animation = requestAnimationFrame(snapTick);
@@ -1075,12 +1131,12 @@ function render() {
         const r2 = s.throws.find(t => t.round === 2);
         const r3 = s.throws.find(t => t.round === 3);
         const rankText = s.bestScore === null ? '—' : s.tied ? `T${s.rank}` : `#${s.rank}`;
-        return `<tr class="${s.rank === 1 && s.bestScore !== null ? 'leader' : ''}"><td class="mono">${rankText}</td><td>${escapeHtml(s.player.name)}</td><td>${planes[s.player.plane].name}</td><td class="mono">${fmtRound(r1)}</td><td class="mono">${fmtRound(r2)}</td><td class="mono">${fmtRound(r3)}</td><td class="mono"><b>${s.bestScore !== null ? `${s.bestScore.toFixed(2)} ${unit}` : t('无有效成绩')}</b></td></tr>`;
+        return `<tr class="${s.rank === 1 && s.bestScore !== null ? 'leader' : ''}"><td class="mono">${rankText}</td><td>${escapeHtml(s.player.name)}</td><td>${t(planes[s.player.plane].name)}</td><td class="mono">${fmtRound(r1)}</td><td class="mono">${fmtRound(r2)}</td><td class="mono">${fmtRound(r3)}</td><td class="mono"><b>${s.bestScore !== null ? `${s.bestScore.toFixed(2)} ${unit}` : t('无有效成绩')}</b></td></tr>`;
       })
       .join('');
 
     shell(
-      `<section><div class="section-head"><div><p class="eyebrow">03 / ${t('比赛结算')} · ${eventLabel}</p><h2>${t('正式比赛排行榜')}</h2><p>${matchPaper.name} · ${activeMatch.gsm} gsm · ${paperGrade(activeMatch.grade ?? 'copy').name} · ${t('风场种子 #{seed} · 物理模型 v{version}', {seed: activeMatch.seed, version: activeMatch.modelVersion})}</p></div><div class="flight-head-tools"><button id="comp-rematch" class="primary">${t('再来一场 →')}</button><button id="comp-back-free">${t('返回自由实验')}</button></div></div><div class="champion-banner"><div><h3>${champTitle}</h3><p>${t('每轮锁定风场：{winds}', {winds: activeMatch.roundWinds.map((w, i) => `R${i + 1} ${formatSigned(w.head)}/${formatSigned(w.cross)}m/s`).join(' · ')})}</p></div>${compNewPb ? `<span class="pb-tag mono">★ ${t('刷新正式赛个人最佳！')}</span>` : pb ? `<span class="pb-tag mono">${t('正式赛个人最佳 {score} {unit} ({name})', {score: pb.score.toFixed(2), unit, name: escapeHtml(pb.playerName)})}</span>` : ''}</div><div class="canvas-wrap"><canvas id="comp-compare" width="960" height="600" aria-label="${t('选手最佳轨迹对比')}"></canvas></div><div class="comp-board"><h3>${t('三回合详细成绩')}</h3><table class="standings-table"><thead><tr><th>${t('排名')}</th><th>${t('选手')}</th><th>${t('机型')}</th><th>${t('第 {round} 投', {round: 1})}</th><th>${t('第 {round} 投', {round: 2})}</th><th>${t('第 {round} 投', {round: 3})}</th><th>${t('最佳有效成绩')}</th></tr></thead><tbody>${rowsHtml}</tbody></table></div><div class="actions"><button id="comp-reconfig">${t('重新配置赛制与选手')}</button><button id="comp-go-workshop">${t('返回折纸工坊')}</button><span class="spacer"></span><button class="primary" id="comp-rematch-bottom">${t('原班人马再来一场 →')}</button></div></section>`,
+      `<section><div class="section-head"><div><p class="eyebrow">03 / ${t('比赛结算')} · ${eventLabel}</p><h2>${t('正式比赛排行榜')}</h2><p>${t(matchPaper.name)} · ${activeMatch.gsm} gsm · ${t(paperGrade(activeMatch.grade ?? 'copy').name)} · ${t('风场种子 #{seed} · 物理模型 v{version}', {seed: activeMatch.seed, version: activeMatch.modelVersion})}</p></div><div class="flight-head-tools"><button id="comp-rematch" class="primary">${t('再来一场 →')}</button><button id="comp-back-free">${t('返回自由实验')}</button></div></div><div class="champion-banner"><div><h3>${champTitle}</h3><p>${t('每轮锁定风场：{winds}', {winds: activeMatch.roundWinds.map((w, i) => `R${i + 1} ${formatSigned(w.head)}/${formatSigned(w.cross)}m/s`).join(' · ')})}</p></div>${compNewPb ? `<span class="pb-tag mono">★ ${t('刷新正式赛个人最佳！')}</span>` : pb ? `<span class="pb-tag mono">${t('正式赛个人最佳 {score} {unit} ({name})', {score: pb.score.toFixed(2), unit, name: escapeHtml(pb.playerName)})}</span>` : ''}</div><div class="canvas-wrap"><canvas id="comp-compare" width="960" height="600" aria-label="${t('选手最佳轨迹对比')}"></canvas></div><div class="comp-board"><h3>${t('三回合详细成绩')}</h3><table class="standings-table"><thead><tr><th>${t('排名')}</th><th>${t('选手')}</th><th>${t('机型')}</th><th>${t('第 {round} 投', {round: 1})}</th><th>${t('第 {round} 投', {round: 2})}</th><th>${t('第 {round} 投', {round: 3})}</th><th>${t('最佳有效成绩')}</th></tr></thead><tbody>${rowsHtml}</tbody></table></div><div class="actions"><button id="comp-reconfig">${t('重新配置赛制与选手')}</button><button id="comp-go-workshop">${t('返回折纸工坊')}</button><span class="spacer"></span><button class="primary" id="comp-rematch-bottom">${t('原班人马再来一场 →')}</button></div></section>`,
     );
 
     const compareCanvas = document.querySelector<HTMLCanvasElement>('#comp-compare')!;
@@ -1095,7 +1151,7 @@ function render() {
         f = simulate(a, s.bestThrow.launch, simOptions(activeMatch!.grade ?? 'copy', activeMatch!.gsm, 1));
       }
       entries.push({
-        label: `#${s.rank} ${s.player.name} (${planes[s.player.plane].name})`, /* canvas-text:fillText 按文本渲染,不转义 */
+        label: `#${s.rank} ${s.player.name} (${t(planes[s.player.plane].name)})`, /* canvas-text:fillText 按文本渲染,不转义 */
         flight: f,
         scoreText: `${s.bestScore.toFixed(2)} ${unit}`,
       });
@@ -1103,48 +1159,36 @@ function render() {
     renderComparisonCanvas(compareCanvas, entries);
 
     const startRematch = () => {
+      const previous = activeMatch!;
       compSeed = (compSeed * 1664525 + 1013904223) >>> 0;
+      gotoStage('flight');
       activeMatch = createCompetitionMatch({
-        event: activeMatch!.event,
-        paper: activeMatch!.paper,
-        gsm: activeMatch!.gsm,
-        grade: activeMatch!.grade,
+        event: previous.event,
+        paper: previous.paper,
+        gsm: previous.gsm,
+        grade: previous.grade,
         seed: compSeed,
-        players: activeMatch!.players,
+        players: previous.players,
       });
-      compLastRecord = null;
-      compThrowRecorded = false;
-      compThrowFlights = new Map();
-      compNewPb = false;
-      flight = null;
       flightMode = 'competition';
+      compNewPb = false;
       const firstPlane = planes[activeMatch.players[0].plane];
       angle = firstPlane.recommendation.angle;
       speed = firstPlane.recommendation.speed;
-      gotoStage('flight');
       render();
     };
     document.querySelector<HTMLButtonElement>('#comp-rematch')!.onclick = startRematch;
     document.querySelector<HTMLButtonElement>('#comp-rematch-bottom')!.onclick = startRematch;
     document.querySelector<HTMLButtonElement>('#comp-reconfig')!.onclick = () => {
-      activeMatch = null;
-      compLastRecord = null;
-      compThrowRecorded = false;
-      flight = null;
-      flightMode = 'competition';
       gotoStage('flight');
+      flightMode = 'competition';
       render();
     };
     document.querySelector<HTMLButtonElement>('#comp-back-free')!.onclick = () => {
-      flightMode = 'free';
-      activeMatch = null;
-      flight = null;
       gotoStage('flight');
       render();
     };
     document.querySelector<HTMLButtonElement>('#comp-go-workshop')!.onclick = () => {
-      activeMatch = null;
-      flight = null;
       gotoStage('paper');
       render();
     };
@@ -1209,12 +1253,11 @@ function render() {
       .join('');
 
     shell(
-      `<section><div class="section-head"><div><p class="eyebrow">02 / ${t('飞行赛场')} · ${t('正式比赛')}</p><h2>${t('配置本地飞行锦标赛')}</h2><p>${t('同场比赛锁定纸张、克重、材质与确定性风场种子；每人 3 投取最佳有效成绩，隐藏落地预演。')}</p></div><div class="flight-head-tools"><button id="change">${t('返回折纸工坊')}</button></div></div><div class="mode-switch"><button type="button" id="mode-free">${t('自由实验模式')}</button><button type="button" id="mode-comp" class="selected" aria-pressed="true">${t('正式比赛模式')}</button></div><div class="comp-setup"><div class="comp-row"><span>${t('比赛项目：')}</span><button type="button" id="comp-ev-distance" class="${compEvent === 'distance' ? 'selected' : ''}">${t('距离赛（3 投最佳水平距离）')}</button><button type="button" id="comp-ev-duration" class="${compEvent === 'duration' ? 'selected' : ''}">${t('滞空赛（3 投最佳滞空时间）')}</button><button type="button" id="comp-ev-accuracy" class="${compEvent === 'accuracy' ? 'selected' : ''}">${t('精准赛（3 投最佳落靶偏差）')}</button></div><div class="comp-row"><span>${t('参赛人数：')}</span>${([1, 2, 3, 4] as const).map(n => `<button type="button" data-comp-count="${n}" class="${compPlayerCount === n ? 'selected' : ''}">${n === 1 ? t('单人挑战') : t('{count} 人轮流赛', {count: n})}</button>`).join('')}</div><div class="comp-row"><span>${t('本场锁定环境：')}</span><span class="mono">${papers[paper].name} · ${gsm} gsm · ${paperGrade(grade).name} · ${compEvent === 'accuracy' ? `${t('靶线 {target} m', {target: accuracyTargetFromSeed(compSeed).toFixed(1)})} · ` : ''}${t('风场种子 #{seed}（{winds} m/s）', {seed: compSeed, winds: previewWinds.map((w, i) => `R${i + 1}:${w.head >= 0 ? '+' : ''}${w.head.toFixed(1)}±${w.cross.toFixed(1)}`).join(' / ')})}</span><button type="button" id="comp-reroll-seed">${t('换一组风场')}</button></div><div class="comp-row"><span>${t('同场锁定材质：')}</span>${grades.map(g => `<button type="button" data-comp-grade="${g.id}" class="${grade === g.id ? 'selected' : ''}">${g.name}</button>`).join('')}</div><div class="comp-row"><span>${t('正式赛个人最佳：')}</span><span class="mono">${t('距离 {value}', {value: pbDist ? `${pbDist.score.toFixed(1)} m (${escapeHtml(pbDist.playerName)})` : t('暂无')})} · ${t('滞空 {value}', {value: pbDur ? `${pbDur.score.toFixed(1)} s (${escapeHtml(pbDur.playerName)})` : t('暂无')})} · ${t('精准 {value}', {value: pbAcc ? t('距靶 {value}', {value: `${pbAcc.score.toFixed(2)} m (${escapeHtml(pbAcc.playerName)})`}) : t('暂无')})}</span></div><div class="comp-players">${playersHtml}</div><div class="actions"><span>${t('开赛后将锁定机型与风场环境')}</span><button class="primary" id="comp-start">${t('开始正式比赛 →')}</button></div></div></section>`,
+      `<section><div class="section-head"><div><p class="eyebrow">02 / ${t('飞行赛场')} · ${t('正式比赛')}</p><h2>${t('配置本地飞行锦标赛')}</h2><p>${t('同场比赛锁定纸张、克重、材质与确定性风场种子；每人 3 投取最佳有效成绩，隐藏落地预演。')}</p></div><div class="flight-head-tools"><button id="change">${t('返回折纸工坊')}</button></div></div><div class="mode-switch"><button type="button" id="mode-free">${t('自由实验模式')}</button><button type="button" id="mode-comp" class="selected" aria-pressed="true">${t('正式比赛模式')}</button></div><div class="comp-setup"><div class="comp-row"><span>${t('比赛项目：')}</span><button type="button" id="comp-ev-distance" class="${compEvent === 'distance' ? 'selected' : ''}">${t('距离赛（3 投最佳水平距离）')}</button><button type="button" id="comp-ev-duration" class="${compEvent === 'duration' ? 'selected' : ''}">${t('滞空赛（3 投最佳滞空时间）')}</button><button type="button" id="comp-ev-accuracy" class="${compEvent === 'accuracy' ? 'selected' : ''}">${t('精准赛（3 投最佳落靶偏差）')}</button></div><div class="comp-row"><span>${t('参赛人数：')}</span>${([1, 2, 3, 4] as const).map(n => `<button type="button" data-comp-count="${n}" class="${compPlayerCount === n ? 'selected' : ''}">${n === 1 ? t('单人挑战') : t('{count} 人轮流赛', {count: n})}</button>`).join('')}</div><div class="comp-row"><span>${t('本场锁定环境：')}</span><span class="mono">${t(papers[paper].name)} · ${gsm} gsm · ${t(paperGrade(grade).name)} · ${compEvent === 'accuracy' ? `${t('靶线 {target} m', {target: accuracyTargetFromSeed(compSeed).toFixed(1)})} · ` : ''}${t('风场种子 #{seed}（{winds} m/s）', {seed: compSeed, winds: previewWinds.map((w, i) => `R${i + 1}:${w.head >= 0 ? '+' : ''}${w.head.toFixed(1)}±${w.cross.toFixed(1)}`).join(' / ')})}</span><button type="button" id="comp-reroll-seed">${t('换一组风场')}</button></div><div class="comp-row"><span>${t('同场锁定材质：')}</span>${grades.map(g => `<button type="button" data-comp-grade="${g.id}" class="${grade === g.id ? 'selected' : ''}">${t(g.name)}</button>`).join('')}</div><div class="comp-row"><span>${t('正式赛个人最佳：')}</span><span class="mono">${t('距离 {value}', {value: pbDist ? `${pbDist.score.toFixed(1)} m (${escapeHtml(pbDist.playerName)})` : t('暂无')})} · ${t('滞空 {value}', {value: pbDur ? `${pbDur.score.toFixed(1)} s (${escapeHtml(pbDur.playerName)})` : t('暂无')})} · ${t('精准 {value}', {value: pbAcc ? t('距靶 {value}', {value: `${pbAcc.score.toFixed(2)} m (${escapeHtml(pbAcc.playerName)})`}) : t('暂无')})}</span></div><div class="comp-players">${playersHtml}</div><div class="actions"><span>${t('开赛后将锁定机型与风场环境')}</span><button class="primary" id="comp-start">${t('开始正式比赛 →')}</button></div></div></section>`,
     );
 
     document.querySelector<HTMLButtonElement>('#mode-free')!.onclick = () => {
-      flightMode = 'free';
-      flight = null;
+      clearFlightSession();
       render();
     };
     document.querySelector<HTMLButtonElement>('#change')!.onclick = () => {
@@ -1268,6 +1311,7 @@ function render() {
         }),
     );
     document.querySelector<HTMLButtonElement>('#comp-start')!.onclick = () => {
+      clearFlightSession();
       activeMatch = createCompetitionMatch({
         event: compEvent,
         paper: papers[paper].id,
@@ -1280,11 +1324,8 @@ function render() {
           plane: p.plane,
         })),
       });
-      compLastRecord = null;
-      compThrowRecorded = false;
-      compThrowFlights = new Map();
+      flightMode = 'competition';
       compNewPb = false;
-      flight = null;
       const firstPlane = planes[activeMatch.players[0].plane];
       angle = firstPlane.recommendation.angle;
       speed = firstPlane.recommendation.speed;
@@ -1306,9 +1347,11 @@ function render() {
     : planes[activePlaneId];
   // Phase 04:手折误差以折痕偏移进入真实几何;调校以翼面投影进入气动
   const usesWorkshopFolds = !isOfficialActive && !career && !designProgram;
+  const foldQualityForCache = usesWorkshopFolds ? sharedFoldQuality ?? snapshotQuality(activePlaneDef.steps, foldHistory.cursor) : 1;
   const computeKey = JSON.stringify([
     activeSheet.id, activeGsm, activeGrade, activePlaneId, flightDesign,
     usesWorkshopFolds, creaseAdjustments, trim, isOfficialActive, career?.id,
+    foldQualityForCache, sharedFoldQuality, FOLD_ENGINE_VERSION, FLIGHT_MODEL_VERSION,
   ]);
   let heavy = renderComputeCache.get(computeKey);
   if (!heavy) {
@@ -1316,7 +1359,6 @@ function render() {
     const foldState = replay(activeSheet, adjustedSteps.length, adjustedSteps);
     const baseAero = extract(foldState, activeGsm);
     const aero = isOfficialActive || career ? baseAero : trimAero(baseAero, trim);
-    const foldQuality = usesWorkshopFolds ? sharedFoldQuality ?? snapshotQuality(activePlaneDef.steps, foldHistory.cursor) : 1;
     const stackInfo = foldStackStats(activeSheet, adjustedSteps, adjustedSteps.length);
     heavy = {
       foldState, baseAero, aero,
@@ -1324,8 +1366,8 @@ function render() {
       wingSides: wingSideAnalysis(foldState),
       stackInfo,
       structural: structuralStiffness(materialProfile(activeGrade, activeGsm), stackInfo.maxStackLayers),
-      foldQuality,
-      options: simOptions(activeGrade, activeGsm, foldQuality),
+      foldQuality: foldQualityForCache,
+      options: simOptions(activeGrade, activeGsm, foldQualityForCache),
     };
     renderComputeCache.set(computeKey, heavy);
     if (renderComputeCache.size > 16) renderComputeCache.delete(renderComputeCache.keys().next().value!);
@@ -1336,6 +1378,38 @@ function render() {
   const lockedLaunch = career?.angle !== undefined || career?.speed !== undefined;
   let preview = simulate(aero, {angle: launchConfig.angle, speed: launchConfig.speed, wind: launchConfig.wind, crosswind: launchConfig.crosswind}, options);
   const analysis = analyzeFlight(flight ?? preview, aero, launchConfig, previousFlight);
+  const officialResultNote = !isOfficialActive
+    ? ''
+    : compLastRecord
+    ? compLastRecord.valid
+      ? t('本投有效成绩：{score} {unit}{note}', {score: compLastRecord.score!.toFixed(2), unit: activeMatch!.event === 'duration' ? 's' : 'm', note: activeMatch!.event === 'accuracy' ? t('（距靶）') : ''})
+      : t('本投无效：{reason}', {reason: t(String(compLastRecord.invalidReason))})
+    : activeMatch!.event === 'accuracy'
+      ? t('将落点投到朱红靶线（{target} m）附近，越近越好', {target: activeMatch!.accuracyTarget?.toFixed(1) ?? '?'})
+      : t('请拖动蓄力或调整角度与力度后投掷');
+  flightViewContext = {
+    mode: isOfficialActive ? 'official' : career ? 'career' : 'free',
+    challenge: activeChallenge,
+    statusDetail: isOfficialActive
+      ? activeTurn ? t('第 {round}/{total} 轮', {round: activeTurn.round, total: activeMatch!.rounds}) : t('全部 {rounds} 轮完成', {rounds: activeMatch!.rounds})
+      : designProgram ? t('自由设计 · {name}', {name: escapeHtml(flightDesign!.name)}) : t('个人最佳 {best}', {best: bestLabel()}),
+    noteText: isOfficialActive ? officialResultNote : career ? careerResultNote || t('落地后结算挑战') : '',
+    locks: {
+      angle: !isOfficialActive && career?.angle !== undefined,
+      speed: !isOfficialActive && career?.speed !== undefined,
+      wind: isOfficialActive || !!career,
+      crosswind: !!career,
+    },
+    showShare: !isOfficialActive && !designProgram && !career,
+    competitionRecorded: compThrowRecorded,
+  };
+  const flightViewState = flightView({
+    ...flightViewContext,
+    flight,
+    frame: flight ? playback(flight, currentElapsed(flight)) : null,
+    paused: flightPaused,
+    slowMotion: playbackRate < 1,
+  });
   const sharedMessage =
     !isOfficialActive && sharedResult
       ? t('分享的成绩：{distance} m · {duration} s · 最高 {height} m。', {distance: sharedResult.distance.toFixed(1), duration: sharedResult.duration.toFixed(1), height: sharedResult.height.toFixed(1)}) + (preview.landed && matchesSharedResult(sharedResult, preview) ? t('当前模型可复现。') : t('当前模型结果不同，可能来自其他版本。'))
@@ -1343,9 +1417,9 @@ function render() {
 
   const compBannerHtml = isOfficialActive
     ? reviewing
-      ? `<div class="comp-banner"><div><strong>${t('上一投结果 · 第 {round} 轮 · {plane}', {round: reviewing.round, plane: escapeHtml(reviewing.plane ? planes[reviewing.plane].name : '')})}</strong><br><span>${reviewing.valid ? t('有效成绩 {score} {unit}', {score: reviewing.score!.toFixed(2), unit: activeMatch!.event === 'duration' ? 's' : 'm'}) : t('无效:{reason}', {reason: String(reviewing.invalidReason)})} · ${t('风场 {wind} / 侧风 {cross} m/s', {wind: formatSigned(reviewing.launch.wind), cross: formatSigned(reviewing.launch.crosswind)})} · ${t('回放与诊断均使用该投掷的配置')}</span></div><button type="button" id="comp-review-next">${activeMatch!.status === 'finished' ? t('查看冠军结算 →') : t('下一位选手 →')}</button></div>`
+      ? `<div class="comp-banner"><div><strong>${t('上一投结果 · 第 {round} 轮 · {plane}', {round: reviewing.round, plane: escapeHtml(reviewing.plane ? t(planes[reviewing.plane].name) : '')})}</strong><br><span>${reviewing.valid ? t('有效成绩 {score} {unit}', {score: reviewing.score!.toFixed(2), unit: activeMatch!.event === 'duration' ? 's' : 'm'}) : t('无效:{reason}', {reason: t(String(reviewing.invalidReason))})} · ${t('风场 {wind} / 侧风 {cross} m/s', {wind: formatSigned(reviewing.launch.wind), cross: formatSigned(reviewing.launch.crosswind)})} · ${t('回放与诊断均使用该投掷的配置')}</span></div><button type="button" id="comp-review-next">${activeMatch!.status === 'finished' ? t('查看冠军结算 →') : t('下一位选手 →')}</button></div>`
       : activeTurn
-      ? `<div class="comp-banner"><div><strong>${t('第 {round} / {total} 轮 · {name}（{plane}）', {round: activeTurn.round, total: activeMatch!.rounds, name: escapeHtml(activeTurn.player.name), plane: activePlaneDef.name})}</strong><br><span>${activeMatch!.event === 'distance' ? t('距离赛') : activeMatch!.event === 'accuracy' ? t('精准赛 · 靶线 {target} m', {target: activeMatch!.accuracyTarget?.toFixed(1) ?? '?'}) : t('滞空赛')} · ${t('锁定环境 {paper} {gsm}g {grade}', {paper: activeSheet.name, gsm: activeGsm, grade: paperGrade(activeGrade).name})} · ${t('本轮风场 {wind} / 侧风 {cross} m/s · 种子 #{seed}', {wind: formatSigned(activeTurn.wind), cross: formatSigned(activeTurn.crosswind), seed: activeMatch!.seed})}</span></div><button type="button" id="comp-abort">${t('中途退赛')}</button></div>`
+      ? `<div class="comp-banner"><div><strong>${t('第 {round} / {total} 轮 · {name}（{plane}）', {round: activeTurn.round, total: activeMatch!.rounds, name: escapeHtml(activeTurn.player.name), plane: t(activePlaneDef.name)})}</strong><br><span>${activeMatch!.event === 'distance' ? t('距离赛') : activeMatch!.event === 'accuracy' ? t('精准赛 · 靶线 {target} m', {target: activeMatch!.accuracyTarget?.toFixed(1) ?? '?'}) : t('滞空赛')} · ${t('锁定环境 {paper} {gsm}g {grade}', {paper: activeSheet.name, gsm: activeGsm, grade: paperGrade(activeGrade).name})} · ${t('本轮风场 {wind} / 侧风 {cross} m/s · 种子 #{seed}', {wind: formatSigned(activeTurn.wind), cross: formatSigned(activeTurn.crosswind), seed: activeMatch!.seed})}</span></div><button type="button" id="comp-abort">${t('中途退赛')}</button></div>`
       : `<div class="comp-banner"><div><strong>${t('全部 {rounds} 轮投掷已完成！', {rounds: activeMatch!.rounds})}</strong><br><span>${t('点击下方「查看冠军结算 →」进入排行榜与轨迹对比')}</span></div><button type="button" id="comp-abort">${t('返回配置')}</button></div>`
     : '';
 
@@ -1353,7 +1427,7 @@ function render() {
     ? `<div class="comp-board"><h3>${t('当前实时排名')}</h3><table class="standings-table"><thead><tr><th>${t('排名')}</th><th>${t('选手')}</th><th>${t('机型')}</th><th>${t('已投')}</th><th>${t('最佳有效成绩')}</th></tr></thead><tbody>${computeStandings(activeMatch!)
         .map(
           s =>
-            `<tr class="${s.rank === 1 && s.bestScore !== null ? 'leader' : ''}"><td class="mono">${s.bestScore === null ? '—' : s.tied ? `T${s.rank}` : `#${s.rank}`}</td><td>${escapeHtml(s.player.name)}</td><td>${planes[s.player.plane].name}</td><td class="mono">${s.throws.length} / ${activeMatch!.rounds}</td><td class="mono">${s.bestScore !== null ? `${s.bestScore.toFixed(2)} ${activeMatch!.event === 'duration' ? 's' : 'm'}` : '—'}</td></tr>`,
+            `<tr class="${s.rank === 1 && s.bestScore !== null ? 'leader' : ''}"><td class="mono">${s.bestScore === null ? '—' : s.tied ? `T${s.rank}` : `#${s.rank}`}</td><td>${escapeHtml(s.player.name)}</td><td>${t(planes[s.player.plane].name)}</td><td class="mono">${s.throws.length} / ${activeMatch!.rounds}</td><td class="mono">${s.bestScore !== null ? `${s.bestScore.toFixed(2)} ${activeMatch!.event === 'duration' ? 's' : 'm'}` : '—'}</td></tr>`,
         )
         .join('')}</tbody></table></div>`
     : '';
@@ -1361,38 +1435,39 @@ function render() {
   const nextTurnActionHtml =
     isOfficialActive && compThrowRecorded && activeMatch
       ? `<button class="primary" id="comp-next-turn">${activeMatch.status === 'finished' ? t('查看冠军结算 →') : t('下一位选手 / 下一投 →')}</button>`
-      : `<button class="primary" id="throw">${flight ? (isOfficialActive ? t('飞行中…') : t('再次投掷 →')) : t('投掷纸飞机 →')}</button>`;
+      : `<button class="primary" id="throw"${flightViewState.buttons.throw.disabled ? ' disabled' : ''}>${flightViewState.buttons.throw.label}</button>`;
 
   shell(
     `<section class="play-panel flight-panel">
-      <div class="section-head"><div><p class="eyebrow">${t('试飞场')}${isOfficialActive ? ' · ' + t('正式比赛') : career ? ' · ' + t('生涯挑战') : ''}</p><h2>${isOfficialActive ? (activeTurn ? `${escapeHtml(activeTurn.player.name)} ${t('上场投掷')}` : t('本场比赛投掷结束')) : career ? `${t('生涯挑战')} · ${career.title}` : t('给它一次飞行')}</h2><p>${activeSheet.name} · ${activeGsm} gsm · ${paperGrade(activeGrade).name} · ${escapeHtml(activePlaneDef.name)}</p></div>
+      <div class="section-head"><div><p class="eyebrow">${t('试飞场')}${isOfficialActive ? ' · ' + t('正式比赛') : career ? ' · ' + t('生涯挑战') : ''}</p><h2>${isOfficialActive ? (activeTurn ? `${escapeHtml(activeTurn.player.name)} ${t('上场投掷')}` : t('本场比赛投掷结束')) : career ? `${t('生涯挑战')} · ${t(career.title)}` : t('给它一次飞行')}</h2><p>${t(activeSheet.name)} · ${activeGsm} gsm · ${t(paperGrade(activeGrade).name)} · ${escapeHtml(t(activePlaneDef.name))}</p></div>
       <div class="flight-head-tools"><button type="button" id="toggle-topview" class="${topView ? 'selected' : ''}" aria-pressed="${topView}">${t('俯视：{state}', {state: topView ? t('开') : t('关')})}</button><button type="button" id="toggle-3d" class="${use3D ? 'selected' : ''}" aria-pressed="${use3D}">${t('三维视图：{state}', {state: use3D ? t('开') : t('关')})}</button><button type="button" id="toggle-camera" class="${followCamera ? 'selected' : ''}" aria-pressed="${followCamera}">${t('跟随相机：{state}', {state: followCamera ? t('开') : t('关')})}</button>${isOfficialActive ? '' : designProgram ? `<button id="design-return">${t('返回设计台')}</button>` : `<button id="change">${t('换纸重折')}</button>`}</div></div>
-      ${!isOfficialActive && !designProgram && !career ? `<div class="mode-switch"><button type="button" id="mode-free" class="selected" aria-pressed="true">${t('自由实验模式')}</button><button type="button" id="mode-comp">${t('正式比赛模式（1–4 人）')}</button></div>` : ''}${career ? `<div class="comp-banner"><div><strong>${career.title}</strong><br><span>${career.description} ${t('目标：{goal}', {goal: career.event === 'accuracy' ? t('距靶 ≤ {target} m(靶线 {targetLine} m)', {target: career.target, targetLine: career.targetLine ?? '—'}) : t('{event} ≥ {target}{unit}', {event: career.event === 'distance' ? t('距离') : t('滞空'), target: career.target, unit: career.event === 'duration' ? ' s' : ' m'})})} · ${planes[career.plane].name} · ${career.wind !== 0 ? `${t('逆风 {wind} m/s', {wind: career.wind})} · ` : ''}${career.crosswind !== 0 ? `${t('侧风 {crosswind} m/s', {crosswind: career.crosswind})} · ` : ''}${career.event === 'accuracy' && career.angle === undefined ? t('角度与力度由你调整') : t('投掷 {angle}°/{speed} m/s', {angle: String(career.angle), speed: String(career.speed)})}</span></div></div>` : ''}
+      ${!isOfficialActive && !designProgram && !career ? `<div class="mode-switch"><button type="button" id="mode-free" class="selected" aria-pressed="true">${t('自由实验模式')}</button><button type="button" id="mode-comp">${t('正式比赛模式（1–4 人）')}</button></div>` : ''}${career ? `<div class="comp-banner"><div><strong>${t(career.title)}</strong><br><span>${t(career.description)} ${t('目标：{goal}', {goal: careerGoalLabel(career)})} · ${t(planes[career.plane].name)} · ${career.wind !== 0 ? `${t('逆风 {wind} m/s', {wind: career.wind})} · ` : ''}${career.crosswind !== 0 ? `${t('侧风 {crosswind} m/s', {crosswind: career.crosswind})} · ` : ''}${career.event === 'accuracy' && career.angle === undefined ? t('角度与力度由你调整') : t('投掷 {angle}°/{speed} m/s', {angle: String(career.angle), speed: String(career.speed)})}</span></div></div>` : ''}
       ${compBannerHtml}${!isOfficialActive && legacyMessage ? `<p class="legacy-share" role="status">${legacyMessage}</p>` : ''}${sharedMessage ? `<p class="shared-result">${sharedMessage}</p>` : ''}
       <div class="flight-workbench">
       <div class="flight-scene">
       <div class="canvas-wrap flight-canvas"><canvas id="flight" class="${!flight ? 'interactive-fold' : ''} ${use3D ? 'hidden-canvas' : ''}" width="960" height="600" aria-label="${t('飞行轨迹与试飞场')}"></canvas><canvas id="flight3d" class="${use3D ? '' : 'hidden-canvas'}" aria-label="${t('三维飞行视图')}"></canvas><div class="confetti" aria-hidden="true">${Array.from({length: 24}, (_, i) => `<i style="--x:${(i * 41) % 100}%;--delay:${(i % 6) * 0.08}s;--colour:${['var(--paper)', 'var(--mark-red)', 'var(--ink)'][i % 3]}"></i>`).join('')}</div></div>
       <p class="ghost-note">${isOfficialActive ? t('正式比赛已隐藏落地预演虚线：在画布上向后下方拖动蓄力，松手即投掷。') : t('在画布上向后下方拖动蓄力，松手即投掷；也可以在投掷台调好角度和力度，再按投掷。')}</p>
-      <div class="flight-status">${flight ? t('试飞完成') : t('准备起飞 · 拖动蓄力或调整滑块')} <span class="mono">${isOfficialActive ? (activeTurn ? t('第 {round}/{total} 轮', {round: activeTurn.round, total: activeMatch!.rounds}) : t('全部 {rounds} 轮完成', {rounds: activeMatch!.rounds})) : designProgram ? t('自由设计 · {name}', {name: escapeHtml(flightDesign!.name)}) : t('个人最佳 {best}', {best: bestLabel()})}</span></div>
-      <div class="results"><div><small>${t('飞行距离')}</small><strong>${flight ? flight.distance.toFixed(1) : '—'} <em>m</em></strong></div><div><small>${t('滞空时间')}</small><strong>${flight ? flight.duration.toFixed(1) : '—'} <em>s</em></strong></div><div><small>${t('最高高度')}</small><strong>${flight ? flight.height.toFixed(1) : '—'} <em>m</em></strong></div></div>
+      <div class="flight-status">${flightViewState.status} <span class="mono">${flightViewState.statusDetail}</span></div>
+      <div class="results"><div><small>${t('飞行距离')}</small><strong>${flightViewState.results[0]} <em>m</em></strong></div><div><small>${t('滞空时间')}</small><strong>${flightViewState.results[1]} <em>s</em></strong></div><div><small>${t('最高高度')}</small><strong>${flightViewState.results[2]} <em>m</em></strong></div></div>
       <p class="sr-only" id="flight-announcement" role="status"></p>
-      ${!isOfficialActive && !career ? `<div class="challenge"><span>${t('选择挑战')}</span><button id="distance-challenge" class="${challenge === 'distance' ? 'selected' : ''}" aria-pressed="${challenge === 'distance'}">${t('距离赛 · 88.3 m 里程碑 / 98.4 m WR')}</button><button id="duration-challenge" class="${challenge === 'duration' ? 'selected' : ''}" aria-pressed="${challenge === 'duration'}">${t('滞空赛 · 29.2 s 里程碑 / 31.2 s WR')}</button><p id="challenge-result">${flight ? t('挑战结算将在落地后显示') : t('调整投掷，挑战历史里程碑与世界纪录')}</p></div>` : career ? `<p id="challenge-result" class="ghost-note">${t('落地后结算挑战')}</p>` : `<p id="challenge-result" class="ghost-note">${compLastRecord ? (compLastRecord.valid ? t('本投有效成绩：{score} {unit}{note}', {score: compLastRecord.score!.toFixed(2), unit: activeMatch!.event === 'duration' ? 's' : 'm', note: activeMatch!.event === 'accuracy' ? t('（距靶）') : ''}) : t('本投无效：{reason}', {reason: String(compLastRecord.invalidReason)})) : activeMatch!.event === 'accuracy' ? t('将落点投到朱红靶线（{target} m）附近，越近越好', {target: activeMatch!.accuracyTarget?.toFixed(1) ?? '?'}) : t('请拖动蓄力或调整角度与力度后投掷')}</p>`}</div>
+      ${!isOfficialActive && !career ? `<div class="challenge"><span>${t('选择挑战')}</span><button id="distance-challenge" class="${challenge === 'distance' ? 'selected' : ''}" aria-pressed="${challenge === 'distance'}">${t('距离赛 · {milestone} m 里程碑 / {record} m WR', {milestone: challengeRecordLabels('distance').milestoneLabel, record: challengeRecordLabels('distance').worldRecordLabel})}</button><button id="duration-challenge" class="${challenge === 'duration' ? 'selected' : ''}" aria-pressed="${challenge === 'duration'}">${t('滞空赛 · {milestone} s 里程碑 / {record} s WR', {milestone: challengeRecordLabels('duration').milestoneLabel, record: challengeRecordLabels('duration').worldRecordLabel})}</button><p id="challenge-result">${flightViewState.challengeResult}</p></div>` : career ? `<p id="challenge-result" class="ghost-note">${flightViewState.challengeResult}</p>` : `<p id="challenge-result" class="ghost-note">${officialResultNote}</p>`}</div>
       <div class="launch-panel"><h3>${t('投掷台')}</h3>
-      <div class="controls">${slider('angle', t('投掷角度'), 0, 75, angle, '°', career?.angle !== undefined)}${slider('speed', t('投掷力度'), 6, 28, speed, ' m/s', career?.speed !== undefined)}${isOfficialActive || career ? `<label><span>${t('锁定风速')} <b class="mono">${t('{wind} m/s · 侧风 {cross} m/s', {wind: formatSigned(activeWind), cross: formatSigned(activeCross)})}</b></span><input id="wind" type="range" min="-4" max="4" step="0.5" value="${activeWind}" disabled></label>` : `${slider('wind', t('风速（顺风为正）'), -4, 4, wind, ' m/s')}${slider('crosswind', t('侧风（右为正）'), -4, 4, crosswind, ' m/s')}`}</div>
-      ${!isOfficialActive && !career ? `<div class="wind-presets"><span>${t('风场速设：')}</span>${[-3, 0, 3].map(w => `<button type="button" class="wind-preset ${wind === w ? 'selected' : ''}" data-wind="${w}">${w < 0 ? t('逆风 {wind}', {wind: w}) : w === 0 ? t('无风 0') : t('顺风 +{wind}', {wind: w})} m/s</button>`).join('')}</div><div class="recommendation"><p><b>${t('投掷起点：')}</b>${activePlaneDef.recommendation.note}</p><button id="apply-recommendation">${t('采用建议角度与力度')}</button></div>` : ''}
+      <div class="controls">${slider('angle', t('投掷角度'), 0, 75, angle, '°', flightViewState.inputs.angle)}${slider('speed', t('投掷力度'), 6, 28, speed, ' m/s', flightViewState.inputs.speed)}${isOfficialActive || career ? `<label><span>${t('锁定风速')} <b class="mono">${t('{wind} m/s · 侧风 {cross} m/s', {wind: formatSigned(activeWind), cross: formatSigned(activeCross)})}</b></span><input id="wind" type="range" min="-4" max="4" step="0.5" value="${activeWind}" disabled></label>` : `${slider('wind', t('风速（顺风为正）'), -4, 4, wind, ' m/s', flightViewState.inputs.wind)}${slider('crosswind', t('侧风（右为正）'), -4, 4, crosswind, ' m/s', flightViewState.inputs.crosswind)}`}</div>
+      ${!isOfficialActive && !career ? `<div class="wind-presets"><span>${t('风场速设：')}</span>${[-3, 0, 3].map(w => `<button type="button" class="wind-preset ${wind === w ? 'selected' : ''}" data-wind="${w}">${w < 0 ? t('逆风 {wind}', {wind: w}) : w === 0 ? t('无风 0') : t('顺风 +{wind}', {wind: w})} m/s</button>`).join('')}</div><div class="recommendation"><p><b>${t('投掷起点：')}</b>${t(activePlaneDef.recommendation.note)}</p><button id="apply-recommendation">${t('采用建议角度与力度')}</button></div>` : ''}
       <div class="actions">${nextTurnActionHtml}
-      ${!isOfficialActive && !designProgram && !career ? `<button id="share">${t('分享这次配置')}</button>` : ''}${career ? `<button id="career-exit">${t('退出挑战')}</button>` : ''}${flight ? `<button id="pause-flight">${flightPaused ? t('继续飞行') : t('暂停')}</button><button id="slow-replay">${t('慢动作回放 0.4×')}</button>` : ''}</div></div></div>
+      ${!isOfficialActive && !designProgram && !career && flightViewState.showShare ? `<button id="share">${t('分享这次配置')}</button>` : ''}${career ? `<button id="career-exit">${t('退出挑战')}</button>` : ''}${flightViewState.buttons.pause.visible ? `<button id="pause-flight"${flightViewState.buttons.pause.disabled ? ' disabled' : ''}>${flightViewState.buttons.pause.label}</button><button id="slow-replay"${flightViewState.buttons.slow.disabled ? ' disabled' : ''}>${flightViewState.buttons.slow.label}</button>` : ''}</div></div></div>
       ${liveStandingsHtml}${!isOfficialActive && !career ? `<details class="physics" id="trim-panel"><summary>${t('机翼调校')}</summary><div class="controls trim-controls">
-      ${slider('trim-left', t('左上反角'), -TRIM_LIMITS.dihedral, TRIM_LIMITS.dihedral, trim.dihedralLeft, '°')}
-      ${slider('trim-right', t('右上反角'), -TRIM_LIMITS.dihedral, TRIM_LIMITS.dihedral, trim.dihedralRight, '°')}
+      ${slider('trim-left', t('左上反角'), -TRIM_LIMITS.dihedral, TRIM_LIMITS.dihedral, trim.dihedralLeft, '°', flightViewState.inputs['trim-left'])}
+      ${slider('trim-right', t('右上反角'), -TRIM_LIMITS.dihedral, TRIM_LIMITS.dihedral, trim.dihedralRight, '°', flightViewState.inputs['trim-right'])}
       </div></details>` : ''}
       <details class="physics aero-deep-panel" id="aero-deep-panel"><summary>${t('高级分析：受力矢量、极曲线、轨迹诊断与几何参数')}</summary>
       <div class="flight-head-tools" style="margin:10px 0"><button type="button" id="toggle-forces" class="${showForces ? 'selected' : ''}" aria-pressed="${showForces}">${t('受力矢量：{state}', {state: showForces ? t('开') : t('关')})}</button><button type="button" id="toggle-polar" class="${showPolar ? 'selected' : ''}" aria-pressed="${showPolar}">${t('极曲线图：{state}', {state: showPolar ? t('开') : t('关')})}</button></div>
-      <div class="flight-diagnostic" id="flight-diagnostic"><div class="diag-head"><span class="mono diag-regime">${analysis.regimeLabel}</span>${analysis.comparison ? `<span class="mono diag-compare">${analysis.comparison.summary}</span>` : ''}</div><p id="diag-verdict">${analysis.verdict}</p></div>
+      <div class="flight-diagnostic" id="flight-diagnostic"><div class="diag-head"><span class="mono diag-regime">${t(analysis.regimeLabel)}</span>${analysis.comparison ? `<span class="mono diag-compare">${tWith(analysis.comparison.summaryKey, analysis.comparison.summary, analysis.comparison.summaryVars)}</span>` : ''}</div><p id="diag-verdict">${tWith(analysis.verdictKey, analysis.verdict, analysis.verdictVars)}</p></div>
       <div id="aero-deep-content"></div>
-      <div class="physics-grid" style="margin-top:12px"><span>${t('材质')} <b class="mono">${paperGrade(activeGrade).name}</b></span><span>${t('厚度')} <b class="mono">${(materialProfile(activeGrade, activeGsm).thickness * 1e6).toFixed(0)} µm</b></span><span>${t('折痕利落度')} <b class="mono">${(materialProfile(activeGrade, activeGsm).creaseCrispness * 100).toFixed(0)}%<small>${t('（经验代理）')}</small></b></span><span>${t('折痕质量')} <b class="mono">${(foldQuality * 100).toFixed(0)}%<small>${t('（诊断）')}</small></b></span><span>${t('左翼面积')} <b class="mono">${(wingSides.leftArea * 10000).toFixed(1)} cm²</b></span><span>${t('右翼面积')} <b class="mono">${(wingSides.rightArea * 10000).toFixed(1)} cm²</b></span><span>${t('对称度')} <b class="mono">${((1 - wingSides.asymmetry) * 100).toFixed(1)}%</b></span><span>${t('峰值折层')} <b class="mono">${stackInfo.maxStackLayers} ${t('层')}</b></span><span>${t('结构刚度')} <b class="mono">${(structural.nominal * 1e3).toFixed(2)} mN·m<small>${t('（估算 {low}–{high}）', {low: structural.slip.toExponential(1), high: structural.bonded.toExponential(1)})}</small></b></span><span>${t('质量')} <b class="mono">${(aero.mass * 1000).toFixed(2)} g</b></span><span>${t('翼展')} <b class="mono">${(aero.span * 100).toFixed(1)} cm</b></span><span>${t('翼面积')} <b class="mono">${(aero.wingArea * 10000).toFixed(0)} cm²</b></span><span>${t('展弦比')} <b class="mono">${aero.aspectRatio.toFixed(2)}</b></span><span>${t('重心（距机头）')} <b class="mono">${((aero.cg.y - aero.noseY) * 100).toFixed(1)} cm</b></span><span>${t('静稳定余量')} <b class="mono">${(metrics.staticMargin * 100).toFixed(1)}%</b></span><span>${t('翼载荷')} <b class="mono">${metrics.wingLoading.toFixed(2)} N/m²</b></span><span>${t('龙骨深度')} <b class="mono">${(metrics.keelDepth * 100).toFixed(1)} cm</b></span><span>${t('基准滑翔速')} <b class="mono">${metrics.nominalGlideSpeed.toFixed(1)} m/s</b></span></div></details>
+      <div class="physics-grid" style="margin-top:12px"><span>${t('材质')} <b class="mono">${t(paperGrade(activeGrade).name)}</b></span><span>${t('厚度')} <b class="mono">${(materialProfile(activeGrade, activeGsm).thickness * 1e6).toFixed(0)} µm</b></span><span>${t('折痕利落度')} <b class="mono">${(materialProfile(activeGrade, activeGsm).creaseCrispness * 100).toFixed(0)}%<small>${t('（经验代理）')}</small></b></span><span>${t('折痕质量')} <b class="mono">${(foldQuality * 100).toFixed(0)}%<small>${t('（诊断）')}</small></b></span><span>${t('左翼面积')} <b class="mono">${(wingSides.leftArea * 10000).toFixed(1)} cm²</b></span><span>${t('右翼面积')} <b class="mono">${(wingSides.rightArea * 10000).toFixed(1)} cm²</b></span><span>${t('对称度')} <b class="mono">${((1 - wingSides.asymmetry) * 100).toFixed(1)}%</b></span><span>${t('峰值折层')} <b class="mono">${stackInfo.maxStackLayers} ${t('层')}</b></span><span>${t('结构刚度')} <b class="mono">${(structural.nominal * 1e3).toFixed(2)} mN·m<small>${t('（估算 {low}–{high}）', {low: structural.slip.toExponential(1), high: structural.bonded.toExponential(1)})}</small></b></span><span>${t('质量')} <b class="mono">${(aero.mass * 1000).toFixed(2)} g</b></span><span>${t('翼展')} <b class="mono">${(aero.span * 100).toFixed(1)} cm</b></span><span>${t('翼面积')} <b class="mono">${(aero.wingArea * 10000).toFixed(0)} cm²</b></span><span>${t('展弦比')} <b class="mono">${aero.aspectRatio.toFixed(2)}</b></span><span>${t('重心（距机头）')} <b class="mono">${((aero.cg.y - aero.noseY) * 100).toFixed(1)} cm</b></span><span>${t('静稳定余量')} <b class="mono">${(metrics.staticMargin * 100).toFixed(1)}%</b></span><span>${t('翼载荷')} <b class="mono">${metrics.wingLoading.toFixed(2)} N/m²</b></span><span>${t('龙骨深度')} <b class="mono">${(metrics.keelDepth * 100).toFixed(1)} cm</b></span><span>${t('基准滑翔速')} <b class="mono">${metrics.nominalGlideSpeed.toFixed(1)} m/s</b></span></div></details>
       </section>`,
   );
+  applyFlightView(flightViewState);
   const deepPanel = document.querySelector<HTMLDetailsElement>('#aero-deep-panel')!;
   const deepContent = document.querySelector('#aero-deep-content')!;
   const updateDeepAnalysis = () => {
@@ -1485,9 +1560,9 @@ function render() {
   if (modeCompBtn) {
     modeCompBtn.onclick = () => {
       sound.wind(0);
+      clearFlightSession();
       flightMode = 'competition';
       compSetupPlayers[0].plane = plane;
-      flight = null;
       render();
     };
   }
@@ -1495,10 +1570,9 @@ function render() {
   if (compAbortBtn) {
     compAbortBtn.onclick = () => {
       sound.wind(0);
+      // 中途退赛保留配置页与已中止的比赛对象,其余会话状态统一清理。
       if (activeMatch) activeMatch = abortCompetitionMatch(activeMatch);
-      flight = null;
-      compLastRecord = null;
-      compThrowRecorded = false;
+      clearFlightSession({keepCompetitionMatch: true});
       render();
     };
   }
@@ -1526,9 +1600,6 @@ function render() {
   if (careerExitBtn) {
     careerExitBtn.onclick = () => {
       sound.wind(0);
-      careerActive = null;
-      flight = null;
-      previousFlight = null;
       gotoStage('career');
       render();
     };
@@ -1537,8 +1608,6 @@ function render() {
   if (designReturnBtn) {
     designReturnBtn.onclick = () => {
       sound.wind(0);
-      flight = null;
-      previousFlight = null;
       gotoStage('design');
       render();
     };
@@ -1685,29 +1754,15 @@ function render() {
       document.querySelector('.shared-result')?.remove();
       document.querySelector('.legacy-share')?.remove();
       document.querySelector('#flight')?.parentElement?.classList.remove('celebrate');
-      const status = document.querySelector('.flight-status');
-      if (status && !isOfficialActive) {
-        status.innerHTML = t('准备起飞 · 拖动蓄力或调整滑块，查看虚线预演') + ' <span class="mono">' + t('个人最佳 {best}', {best: bestLabel()}) + '</span>';
-      }
-      const result = document.querySelector('#challenge-result');
-      if (result && !isOfficialActive) result.textContent = t('调整投掷，挑战历史成绩');
-      if (!isOfficialActive) {
-        document.querySelectorAll('.results strong').forEach((node, i) => {
-          node.innerHTML = '— <em>' + ['m', 's', 'm'][i] + '</em>';
-        });
-      }
-      const launch = document.querySelector<HTMLButtonElement>('#throw');
-      if (launch && !isOfficialActive) launch.textContent = t('投掷纸飞机 →');
-      const share = document.querySelector<HTMLButtonElement>('#share');
-      if (share) share.textContent = t('分享这次配置');
       const cfg = buildThrowConfig();
       preview = simulate(aero, {angle: cfg.angle, speed: cfg.speed, wind: cfg.wind, crosswind: cfg.crosswind}, options);
       const liveAnalysis = analyzeFlight(preview, aero, cfg, previousFlight);
       const diagRegime = document.querySelector('.diag-regime');
-      if (diagRegime) diagRegime.textContent = liveAnalysis.regimeLabel;
+      if (diagRegime) diagRegime.textContent = t(liveAnalysis.regimeLabel);
       const diagVerdict = document.querySelector('#diag-verdict');
-      if (diagVerdict) diagVerdict.textContent = liveAnalysis.verdict;
+      if (diagVerdict) diagVerdict.textContent = tWith(liveAnalysis.verdictKey, liveAnalysis.verdict, liveAnalysis.verdictVars);
       updateDeepAnalysis();
+      applyFlightView(currentFlightView(isOfficialActive ? flight : null));
       drawFlight(preview, isOfficialActive ? flight : null, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     };
   }
@@ -1732,7 +1787,7 @@ function render() {
         flightPaused = false;
         playStart = performance.now() - (pausedElapsed / playbackRate) * 1000;
       }
-      pauseBtn.textContent = flightPaused ? t('继续飞行') : t('暂停');
+      applyFlightView(currentFlightView(flight));
       drawFlight(preview, flight, aero, currentWind(), activeChallenge, isOfficialActive, currentCross());
     };
   }
@@ -1788,8 +1843,6 @@ function render() {
       sound.wind(0);
       sharedResult = undefined;
       legacyMessage = '';
-      flight = null;
-      previousFlight = null;
       gotoStage('paper');
       render();
     };
@@ -1828,9 +1881,8 @@ function advance() {
       foldHint = false;
       dragStatus = 'idle';
       dragProgress = 0;
-      animating = false;
       if (step >= program.length) auto = false;
-      render();
+      completeFoldAnimation();
       if (auto && step < program.length) {
         autoTimer = window.setTimeout(() => {
           if (auto && stage === 'fold') advance();
@@ -1865,15 +1917,38 @@ function ensureHangar() {
     const detailed = decodeHangarDetailed(raw);
     hangarPlanes = detailed.planes;
     hangarQuarantined = detailed.rejected;
+    hangarCorrupt = Boolean(raw) && detailed.rejected.includes(raw ?? '');
   } catch {
     hangarPlanes = [];
+    hangarQuarantined = [];
+    hangarCorrupt = false;
     hangarMessage = t('浏览器无法读取机库存档');
   }
 }
 
 function persistHangar() {
-  const ok = saveHangar(hangarPlanes ?? [], (key, value) => localStorage.setItem(key, value), hangarQuarantined);
+  ensureHangar();
+  let merged = [...(hangarPlanes ?? [])];
+  const quarantine = new Set(hangarQuarantined);
+  try {
+    const raw = localStorage.getItem(hangarStorageKey) ?? localStorage.getItem(legacyHangarStorageKey);
+    const remote = decodeHangarDetailed(raw);
+    for (const q of remote.rejected) quarantine.add(q);
+    for (const plane of remote.planes) {
+      if (hangarDeletedIds.has(plane.id)) continue;
+      if (merged.some(p => p.id === plane.id)) continue;
+      merged = [...merged, plane];
+    }
+  } catch {
+    // 读盘失败不得清空本地隔离区;保留内存快照继续尝试写入。
+  }
+  const ok = saveHangar(merged, (key, value) => localStorage.setItem(key, value), [...quarantine]);
   if (!ok) hangarMessage = t('机库保存失败：浏览器存储不可用');
+  else {
+    hangarPlanes = merged;
+    hangarQuarantined = [...quarantine];
+    hangarDeletedIds.clear();
+  }
 }
 
 function selectedHangarPlane(): CustomPlane | null {
@@ -1894,13 +1969,13 @@ function saveCurrentDesignToHangar() {
   try {
     const next = selected
       ? revisePlane(selected, patch)
-      : createPlane({name: design.name, description: t('由 {paper} 自由设计保存', {paper: papers[paper].name}), ...patch});
+      : createPlane({name: design.name, description: t('由 {paper} 自由设计保存', {paper: t(papers[paper].name)}), ...patch});
     hangarPlanes = upsert(hangarPlanes ?? [], next);
     hangarSelectedId = next.id;
     hangarMessage = selected ? t('已保存为当前机型的新版本') : t('已保存到个人机库');
     persistHangar();
   } catch (error) {
-    hangarMessage = error instanceof Error ? error.message : t('保存失败');
+    hangarMessage = error instanceof Error ? t(error.message) : t('保存失败');
   }
 }
 
@@ -1909,19 +1984,26 @@ function hangarPanelHtml(): string {
   const planes = listHangar(hangarPlanes ?? [], {search: hangarSearch});
   const cards = planes.map(p => {
     const v = currentVersion(p);
-    return `<button type="button" data-hangar-id="${escapeHtml(p.id)}" class="hangar-card ${p.id === hangarSelectedId ? 'selected' : ''}"><b>${escapeHtml(p.name)}</b><span class="mono">${escapeHtml(papers.find(s => s.id === v.paper)?.name ?? v.paper)} · ${v.gsm}g · ${t('{count} 折痕', {count: v.creases.length})}${p.favorite ? ' ★' : ''}</span></button>`;
+    return `<button type="button" data-hangar-id="${escapeHtml(p.id)}" class="hangar-card ${p.id === hangarSelectedId ? 'selected' : ''}"><b>${escapeHtml(p.name)}</b><span class="mono">${escapeHtml(t(papers.find(s => s.id === v.paper)?.name ?? v.paper))} · ${v.gsm}g · ${t('{count} 折痕', {count: v.creases.length})}${p.favorite ? ' ★' : ''}</span></button>`;
   }).join('') || `<p>${t('机库为空：把当前设计保存为新机型。')}</p>`;
   const current = selectedHangarPlane();
   let detail = `<p>${t('选择一架机型查看版本历史与事实对比。')}</p>`;
   if (current) {
     const versions = current.versions.map((v, i) =>
-      `<li>${t('版本 {index}{current}：{paper} {gsm} g · {creases} 道折痕 · 几何 #{geometry}{migrated}', {index: i + 1, current: v.id === current.currentVersionId ? t('（当前）') : '', paper: escapeHtml(papers.find(s => s.id === v.paper)?.name ?? v.paper), gsm: v.gsm, creases: v.creases.length, geometry: current.geometryVersion - (current.versions.length - 1 - i), migrated: v.migratedFrom ? t(' · 已迁移待校核') : ''})}</li>`).join('');
+      `<li>${t('版本 {index}{current}：{paper} {gsm} g · {creases} 道折痕 · 几何 #{geometry}{migrated}', {index: i + 1, current: v.id === current.currentVersionId ? t('（当前）') : '', paper: escapeHtml(t(papers.find(s => s.id === v.paper)?.name ?? v.paper)), gsm: v.gsm, creases: v.creases.length, geometry: current.geometryVersion - (current.versions.length - 1 - i), migrated: v.migratedFrom ? t(' · 已迁移待校核') : ''})}</li>`).join('');
     const first = current.versions[0];
     const latest = currentVersion(current);
     const diff = first.id !== latest.id ? compareVersions(current, first.id, latest.id) : null;
-    detail = `<div class="hangar-detail"><h4>${escapeHtml(current.name)}</h4><p>${escapeHtml(current.description)}</p><ol>${versions}</ol>${diff ? `<p class="mono">${t('版本对比：纸张{paper} · 材质{material} · 克重{gsm} · 折痕{creases} · 几何版本 Δ{geometry}', {paper: diff.paperChanged ? t('变') : t('不变'), material: diff.materialChanged ? t('变') : t('不变'), gsm: diff.gsmChanged ? t('变') : t('不变'), creases: `${diff.creaseCountDelta > 0 ? '+' : ''}${diff.creaseCountDelta}`, geometry: diff.geometryVersionDelta})}</p><p class="mono">${escapeHtml(diff.preview.from ?? '')} → ${escapeHtml(diff.preview.to ?? '')}</p>` : ''}<div class="actions"><button id="hangar-load">${t('载入当前版本到设计台')}</button><button id="hangar-revise">${t('以当前设计新增版本')}</button><button id="hangar-favorite">${current.favorite ? t('取消收藏') : t('收藏')}</button><button id="hangar-export">${t('导出 JSON')}</button><button id="hangar-delete">${t('删除')}</button></div></div>`;
+    detail = `<div class="hangar-detail"><h4>${escapeHtml(current.name)}</h4><p>${escapeHtml(t(current.description))}</p><ol>${versions}</ol>${diff ? `<p class="mono">${t('版本对比：纸张{paper} · 材质{material} · 克重{gsm} · 折痕{creases} · 几何版本 Δ{geometry}', {paper: diff.paperChanged ? t('变') : t('不变'), material: diff.materialChanged ? t('变') : t('不变'), gsm: diff.gsmChanged ? t('变') : t('不变'), creases: `${diff.creaseCountDelta > 0 ? '+' : ''}${diff.creaseCountDelta}`, geometry: diff.geometryVersionDelta})}</p><p class="mono">${escapeHtml(tWith(diff.preview.fromKey, diff.preview.from ?? '', diff.preview.fromVars))} → ${escapeHtml(tWith(diff.preview.toKey, diff.preview.to ?? '', diff.preview.toVars))}</p>` : ''}<div class="actions"><button id="hangar-load">${t('载入当前版本到设计台')}</button><button id="hangar-revise">${t('以当前设计新增版本')}</button><button id="hangar-favorite">${current.favorite ? t('取消收藏') : t('收藏')}</button><button id="hangar-export">${t('导出 JSON')}</button><button id="hangar-delete">${t('删除')}</button></div></div>`;
   }
-  return `<section class="hangar-panel"><div class="section-head"><div><p class="eyebrow">${t('个人机库')} · ${t('版本历史')}</p><h3>${t('我的纸飞机')}</h3><p>${t('{count} 架机型', {count: hangarPlanes?.length ?? 0})}${hangarQuarantined.length ? ` · ${t('{count} 条隔离存档未参与飞行', {count: hangarQuarantined.length})}` : ''}${hangarMessage ? ` · ${escapeHtml(hangarMessage)}` : ''}</p></div><div class="fold-head-tools"><button id="hangar-close">${t('关闭机库')}</button></div></div><div class="comp-row"><input id="hangar-search" placeholder="${t('搜索机型')}" value="${escapeHtml(hangarSearch)}"><button id="hangar-save">${t('从当前设计保存/新增版本')}</button></div><div class="hangar-list">${cards}</div><textarea id="hangar-json" rows="3" placeholder="${t('粘贴机型 JSON 后导入，或点导出查看')}">${escapeHtml(hangarJsonDraft)}</textarea><div class="actions"><button id="hangar-import">${t('导入 JSON')}</button><button id="hangar-import-file">${t('导入隔离存档')}</button></div>${detail}</section>`;
+  const corruptAlert = hangarCorrupt
+    ? `<p role="alert">${t('整档机库存档已损坏，原文已隔离；保存新机型不会覆盖它。')}</p>` : '';
+  const quarantineHtml = hangarQuarantined.length
+    ? `<div class="hangar-quarantine" role="status"><p>${t('隔离存档（未参与飞行，保存时原样保留）')}</p>${hangarQuarantined.map((raw, i) =>
+        `<div class="quarantine-row"><code class="mono">${escapeHtml(raw.slice(0, 160))}</code><button type="button" data-quarantine-view="${i}">${t('查看原文')}</button></div>`,
+      ).join('')}<button type="button" id="quarantine-drop">${t('丢弃隔离存档')}</button></div>`
+    : '';
+  return `<section class="hangar-panel"><div class="section-head"><div><p class="eyebrow">${t('个人机库')} · ${t('版本历史')}</p><h3>${t('我的纸飞机')}</h3>${corruptAlert}<p>${t('{count} 架机型', {count: hangarPlanes?.length ?? 0})}${hangarQuarantined.length ? ` · ${t('{count} 条隔离存档未参与飞行', {count: hangarQuarantined.length})}` : ''}${hangarMessage ? ` · ${escapeHtml(hangarMessage)}` : ''}</p></div><div class="fold-head-tools"><button id="hangar-close">${t('关闭机库')}</button></div></div><div class="comp-row"><input id="hangar-search" placeholder="${t('搜索机型')}" value="${escapeHtml(hangarSearch)}"><button id="hangar-save">${t('从当前设计保存/新增版本')}</button></div><div class="hangar-list">${cards}</div><textarea id="hangar-json" rows="3" placeholder="${t('粘贴机型 JSON 后导入，或点导出查看')}">${escapeHtml(hangarJsonDraft)}</textarea><div class="actions"><button id="hangar-import">${t('导入 JSON')}</button><button id="hangar-import-file">${t('导入隔离存档')}</button></div>${quarantineHtml}${detail}</section>`;
 }
 
 function bindHangarHandlers() {
@@ -1944,7 +2026,7 @@ function bindHangarHandlers() {
     const raw = document.querySelector<HTMLTextAreaElement>('#hangar-json')!.value;
     hangarJsonDraft = raw;
     const result = importPlane(raw);
-    if (!result.ok) { hangarMessage = result.reason; render(); return; }
+    if (!result.ok) { hangarMessage = tWith(result.reasonKey, result.reason, result.reasonVars); render(); return; }
     ensureHangar();
     hangarPlanes = upsert(hangarPlanes ?? [], result.plane);
     hangarSelectedId = result.plane.id;
@@ -1962,6 +2044,23 @@ function bindHangarHandlers() {
     persistHangar();
     render();
   };
+  document.querySelectorAll<HTMLButtonElement>('[data-quarantine-view]').forEach(el => el.onclick = () => {
+    const idx = Number(el.dataset.quarantineView);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= hangarQuarantined.length) return;
+    hangarJsonDraft = hangarQuarantined[idx];
+    hangarMessage = t('已把隔离原文放入文本框；导入前不会参与飞行');
+    render();
+  });
+  const quarantineDrop = document.querySelector<HTMLButtonElement>('#quarantine-drop');
+  if (quarantineDrop) {
+    quarantineDrop.onclick = () => {
+      hangarQuarantined = [];
+      hangarCorrupt = false;
+      hangarMessage = t('已丢弃隔离存档');
+      persistHangar();
+      render();
+    };
+  }
   document.querySelector<HTMLButtonElement>('#hangar-export')!.onclick = () => {
     const current = selectedHangarPlane();
     if (!current) { hangarMessage = t('请先选择机型'); render(); return; }
@@ -1984,7 +2083,7 @@ function bindHangarHandlers() {
       hangarOpen = false;
       gotoStage('design');
     } catch (error) {
-      hangarMessage = error instanceof Error ? error.message : t('载入失败');
+      hangarMessage = error instanceof Error ? t(error.message) : t('载入失败');
     }
     render();
   };
@@ -1995,6 +2094,7 @@ function bindHangarHandlers() {
     render();
   };
   document.querySelector<HTMLButtonElement>('#hangar-delete')!.onclick = () => {
+    hangarDeletedIds.add(current.id);
     hangarPlanes = removePlane(hangarPlanes ?? [], current.id);
     hangarSelectedId = null;
     hangarMessage = t('机型已从机库移除');
@@ -2023,7 +2123,7 @@ function drawDesignCanvas() {
     const p1 = toCanvas(ax * sheet.width, ay * sheet.height);
     const p2 = toCanvas(crease.b[0] * sheet.width, crease.b[1] * sheet.height);
     c.save();
-    c.strokeStyle = crease.kind === 'valley' ? '#1F3A5F' : '#D9482B';
+    c.strokeStyle = crease.kind === 'valley' ? DESIGN_COLORS.ink : DESIGN_COLORS.markRed;
     c.setLineDash(crease.kind === 'valley' ? [7, 6] : [10, 4, 2, 4]);
     c.lineWidth = 2;
     c.beginPath();
@@ -2039,12 +2139,12 @@ function drawDesignCanvas() {
   if (designSnap) {
     const p = toCanvas(designSnap.point.x, designSnap.point.y);
     c.save();
-    c.strokeStyle = '#C9A227';
+    c.strokeStyle = DESIGN_COLORS.gold;
     c.lineWidth = 2.5;
     c.beginPath();
     c.arc(p.x, p.y, 11, 0, Math.PI * 2);
     c.stroke();
-    c.fillStyle = '#C9A227';
+    c.fillStyle = DESIGN_COLORS.gold;
     c.font = '13px "LXGW WenKai", sans-serif';
     c.fillText(t('吸附：{label}', {label: snapLabels[designSnap.kind] ?? designSnap.kind}), p.x + 14, p.y - 12);
     c.restore();
@@ -2052,12 +2152,12 @@ function drawDesignCanvas() {
   if (designPending) {
     const p = toCanvas(designPending.x, designPending.y);
     c.save();
-    c.strokeStyle = '#C9A227';
+    c.strokeStyle = DESIGN_COLORS.gold;
     c.lineWidth = 2.5;
     c.beginPath();
     c.arc(p.x, p.y, 9, 0, Math.PI * 2);
     c.stroke();
-    c.fillStyle = '#C9A227';
+    c.fillStyle = DESIGN_COLORS.gold;
     c.beginPath();
     c.arc(p.x, p.y, 3, 0, Math.PI * 2);
     c.fill();
@@ -2149,10 +2249,62 @@ document.addEventListener('visibilitychange', () => {
     flightPaused = true;
     cancelAnimationFrame(animation);
     sound.wind(0);
-    const btn = document.querySelector<HTMLButtonElement>('#pause-flight');
-    if (btn) btn.textContent = t('继续飞行');
+    applyFlightView(currentFlightView(flight));
   }
 });
+
+function isTypingTarget(): boolean {
+  const el = document.activeElement;
+  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || (el as HTMLElement).isContentEditable);
+}
+
+/** 跨标签页缓存刷新:localStorage 的 storage 事件不会在写入标签自身触发。 */
+function onStorageChanged(event: StorageEvent) {
+  try {
+    if (event.storageArea !== localStorage) return;
+    const key = event.key;
+    if (key === null) {
+      workshopDraft = null;
+      workshopDraftSaved = false;
+      hangarPlanes = null;
+      hangarQuarantined = [];
+      hangarCorrupt = false;
+      for (const ghostKey of Object.keys(ghosts)) delete ghosts[ghostKey];
+      activeGhost = null;
+      careerState = createCareerState();
+      careerNeedsReset = false;
+    } else if (key === foldDraftKey) {
+      workshopDraft = decodeWorkshopDraft(event.newValue);
+      workshopDraftSaved = workshopDraft !== null;
+    } else if (key === hangarStorageKey || key === legacyHangarStorageKey) {
+      hangarPlanes = null;
+      hangarQuarantined = [];
+      hangarCorrupt = false;
+      if (hangarOpen) ensureHangar();
+    } else if (key === careerStorageKey) {
+      // 进行中的关卡不覆盖内存进度;未开局时才允许另一标签的存档生效。
+      if (!careerActive) {
+        const migrated = migrateCareer(event.newValue);
+        if (migrated.state) careerState = migrated.state;
+        careerNeedsReset = migrated.needsReset;
+      }
+    } else if (key.startsWith(`foldfly-ghost-v${GHOST_VERSION}-`)) {
+      delete ghosts[key];
+      activeGhost = null;
+    } else if (key === LANG_STORAGE_KEY) {
+      if (event.newValue === 'en' || event.newValue === 'zh') setLanguage(event.newValue);
+      return;
+    } else {
+      return;
+    }
+  } catch {
+    return;
+  }
+  if (animating) { storageRenderPending = true; return; }
+  if (stage === 'flight' || isTypingTarget()) return;
+  render();
+}
+window.addEventListener('storage', onStorageChanged);
 
 // 启动时读取生涯存档(未知版本提示重置,不静默改档;存储不可用时降级为空状态)
 {
@@ -2168,6 +2320,62 @@ document.addEventListener('visibilitychange', () => {
 }
 
 render();
+
+/** 动态调用点复用同一上下文与同一纯函数。 */
+function currentFlightView(activeFlight: Flight | null): FlightViewResult {
+  const fallback: FlightViewContext = {
+    mode: 'free', challenge, statusDetail: t('个人最佳 {best}', {best: bestLabel()}), noteText: '',
+    locks: {angle: false, speed: false, wind: false, crosswind: false}, showShare: true, competitionRecorded: false,
+  };
+  return flightView({
+    ...(flightViewContext ?? fallback),
+    flight: activeFlight,
+    frame: activeFlight ? playback(activeFlight, currentElapsed(activeFlight)) : null,
+    paused: flightPaused,
+    slowMotion: playbackRate < 1,
+  });
+}
+
+/** 只做 DOM patch:所有状态/文案/禁用规则由 flightView() 决定。 */
+function applyFlightView(view: FlightViewResult) {
+  const setButton = (selector: string, spec: {label: string; disabled: boolean; visible: boolean}) => {
+    const el = document.querySelector<HTMLButtonElement>(selector);
+    if (!el) return;
+    el.textContent = spec.label;
+    el.disabled = spec.disabled;
+    el.hidden = !spec.visible;
+  };
+  setButton('#throw', view.buttons.throw);
+  setButton('#pause-flight', view.buttons.pause);
+  setButton('#slow-replay', view.buttons.slow);
+  for (const [id, disabled] of Object.entries(view.inputs)) {
+    const el = document.querySelector<HTMLInputElement>(`#${id}`);
+    if (el) el.disabled = disabled;
+  }
+  document.querySelectorAll<HTMLButtonElement>('.challenge button, .recommendation button, .wind-presets button, #share')
+    .forEach(el => (el.disabled = view.buttons.auxDisabled));
+  const status = document.querySelector('.flight-status');
+  if (status) {
+    const first = status.firstChild;
+    const text = document.createTextNode(`${view.status} `);
+    if (first && first.nodeType === Node.TEXT_NODE) status.replaceChild(text, first);
+    else status.insertBefore(text, status.firstChild);
+    const detail = status.querySelector('span.mono');
+    if (detail && detail.innerHTML !== view.statusDetail) detail.innerHTML = view.statusDetail;
+  }
+  const numbers = document.querySelectorAll('.results strong');
+  const units = ['m', 's', 'm'];
+  view.results.forEach((value, i) => {
+    const node = numbers[i];
+    if (!node) return;
+    const html = `${value} <em>${units[i]}</em>`;
+    if (node.innerHTML !== html) node.innerHTML = html;
+  });
+  const result = document.querySelector('#challenge-result');
+  if (result && result.textContent !== view.challengeResult) result.textContent = view.challengeResult;
+  const announcement = document.querySelector('#flight-announcement');
+  if (announcement && announcement.textContent !== view.announcement) announcement.textContent = view.announcement;
+}
 
 function updateFlightFeedback(actual: Flight, elapsed: number, activeWind = wind, isOfficial = false) {
   const frame = playback(actual, elapsed);
@@ -2199,7 +2407,8 @@ function updateFlightFeedback(actual: Flight, elapsed: number, activeWind = wind
     celebrated = true;
     if (!reduced.matches) document.querySelector('#flight')?.parentElement?.classList.add('celebrate');
   }
-  if (!isOfficial && !flightDesign && done && actual.landed) {
+  // 生涯关卡不是自由挑战:其成绩只写 careerState,不能污染全局自由幽灵/PB。
+  if (!isOfficial && !careerActive && !flightDesign && done && actual.landed) {
     const key = ghostStorageKey(plane, challenge);
     const old = getGhost(challenge);
     const updated = bestFlight(challenge, old, actual);
@@ -2209,6 +2418,8 @@ function updateFlightFeedback(actual: Flight, elapsed: number, activeWind = wind
         localStorage.setItem(key, encodeGhost(challenge, updated));
       } catch {}
     }
+    // PB 在本次落地后变化:同步状态详情再交给 applyFlightView 做 DOM patch。
+    if (flightViewContext) flightViewContext.statusDetail = t('个人最佳 {best}', {best: bestLabel()});
   }
   // 生涯结算:达标写入存档并庆祝,未达标给出差距提示
   if (done && careerActive && actual.landed && !careerEvaluated) {
@@ -2216,8 +2427,7 @@ function updateFlightFeedback(actual: Flight, elapsed: number, activeWind = wind
     const c = careerActive;
     const score = c.event === 'distance' ? actual.distance : c.event === 'duration' ? actual.duration : accuracyMiss(actual.distance, actual.drift, c.targetLine ?? 0);
     const unit = c.event === 'duration' ? ' s' : ' m';
-    const goal = c.event === 'accuracy' ? t('≤ {target}{unit}(距靶)', {target: c.target, unit}) : `≥ ${c.target}${unit}`;
-    const resultEl = document.querySelector('#challenge-result');
+    const goal = careerGoalLabel(c);
     if (isChallengeMet(c, actual.landed, score)) {
       careerState = completeChallenge(careerState, c, score);
       try {
@@ -2227,62 +2437,12 @@ function updateFlightFeedback(actual: Flight, elapsed: number, activeWind = wind
         careerSaveFailed = true;
       }
       if (!reduced.matches) document.querySelector('#flight')?.parentElement?.classList.add('celebrate');
-      if (resultEl) resultEl.textContent = t('关卡完成!本次 {score}{unit}{accuracy},目标 {goal} · 已写入生涯进度,回生涯页继续下一关', {score: score.toFixed(2), unit, accuracy: c.event === 'accuracy' ? t('(距靶)') : '', goal});
-    } else if (resultEl) {
-      resultEl.textContent = t('未达标:本次 {score}{unit}{accuracy},目标 {goal} · 调整后再试', {score: score.toFixed(2), unit, accuracy: c.event === 'accuracy' ? t('(距靶)') : '', goal});
+      careerResultNote = t('关卡完成!本次 {score}{unit}{accuracy},目标 {goal} · 已写入生涯进度,回生涯页继续下一关', {score: score.toFixed(2), unit, accuracy: c.event === 'accuracy' ? t('(距靶)') : '', goal});
+    } else {
+      careerResultNote = t('未达标:本次 {score}{unit}{accuracy},目标 {goal} · 调整后再试', {score: score.toFixed(2), unit, accuracy: c.event === 'accuracy' ? t('(距靶)') : '', goal});
     }
+    if (flightViewContext) flightViewContext.noteText = careerResultNote || t('落地后结算挑战');
   }
-  const result = document.querySelector('#challenge-result');
-  if (result && !isOfficial && !careerActive) {
-    const c = challengeResult(challenge, actual);
-    result.textContent = done
-      ? !actual.landed
-        ? t('模拟达到时限，未计入纪录')
-        : c.beaten
-          ? t('超过历史目标！')
-          : t('距离历史目标还差 {gap} {unit}', {gap: Math.max(0, c.target - c.value).toFixed(1), unit: c.unit})
-      : t('飞行中 · 落地后结算挑战');
-  }
-  const status = document.querySelector('.flight-status');
-  if (status && !isOfficial) {
-    status.innerHTML =
-      (done
-        ? actual.landed
-          ? t('试飞完成 · 调整参数，再挑战一次')
-          : t('模拟达到时限 · 重新调整参数')
-        : playbackRate < 1
-          ? t('慢动作回放中 (0.4×) · 观察升阻矢量与迎角变化')
-          : t('飞行中 · 观察它的姿态与轨迹')) +
-      ' <span class="mono">' + t('个人最佳 {best}', {best: bestLabel()}) + '</span>';
-  }
-  const numbers = document.querySelectorAll('.results strong');
-  // v5:距离显示含侧向漂移(与结算口径一致的水平距离)
-  [done ? actual.distance : Math.hypot(frame.sample.x, frame.sample.z ?? 0), frame.sample.t, frame.height].forEach((n, i) => {
-    if (numbers[i]) numbers[i].innerHTML = n.toFixed(1) + ' <em>' + ['m', 's', 'm'][i] + '</em>';
-  });
-  const announcement = document.querySelector('#flight-announcement');
-  if (done && announcement) {
-    const outcome = actual.landed
-      ? t('试飞完成，距离 {distance} 米，滞空 {duration} 秒，最高 {height} 米。', {distance: actual.distance.toFixed(1), duration: actual.duration.toFixed(1), height: actual.height.toFixed(1)})
-      : t('模拟达到时限，未计入纪录。');
-    if (announcement.textContent !== outcome) announcement.textContent = outcome;
-  }
-  const launch = document.querySelector<HTMLButtonElement>('#throw');
-  if (launch) {
-    launch.disabled = !done || (isOfficial && compThrowRecorded);
-    launch.textContent = done ? (isOfficial ? t('已计分') : t('再次投掷 →')) : t('飞行中…');
-  }
-  const pauseBtn = document.querySelector<HTMLButtonElement>('#pause-flight');
-  if (pauseBtn) pauseBtn.disabled = done;
-  const slowBtn = document.querySelector<HTMLButtonElement>('#slow-replay');
-  if (slowBtn) slowBtn.disabled = !done;
-  document.querySelectorAll<HTMLInputElement>('.controls input').forEach(el => {
-    if (el.id === 'wind' && (isOfficial || careerActive)) el.disabled = true;
-    else if (el.id === 'crosswind' && careerActive) el.disabled = true;
-    else if ((el.id === 'angle' && careerActive?.angle !== undefined) || (el.id === 'speed' && careerActive?.speed !== undefined)) el.disabled = true;
-    else el.disabled = !done || (isOfficial && compThrowRecorded);
-  });
-  document.querySelectorAll<HTMLButtonElement>('.challenge button, .recommendation button, .wind-presets button, #share').forEach(
-    el => (el.disabled = !done),
-  );
+  // 所有展示与禁用规则统一由 flightView() 推导;音效/存档/结算副作用已在上方完成。
+  if (flightViewContext) applyFlightView(flightView({...flightViewContext, flight: actual, frame, paused: flightPaused, slowMotion: playbackRate < 1}));
 }

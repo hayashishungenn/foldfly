@@ -16,7 +16,7 @@ import {
 } from '../src/aero/polar';
 import {replay} from '../src/fold/engine';
 import {extract} from '../src/aero/extract';
-import {simulate} from '../src/aero/integrator';
+import {simulate, type Flight} from '../src/aero/integrator';
 import {papers} from '../src/paper/papers';
 import {planes} from '../src/fold/planes';
 
@@ -74,6 +74,59 @@ describe('飞行实时受力遥测与模态诊断 (diagnostics)', () => {
     const tMid = telemetryAt(flight, aero, launch, flight.duration * 0.5);
     expect(tMid.y).toBeGreaterThan(0);
     expect(tMid.liftToDrag).toBeGreaterThan(2);
+  });
+
+  it('带侧风/垂直风/密度覆盖的遥测与采样时求解结果完全同源', () => {
+    const sheet = papers[0];
+    const aero = extract(replay(sheet, planes.suzanne.steps.length, planes.suzanne.steps), 100);
+    const launch = {angle: 12, speed: 20, wind: 1, crosswind: 2};
+    const options = {windSeed: 3, environment: {verticalWind: -1.5, density: 1.35, seed: 9}};
+    const flight = simulate(aero, launch, options);
+    const s = flight.samples[Math.floor(flight.samples.length / 2)];
+    expect(s.rvx).toBeDefined();
+    expect(s.liftDirX).toBeDefined();
+
+    const t = telemetryAt(flight, aero, launch, s.t);
+    expect(t.alphaDeg).toBeCloseTo((s.alpha! * 180) / Math.PI, 10);
+    expect(t.airSpeed).toBeCloseTo(s.airSpeed!, 10);
+    expect(t.cl).toBeCloseTo(s.cl!, 10);
+    expect(t.cd).toBeCloseTo(s.cd!, 10);
+    expect(t.gammaDeg).toBeCloseTo((Math.atan2(s.rvy!, Math.hypot(s.rvx!, s.rvz!)) * 180) / Math.PI, 10);
+    expect(t.forces.lift).toBeCloseTo(Math.abs(s.cl! * s.q!), 10);
+    expect(t.forces.drag).toBeCloseTo(s.cd! * s.q!, 10);
+    expect(t.liftToDrag).toBeCloseTo(s.cl! / s.cd!, 10);
+
+    const dx = -s.rvx!, dy = -s.rvy!;
+    const dn = Math.hypot(dx, dy);
+    expect(t.forces.dragDir.x).toBeCloseTo(dx / dn, 10);
+    expect(t.forces.dragDir.y).toBeCloseTo(dy / dn, 10);
+    const lx = s.liftDirX!, ly = s.liftDirY!;
+    const ln = Math.hypot(lx, ly);
+    expect(Math.abs(t.forces.liftDir.x)).toBeCloseTo(Math.abs(lx / ln), 10);
+    expect(Math.abs(t.forces.liftDir.y)).toBeCloseTo(Math.abs(ly / ln), 10);
+
+    const plain = simulate(aero, launch);
+    const plainSample = plain.samples[Math.floor(plain.samples.length / 2)];
+    expect(Math.abs(t.airSpeed - telemetryAt(plain, aero, launch, plainSample.t).airSpeed)).toBeGreaterThan(0.01);
+  });
+
+  it('旧存档采样缺少新遥测字段时仍能给出有限值', () => {
+    const sheet = papers[0];
+    const aero = extract(replay(sheet, planes.dart.steps.length, planes.dart.steps), 80);
+    const launch = {angle: 20, speed: 8, wind: 0};
+    const flight = simulate(aero, launch);
+    const legacy = {
+      ...flight,
+      samples: flight.samples.map(s => {
+        const copy: Record<string, unknown> = {...s};
+        for (const key of ['rvx', 'rvy', 'rvz', 'liftDirX', 'liftDirY', 'dragDirX', 'dragDirY', 'cl', 'cd', 'q']) delete copy[key];
+        return copy;
+      }),
+    } as unknown as Flight;
+    const t = telemetryAt(legacy, aero, launch, flight.duration * 0.5);
+    for (const value of [t.airSpeed, t.gammaDeg, t.alphaDeg, t.forces.lift, t.forces.drag, t.forces.liftDir.x, t.forces.dragDir.y]) {
+      expect(Number.isFinite(value)).toBe(true);
+    }
   });
 
   it('识别平稳滑翔、爬升转滑翔与波状振荡模态并生成前后对比', () => {

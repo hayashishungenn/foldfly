@@ -1,3 +1,4 @@
+import {GAMEPLAY_STEPS_PER_SECOND, GRAVITY, TELEMETRY_SAMPLES_PER_SECOND} from './constants';
 /**
  * 三维六自由度飞行引擎(Phase 05 / 5.3–5.16)。
  *
@@ -97,7 +98,7 @@ export function defaultEnvironment3D(wind: Environment): Environment3D {
   return {
     density: wind.density,
     viscosity: wind.kinematicViscosity,
-    gravity: 9.81,
+    gravity: GRAVITY,
     wind: p => vec(wind.wind, wind.verticalWind ?? 0, wind.crosswind),
     bounds: {x: 120, y: 120, z: 120},
     ceiling: 40,
@@ -298,11 +299,11 @@ export function simulate3D(
   env: Environment3D,
   options: Simulation3DOptions = {},
 ): Flight3D {
-  const hz = options.hz ?? 240;
+  const hz = options.hz ?? GAMEPLAY_STEPS_PER_SECOND;
   if (!Number.isInteger(hz) || hz < 30 || hz > 1920) throw new Error('积分频率必须 30–1920 Hz');
   const dt = 1 / hz;
   const maxTime = options.maxTime ?? 60;
-  const sampleEvery = options.sampleEvery ?? Math.max(1, Math.round(hz / 30));
+  const sampleEvery = options.sampleEvery ?? Math.max(1, Math.round(hz / TELEMETRY_SAMPLES_PER_SECOND));
   let st: Flight3DState = {...initial, q: [...initial.q] as Quat, omega: {...initial.omega}};
   const sample = (s: Flight3DState, a: ReturnType<typeof forcesAt>): Sample3D => ({
     t: s.t,

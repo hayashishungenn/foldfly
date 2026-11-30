@@ -254,7 +254,7 @@ export function materialProfile(id: PaperGradeId, gsm: number): MaterialProfile 
   };
 }
 
-const GRADE_NOTES: Record<PaperGradeId, string> = {
+export const GRADE_NOTES: Record<PaperGradeId, string> = {
   copy: '折痕利落度均衡,基准材质',
   laser: '最挺括,配重机头保持最好',
   coated: '翼面最平整,厚折层回弹偏大',

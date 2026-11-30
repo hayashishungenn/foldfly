@@ -34,8 +34,8 @@ describe('飞行模型版本纪律与文档一致性(新 Phase 07 / G0)', () => 
   });
 
   it('旧版本成绩不跨版本计入成就', () => {
-    const oldKey = `foldfly-ghost-v4-dart-distance-sig-f5-a5`;
-    const currentKey = `foldfly-ghost-v4-dart-distance-sig-f5-a${FLIGHT_MODEL_VERSION}`;
+    const currentKey = ghostStorageKey('dart', 'distance');
+    const oldKey = currentKey.replace(`-a${FLIGHT_MODEL_VERSION}`, '-a5');
     const flight = {version: 4, mode: 'distance', flight: {samples: [], distance: 30, duration: 3, height: 2, landed: true}};
     const store: Record<string, string> = {
       [oldKey]: JSON.stringify({...flight, flight: {...flight.flight, distance: 90}}),

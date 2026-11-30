@@ -37,7 +37,7 @@ npx playwright test   # 浏览器端到端(需系统 Chrome)
 
 ## 界面语言与已知边界
 
-界面由 `src/i18n/` 提供中文（默认）与英文；右上角语言按钮切换，`foldfly-lang-v1` 记住偏好，`#flight=`/`#design=` 分享链接与语言无关。机型名称、纸张资料与图鉴史料属于静态数据，英文界面中仍保留原文（不翻译专有名词与出处）。文案字典的键集合、占位符一致性由 `tests/i18n.test.ts` 守门。
+界面由 `src/i18n/` 提供中文（默认）与英文；右上角语言按钮切换，`foldfly-lang-v1` 记住偏好，`#flight=`/`#design=` 分享链接与语言无关。机型名称、折序步骤、纸张与材质资料、图鉴史料、成就/生涯文案及画布提示均在数据消费点经 `t()`/`tWith()`/`tMeta()` 翻译；纯逻辑层只输出中文默认文案与 `key+vars` 元数据。字典键集合、占位符一致性、反向漏登记与 EN 渲染无中文由 `tests/i18n.test.ts`、`tests/i18n-data.test.ts` 守门。史实里程碑以 `src/game/challenge.ts` 的 `WORLD_RECORDS` 为 UI 唯一权威，与 `src/aero/calibrate.ts` 的物理校准锚点分离。
 
 ## 工程治理
 
@@ -53,7 +53,7 @@ npx playwright test   # 浏览器端到端(需系统 Chrome)
 2. **七款可交互折叠经典机型（`src/fold/planes/*.ts`）**：
    - **经典尖头机（Classic Dart）**：6 步对称入门折法；
    - **Suzanne（John Collins · 69.14 m 距离纪录）**：11 步宽翼面加厚前缘滑翔机折法；
-   - **Mach 5（Dillon Ruble 团队 · 88 m 距离纪录）**：9 步 X-43A 风格工程复刻折法（多折层机头配重、锁头、高机身窄翼展）；
+   - **Mach 5（Dillon Ruble 团队 · 88.31 m 历史里程碑）**：9 步 X-43A 风格工程复刻折法（多折层机头配重、锁头、高机身窄翼展）；
    - **Sky King（户田拓夫 · 27.9 s 滞空纪录）**：19 步大展弦比室内滞空机型折法；
    - **Zero Fighter（户田拓夫 · 29.2 s 滞空历史里程碑，Phase 06）**：19 步工程近似折序（原机锁扣简化），浅机头带配重 + 宽弦机翼，校准 28.98 s；
    - 图鉴每张机型卡附「详情」面板：折序清单、纸张克重×成绩对照、本机个人最佳。

@@ -16,24 +16,33 @@ export type HangarFilter = {
 
 /** 严格消毒:非法条目进隔离区并给出原因,不静默修复。 */
 export function decodeHangarDetailed(raw: string | null): {planes: CustomPlane[]; rejected: string[]} {
-  if (!raw || raw.length > 4_000_000) return {planes: [], rejected: []};
+  if (!raw) return {planes: [], rejected: []};
+  if (raw.length > 4_000_000) return {planes: [], rejected: [raw]};
+  let data: unknown;
   try {
-    const data: unknown = JSON.parse(raw);
-    const entries: unknown[] = Array.isArray(data)
-      ? data // v1 兼容:裸数组
-      : data && typeof data === 'object' && (data as HangarStore).version === 2 && Array.isArray((data as HangarStore).planes)
-        ? [...(data as HangarStore).planes, ...((data as HangarStore).quarantined ?? [])]
-        : [];
-    const planes: CustomPlane[] = [];
-    const rejected: string[] = [];
-    for (const entry of entries) {
-      if (validatePlane(entry)) planes.push(entry);
-      else rejected.push(typeof entry === 'string' ? entry : JSON.stringify(entry));
-    }
-    return {planes, rejected};
+    data = JSON.parse(raw);
   } catch {
-    return {planes: [], rejected: []};
+    // 整档损坏必须保留原文:否则 UI 显示"机库为空"并在下次保存时覆盖原始字节。
+    return {planes: [], rejected: [raw]};
   }
+  const store =
+    data && typeof data === 'object' && (data as HangarStore).version === HANGAR_VERSION && Array.isArray((data as HangarStore).planes)
+      ? (data as HangarStore)
+      : null;
+  const quarantineValid = store === null || store.quarantined === undefined ||
+    Array.isArray(store.quarantined) && store.quarantined.every(q => typeof q === 'string');
+  if (!Array.isArray(data) && !store) return {planes: [], rejected: [raw]};
+  if (!quarantineValid) return {planes: [], rejected: [raw]};
+  const entries: unknown[] = Array.isArray(data)
+    ? data // v1 兼容:裸数组
+    : [...store!.planes, ...(store!.quarantined ?? [])];
+  const planes: CustomPlane[] = [];
+  const rejected: string[] = [];
+  for (const entry of entries) {
+    if (validatePlane(entry)) planes.push(entry);
+    else rejected.push(typeof entry === 'string' ? entry : JSON.stringify(entry));
+  }
+  return {planes, rejected};
 }
 
 export function decodeHangar(raw: string | null): CustomPlane[] {
@@ -42,7 +51,7 @@ export function decodeHangar(raw: string | null): CustomPlane[] {
 
 export function encodeHangar(planes: readonly CustomPlane[], quarantined: readonly string[] = []): string {
   const kept: CustomPlane[] = [];
-  const rejected: string[] = [...quarantined];
+  const rejected: string[] = [...new Set(quarantined)];
   for (const plane of planes) {
     if (validatePlane(plane)) kept.push(plane);
     else rejected.push(JSON.stringify(plane));
@@ -56,7 +65,7 @@ export function loadHangar(get: (key: string) => string | null = key => localSto
   return decodeHangar(current ?? get(legacyHangarStorageKey));
 }
 
-export function saveHangar(planes: readonly CustomPlane[], set: (key: string, value: string) => void = (key, value) => localStorage.setItem(key, value), quarantined: readonly string[] = []): boolean {
+export function saveHangar(planes: readonly CustomPlane[], set: (key: string, value: string) => void = (key, value) => localStorage.setItem(key, value), quarantined: readonly string[]): boolean {
   try {
     set(hangarStorageKey, encodeHangar(planes, quarantined));
     return true;
@@ -115,7 +124,14 @@ export type PlaneVersionDiff = {
   gsmChanged: boolean;
   creaseCountDelta: number;
   geometryVersionDelta: number;
-  preview: {from?: string; to?: string};
+  preview: {
+    from?: string;
+    to?: string;
+    fromKey?: string;
+    toKey?: string;
+    fromVars?: Record<string, string | number>;
+    toVars?: Record<string, string | number>;
+  };
 };
 
 /** 版本序号:由 geometryVersion 与当前保留版本数反推,裁剪后仍稳定。 */
@@ -129,9 +145,18 @@ export function compareVersions(plane: CustomPlane, fromId: string, toId: string
   const from = plane.versions.find(v => v.id === fromId);
   const to = plane.versions.find(v => v.id === toId);
   if (!from || !to) throw new Error('版本不存在');
-  const fmt = (v: CustomPlaneVersion) => v.preview
-    ? `质量 ${(v.preview.massKg * 1000).toFixed(2)}g · 翼展 ${(v.preview.spanM * 100).toFixed(1)}cm · SM ${(v.preview.staticMargin * 100).toFixed(1)}%`
-    : '无预览数据';
+  const fmt = (v: CustomPlaneVersion): {text: string; key?: string; vars?: Record<string, string | number>} => v.preview
+    ? {
+        text: `质量 ${(v.preview.massKg * 1000).toFixed(2)}g · 翼展 ${(v.preview.spanM * 100).toFixed(1)}cm · SM ${(v.preview.staticMargin * 100).toFixed(1)}%`,
+        key: '质量 {mass}g · 翼展 {span}cm · SM {sm}%',
+        vars: {
+          mass: (v.preview.massKg * 1000).toFixed(2),
+          span: (v.preview.spanM * 100).toFixed(1),
+          sm: (v.preview.staticMargin * 100).toFixed(1),
+        },
+      }
+    : {text: '无预览数据'};
+  const fromPreview = fmt(from), toPreview = fmt(to);
   return {
     from: fromId,
     to: toId,
@@ -140,7 +165,12 @@ export function compareVersions(plane: CustomPlane, fromId: string, toId: string
     gsmChanged: from.gsm !== to.gsm,
     creaseCountDelta: to.creases.length - from.creases.length,
     geometryVersionDelta: versionNumber(plane, to) - versionNumber(plane, from),
-    preview: {from: fmt(from), to: fmt(to)},
+    preview: {
+      from: fromPreview.text,
+      to: toPreview.text,
+      ...(fromPreview.vars ? {fromKey: fromPreview.key, fromVars: fromPreview.vars} : {}),
+      ...(toPreview.vars ? {toKey: toPreview.key, toVars: toPreview.vars} : {}),
+    },
   };
 }
 
