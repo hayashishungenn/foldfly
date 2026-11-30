@@ -1,0 +1,232 @@
+[
+  {
+    "case": "dart/wings",
+    "signedAreas": [
+      0.02231761764203957
+    ],
+    "area": 0.02231761764203957,
+    "centroid": {
+      "x": 0.105,
+      "y": 0.2160232665802263
+    }
+  },
+  {
+    "case": "dart/bodySide",
+    "signedAreas": [
+      0.0067178389068
+    ],
+    "area": 0.0067178389068,
+    "centroid": {
+      "x": 0.012120745192597418,
+      "y": 0.16313103376989815
+    }
+  },
+  {
+    "case": "suzanne/wings",
+    "signedAreas": [
+      0.02025324
+    ],
+    "area": 0.02025324,
+    "centroid": {
+      "x": 0.10499999999999995,
+      "y": 0.23145910165484626
+    }
+  },
+  {
+    "case": "suzanne/bodySide",
+    "signedAreas": [
+      0.0045208800000000006
+    ],
+    "area": 0.0045208800000000006,
+    "centroid": {
+      "x": 0.012305016722408028,
+      "y": 0.20715250836120397
+    }
+  },
+  {
+    "case": "mach5/wings",
+    "signedAreas": [
+      0.01718111233120939,
+      0.00003089388696240001
+    ],
+    "area": 0.01721200621817179,
+    "centroid": {
+      "x": 0.10500000003022432,
+      "y": 0.22777638602422365
+    }
+  },
+  {
+    "case": "mach5/bodySide",
+    "signedAreas": [
+      0.0009297485505478169,
+      0.006025622406488433
+    ],
+    "area": 0.0069553709570362495,
+    "centroid": {
+      "x": 0.018847650664013477,
+      "y": 0.2013821964789403
+    }
+  },
+  {
+    "case": "skyking/wings",
+    "signedAreas": [
+      0.016464000000000003
+    ],
+    "area": 0.016464000000000003,
+    "centroid": {
+      "x": 0.10500000000000001,
+      "y": 0.245
+    }
+  },
+  {
+    "case": "skyking/bodySide",
+    "signedAreas": [
+      0.0031605
+    ],
+    "area": 0.0031605,
+    "centroid": {
+      "x": 0.010255813953488376,
+      "y": 0.22162790697674417
+    }
+  },
+  {
+    "case": "nakamura/wings",
+    "signedAreas": [
+      0.022196044088501517
+    ],
+    "area": 0.022196044088501517,
+    "centroid": {
+      "x": 0.10500000000000001,
+      "y": 0.22263981526598092
+    }
+  },
+  {
+    "case": "nakamura/bodySide",
+    "signedAreas": [
+      0.0007768479608627947,
+      0.00422478
+    ],
+    "area": 0.0050016279608627945,
+    "centroid": {
+      "x": 0.014800043025963596,
+      "y": 0.20899376553635746
+    }
+  },
+  {
+    "case": "zerofighter/wings",
+    "signedAreas": [
+      0.015880409999999994
+    ],
+    "area": 0.015880409999999994,
+    "centroid": {
+      "x": 0.105,
+      "y": 0.24564223826714796
+    }
+  },
+  {
+    "case": "zerofighter/bodySide",
+    "signedAreas": [
+      0.0034421699999999996
+    ],
+    "area": 0.0034421699999999996,
+    "centroid": {
+      "x": 0.011281145469282458,
+      "y": 0.22237074185760725
+    }
+  },
+  {
+    "case": "blackburn/wings",
+    "signedAreas": [
+      0.023178496319999995
+    ],
+    "area": 0.023178496319999995,
+    "centroid": {
+      "x": 0.10499999999999998,
+      "y": 0.21502192223092959
+    }
+  },
+  {
+    "case": "blackburn/bodySide",
+    "signedAreas": [
+      0.0068508518457909085
+    ],
+    "area": 0.0068508518457909085,
+    "centroid": {
+      "x": 0.016434559068101623,
+      "y": 0.19490808530555562
+    }
+  },
+  {
+    "case": "synthetic/identical-overlap",
+    "signedAreas": [
+      1
+    ],
+    "area": 1,
+    "centroid": {
+      "x": 0.5,
+      "y": 0.5
+    }
+  },
+  {
+    "case": "synthetic/duplicate-vertices",
+    "signedAreas": [
+      2
+    ],
+    "area": 2,
+    "centroid": {
+      "x": 1,
+      "y": 0.5
+    }
+  },
+  {
+    "case": "synthetic/near-coincident-1e-10",
+    "signedAreas": [
+      2
+    ],
+    "area": 2,
+    "centroid": {
+      "x": 1,
+      "y": 0.5
+    }
+  },
+  {
+    "case": "synthetic/translated-1e6",
+    "signedAreas": [
+      1.5
+    ],
+    "area": 1.5,
+    "centroid": {
+      "x": 1000000.75,
+      "y": 1000000.5
+    }
+  },
+  {
+    "case": "synthetic/degenerate-area-filtered",
+    "signedAreas": [],
+    "area": 0,
+    "centroid": {
+      "x": 0,
+      "y": 0
+    }
+  },
+  {
+    "case": "synthetic/hole-rings",
+    "signedAreas": [
+      12
+    ],
+    "area": 12,
+    "centroid": {
+      "x": 2,
+      "y": 2
+    }
+  },
+  {
+    "case": "synthetic/empty",
+    "signedAreas": [],
+    "area": 0,
+    "centroid": {
+      "x": 0,
+      "y": 0
+    }
+  }
+]

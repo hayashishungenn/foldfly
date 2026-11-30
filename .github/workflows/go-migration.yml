@@ -1,0 +1,26 @@
+name: go-migration
+
+# G12 scaffold. Enable as a required check only after two consecutive green runs
+# of `make gate` locally and in CI, and after the v7 signature gate is wired in.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  parity:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+      - run: npm ci
+      - name: Full migration gate
+        run: make gate

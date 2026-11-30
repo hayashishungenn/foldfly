@@ -1,0 +1,23 @@
+{
+  "aero": {
+    "objects": 21,
+    "scalarFields": 441,
+    "byteMismatches": 0,
+    "maxAbsDiff": 0
+  },
+  "grid": {
+    "rows": 56700,
+    "byteMismatches": 0,
+    "maxAbsDiff": 0
+  },
+  "telemetry": {
+    "samples": 2404,
+    "byteMismatches": 0,
+    "maxAbsDiff": 0
+  },
+  "geometry": {
+    "cases": 21,
+    "maxAreaDiff": 0,
+    "maxCentroidDiff": 0
+  }
+}

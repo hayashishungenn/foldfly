@@ -1,0 +1,67 @@
+{
+  "status": "g2_spike_measured",
+  "note": "G0a 冻结 TS/v6 基线；G2 已实测 wasm 尖刀冷启动/帧预算/包体与跨语言超越函数差异。native 引擎性能仍待 G8；本文件中的相对阈值是草案，正式门禁在 G11/G12 前复核。",
+  "toolchain": {
+    "go": "go1.27.4 windows/amd64",
+    "node": "v26.13.1",
+    "npm": "11.20.0",
+    "chrome": "system channel (Playwright)"
+  },
+  "legacy_node_baseline": {
+    "source": "docs/PERF-BASELINE.json",
+    "modelVersion": 6,
+    "samples": 100,
+    "replayAllPlanesMs": 1.5832,
+    "extractAllPlanesMs": 9.3554,
+    "extractAndSimulateAllPlanesMs": 18.1436,
+    "simulateOneMs": 0.8126,
+    "analyzeOneMs": 0.046,
+    "playbackFrameMs": 0.0001,
+    "usage": "仅作历史趋势参考；同机连续运行波动可达 ±20%"
+  },
+  "g0a_baseline": {
+    "tag": "pre-go-baseline",
+    "unitTests": "62 files / 561 tests passed",
+    "e2e": "30/30 passed",
+    "calibrate": "dart 11.68 m; suzanne 68.33 m / 7.94 s; mach5 88.08 m; skyking 29.36 s; zerofighter 28.98 s"
+  },
+  "go_native": {
+    "simulateOneMs": null,
+    "extractAllPlanesMs": null,
+    "extractAndSimulateAllPlanesMs": null,
+    "measured": false
+  },
+  "go_wasm": {
+    "measured": true,
+    "source": "tests/golden/g2-numeric/browser.json",
+    "coldStartMs": 79.3,
+    "coldStartDefinition": "performance.now() at first Go RAF frame, relative to navigation start",
+    "frameBudgetMs": 3.3334,
+    "fps": 299.99,
+    "sampledFrames": 305,
+    "sampleWindowMs": 1016.7,
+    "firstTransferBytes": 2012029,
+    "firstTransferBytesSource": "cmd/foldfly/web/main.wasm (GOOS=js GOARCH=wasm, -trimpath -ldflags='-s -w')",
+    "wasmExecBytes": 16992,
+    "threeModuleBytes": 658900,
+    "threeCoreBytes": 1474799,
+    "webglProbe": "available=true in default Chrome; forced-failure case verified 2D fallback",
+    "e2e": "3/3 passed (playwright.g2.config.ts)"
+  },
+  "numeric_probe": {
+    "source": "tests/golden/g2-numeric/report.json",
+    "samplesPerOp": 256,
+    "hypotMaxAbsDiff": 0,
+    "note": "Go wasm probe runs via go_js_wasm_exec under env -i PATH to avoid Windows env-size limit"
+  },
+  "thresholds": {
+    "policy": "以 G2 spike 实测为基准写相对回归门禁；native 性能仅作趋势提示，不设未经实测的绝对包体上限",
+    "draftGateGoWasm": {
+      "status": "draft_g2_not_frozen",
+      "frameBudgetMs": 8.0,
+      "coldStartMs": 250,
+      "wasmBytes": 4000000,
+      "rationale": "约为 G2 实测的 2x/3x/2x，留给后续 UI/物理迁移；冻结前不得作为失败判据"
+    }
+  }
+}

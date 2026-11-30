@@ -13,12 +13,12 @@
 | 年份 | 机型 | 纪录 | 设计者/掷手 | 设计思想 |
 |---|---|---|---|---|
 | 1998 | Ken Blackburn 机型 | 滞空 27.6 s,保持 13 年 | 航空工程师 Ken Blackburn | 大翼面积滑翔, slow&high 路线 |
-| 2009–2010 | **Sky King**(Toda) | 滞空 27.9 s → 2010 年 **29.2 s**(至今) | 户田拓夫(Takuo Toda) | 极简折法、大翼面、靠上升气流爬升 |
+| 2009–2010 | **Sky King**(Toda) | 2009 年滞空 27.9 s；2010 年 29.2 s 由户田拓夫以 Zero Fighter 创下(历史里程碑,非现役 WR) | 户田拓夫(Takuo Toda) | 极简折法、大翼面、靠上升气流爬升 |
 | 2012 | **Suzanne** | 距离 69.14 m | John Collins 设计,Joe Ayoob 掷出 | **第一个拿距离纪录的滑翔机**,大展弦比、微调配重 |
 | 2022.4 | 韩国三人组机型 | 距离 77 m | 韩国团队 | — |
-| 2022.12 | **Mach 5**(现行纪录) | 距离 **88 m**(289 ft 9 in) | Boeing 三工程师 Ruble/Jensen/Erickson | 仿 NASA X-43A 高超声速翼型,低阻高速;耗时约 500 小时;**A4 纸最佳;最佳投掷角约 40°,尽可能大力** |
+| 2022.12 | **Mach 5**(2022 年当时距离纪录,历史里程碑) | 距离 **88 m**(289 ft 9 in) | Boeing 三工程师 Ruble/Jensen/Erickson | 仿 NASA X-43A 高超声速翼型,低阻高速;耗时约 500 小时;**A4 纸最佳;最佳投掷角约 40°,尽可能大力** |
 
-三个对产品有直接指导意义的结论:
+三个对产品有直接指导意义的结论(史实归属口径:Sky King 校准 target 为 27.9 s;29.2 s 是户田拓夫 2010 年里程碑,本项目由 Zero Fighter 工程近似机型对标;只改归属说明,不改任何 target 数值):
 
 1. **距离机和滞空机是两种设计哲学**(Mach 5 团队原话:滞空机要"增大翼展、降低展弦比")→ 我们的气动引擎必须能同时体现这两类最优解,否则经典机型的"个性"出不来。
 2. **纸张是变量**:Mach 5 实测 A4 优于 US Letter;真实比赛中克重、尺寸都影响成绩 → 印证"纸张规格库"是核心玩法而非装饰。
@@ -45,7 +45,7 @@
 失速          α > ~16° 升力骤降(投太猛先窜高再扎头,真实手感)
 ```
 
-**验证口径(校准锚点)**:同一套引擎,经典尖头机 A4/80g 中等力度 ≈ 10–20 m;Suzanne 按职业投掷 ≈ 50–70 m 量级;Mach 5 大力 40° 应显著优于 Suzanne;Sky King 轻抛滞空应显著最长。三个历史数据点(69.14 m / 88 m / 29.2 s)作为引擎调校的 sanity check,而不是硬编码目标。
+三史实锚点=69.14 m / 88 m / Sky King 27.9 s(29.2 s 为户田拓夫 2010 年 Zero Fighter 历史里程碑);六条校准 target=`15/69.14/9/88/27.9/29.2` 为回归红线,不得调参或放宽。验证口径(校准锚点):同一套引擎,经典尖头机 A4/80g 中等力度 ≈ 10–20 m;Suzanne 按职业投掷 ≈ 50–70 m 量级;Mach 5 大力 40° 应显著优于 Suzanne;Sky King 轻抛滞空应显著最长;越界回滚实现。
 
 纸张规格的真实物理作用(全部进入运算):
 - **克重 gsm → 质量**:80gsm A4 ≈ 5 g,100gsm ≈ 6.2 g → 配平速度、抗风性、动能都不同;轻纸滞空、重纸破风。
@@ -68,50 +68,51 @@
 |---|---|---|
 | P0 | 经典尖头机 | 新手引导,童年回忆,6 步入门 |
 | P0 | **Suzanne**(Collins, 2012) | 距离传奇,大展弦比滑翔教材 |
-| P0 | **Mach 5**(Boeing, 2022) | 现行距离纪录 88 m,低阻高速路线 |
-| P1 | **Sky King**(Toda) | 滞空纪录 29.2 s,极简折法 |
+| P0 | **Mach 5**(Boeing, 2022) | 2022 年距离纪录 88 m(历史里程碑),低阻高速路线 |
+| P1 | **Sky King**(Toda) | 2009 年滞空纪录 27.9 s(29.2 s 属 Zero Fighter),极简折法 |
 | P1 | Ken Blackburn 机型 | 13 年滞空王朝,大翼面路线 |
 | P2 | White Wings 系列滑翔机 | 日本竞赛纸飞机,精细调校流 |
 
-机型库是**数据不是代码**:每架飞机就是一个 JSON/TS 折序文件(折痕序列 + 文案 + 气动修正项),社区可贡献新机型。
+机型库是**数据不是代码**:每架飞机就是一个折序数据文件(TS 基线为 `src/fold/planes/*.ts`,Go 目标态为 `data/planes/*.json`;折痕序列 + 文案 + 气动修正项),社区可贡献新机型。
 
 ### 支柱 3:真实气动飞行
 - 投掷台:角度(0–75°)、力度(≤ 28 m/s,参考职业投手)、风向风速;
 - 输出:飞行距离、滞空时间、最高高度、弹道曲线;完整运动方程见上节;
-- 「挑战赛模式」对标 Red Bull Paper Wings 三个项目:**距离赛 / 滞空赛**(花式赛远期),内置历史纪录线(69.14 m、88 m、29.2 s)当挑战目标——把"破纪录"变成游戏目标。
+- 「挑战赛模式」对标 Red Bull Paper Wings 三个项目:**距离赛 / 滞空赛**(花式赛远期),内置历史纪录线(69.14 m、88 m、29.2 s 历史里程碑)当挑战目标——把"破纪录"变成游戏目标。
 
 ---
 
 ## 三、技术选型与架构
 
-**选型**(同 v1 结论):TypeScript + Vite + Canvas 2D(v1,伪 3D 斜投影)→ Three.js(M4);物理自研(无现成引擎支持纸模型);Zustand 管理阶段状态。
+**选型**(2026-11-30 修订):目标栈为 Go 1.27.4 + `GOOS=js GOARCH=wasm` + `syscall/js`,目标态应用逻辑全 Go、运行时 stdlib-only;Canvas 2D 为默认渲染,Three.js 通过极薄 ESM 桥提供可选视图并在 WebGL 失败时回退 2D;物理自研(无现成引擎支持纸模型);阶段状态由 Go `internal/app` 管理;静态部署、无后端不变。迁移期 G0–`go-cutover` 内 TS/v6 基线、导出脚本与 Playwright e2e 属明示豁免,不判返工;路线见 `docs/GO-REWRITE-PLAN.md`。
 
 ```
 foldfly/
-├── src/
-│   ├── paper/papers.ts          # 纸张规格库:尺寸、克重、描述 → 质量密度函数
-│   ├── fold/
-│   │   ├── types.ts             # Sheet/FoldOp(谷山/部分折/塞入/翻面)/Step
-│   │   ├── geometry.ts          # 多边形半平面剖分、反射、质心/面积/层面积
-│   │   ├── engine.ts            # 折叠状态机、重放、撤销
-│   │   ├── animate.ts           # 绕折痕轴旋转插值、层序绘制、缓动
-│   │   └── planes/              # 机型库(数据):dart / suzanne / mach5 / skyking …
-│   ├── aero/
-│   │   ├── extract.ts           # 折叠完成态 → m/CG/b/S/AR/Γ(几何驱动核心)
-│   │   ├── model.ts             # CL(α)/CD(α)/俯仰力矩/失速/风
-│   │   ├── integrator.ts        # 半隐式欧拉,固定步长 1/240;3DOF 预留
-│   │   └── calibrate.ts         # 对 69.14m/88m/29.2s 锚点的校准工具(开发用)
-│   ├── render/                  # fold2d.ts / flight2d.ts(相机、地面、轨迹、纪录幽灵)
-│   ├── ui/                      # 纸张选择、机型图鉴、折纸视图、投掷台、挑战赛
-│   └── main.ts
-└── tests/                       # geometry / extract / model 的 vitest 单测
+├── go.mod / Makefile
+├── cmd/
+│   ├── foldfly/                 # js/wasm 入口
+│   ├── devserver/               # 静态服务,application/wasm
+│   └── tools/                   # calibrate / aero-report / convergence / perf-bench 等
+│   └── foldfly/web/             # index.html / style.css / bridge.js / vendor
+├── data/
+│   ├── planes/*.json            # 机型折序数据(唯一权威,go:embed)
+│   ├── papers.json / materials.json
+│   └── i18n/{zh,en}.json
+├── internal/
+│   ├── model/ paperdata/ theme/ compat/ check/ testutil/
+│   ├── fold/                    # geometry / engine / animate / snap / topology / freestyle …
+│   ├── geomunion/               # 纯 Go 多边形并集(Martinez 扫描线)
+│   ├── aero/                    # extract / model / solver / integrator / flight3d / calibrate …
+│   ├── paper/ game/ i18n/ ui/ render2d/ audio/ app/
+│   └── platform/js/             # 唯一允许 syscall/js 的封装层
+└── tests/golden/{v6,v7}/        # 只读黄金夹具与 v7 新基线
 ```
 
-**核心原则不变:引擎与渲染分离;折叠结果是一个纯几何对象,气动参数全部由 `extract.ts` 从该对象 + 纸张规格推导。**
+**核心原则不变:引擎与渲染分离;折叠结果是一个纯几何对象,气动参数全部由 `internal/aero/extract.go` 从该对象 + 纸张规格推导。** 纯逻辑包禁止 import `syscall/js` 或渲染包;迁移期保留 TS 基线至 `go-cutover`,六锚点与校准 target 不得因重写重新拟合。
 
 ---
 
-## 四、里程碑
+## 四、里程碑（TS 基线历史里程碑，不再作为新门禁）
 
 | 阶段 | 内容 | 验收标准 |
 |---|---|---|
@@ -124,7 +125,7 @@ foldfly/
 ## 五、主要风险与对策
 
 1. **历史机型折法超出 2D 引擎表达力**(Suzanne 的锁定机头等)→ 扩展原语 + 允许"简化步骤/跳转中间形态",保体验不保严格几何。
-2. **气动校准**容易变成玄学 → `calibrate.ts` 固定锚点(三个世界纪录 + 尖头机常识区间)做回归;先单变量对照再调参。
+2. **气动校准**容易变成玄学 → TS 基线 `calibrate.ts` / Go 目标态 `internal/aero/calibrate.go` 固定锚点(三个世界纪录 + 尖头机常识区间)做回归;先单变量对照再调参。
 3. **设计师署名与授权**:Collins/Toda 的折法均为其公开分享内容,机型库卡片必须注明设计者与出处,致敬不冒充。
 4. 层序问题(自由折叠)严格隔离在 M4。
 
