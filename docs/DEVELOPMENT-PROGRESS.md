@@ -20,7 +20,7 @@
 | G11-B1 | G11 | 侧风漂移 `crosswind×duration×0.25` 应用层近似核查 | P0 | DONE | `11372d8` | 侧风通道按 TS 完整移植（横向 gates＋偏航/滚转力矩＋配平俯仰力矩＋中点积分＋±4 验证）；3 向量与 TS 差 ~1e-13；零侧风快路径逐位不变；应用层 ×0.25 近似已删，drift 取积分值 |
 | G11-B2 | G11 | 材质/折痕偏差/上反角/翼尖/后缘调校是否参与模拟 | P0 | DONE | `c6d46ff` | grade→shapeKeep 已接线（非copy纸成绩变化，TS对等）；自由模式TrimAero接线（今日恒零，行为不变）；比赛用match.grade；winglet/trailingEdge/foldQuality/springback与TS一致无效应；adjustments缺引擎能力→记G11-C；官方赛纸/克重来源差异→记B3/B4 |
 | G11-B3 | G11 | 预演与实际投掷配置快照一致性 | P1 | DONE | `df62fb3` | 预演已接线（与throw同一快照＋key缓存，官方赛隐藏）；reviewing快照（C-03）＋未点下一位禁再投；EffectiveThrow纯函数；被throw覆盖的滑块按TS锁定；Ghost对比记G11-E |
-| G11-B4 | G11 | 结算参数来源（禁从可变 UI 状态重读） | P1 | TODO | – | 前置：G11-A |
+| G11-B4 | G11 | 结算参数来源（禁从可变 UI 状态重读） | P1 | DONE | `9e3cce1` | throw时快照lastLaunch/lastPlane，结算只读快照；官方赛/生涯环境进sim（建赛用当前纸，弃a4硬编码）；新会话抛弃旧轨迹；幽灵读快照机型；mid-flight切自定机型打挑战记B5；share缺grade/result记B5 |
 | G11-B5 | G11 | 生涯失败显示成功 / 自定义机型污染经典纪录 / 模式间污染 / 写入失败提示 / 幽灵版本绑定 | P0 | TODO | – | 前置：G11-A |
 | G11-C | G11 | 折纸工作台能力恢复 | P1 | TODO | – | 前置：G11-A |
 | G11-D | G11 | 自由设计与机库等价 | P1 | TODO | – | 前置：G11-A |
@@ -31,5 +31,5 @@
 
 ## 恢复入口
 
-- 当前任务：G11-B4（结算参数来源，禁从可变 UI 状态重读；前置已知：recordCompetitionThrow 用 c.angle 等可变状态）
-- 下一步：结算快照审计 → 缺口修复 → 每任务 R0→R5 走完后原子提交
+- 当前任务：G11-B5（生涯失败显示成功 / 自定义机型污染经典纪录 / 模式间污染 / 写入失败提示 / 幽灵版本绑定；前置已知：生涯挑战不清空custom、share缺grade/result/trim、comparison画布缺失）
+- 下一步：B5 五项逐项审计 → 缺口修复 → 每任务 R0→R5 走完后原子提交

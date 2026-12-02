@@ -17,3 +17,7 @@
 - 2026-12-02 · G11-B3/R1 · designFly 初版复用 buildSimInput 会仿真错误几何（design steps vs currentFoldState），已改为传参式 `buildSimInput(st)`；render.go 一次误删错误处理已即时恢复（教训：大段替换后必读回确认）。
 - 2026-12-02 · G11-B3/R2 · 补两处 TS 对等：designFly/Launch 读数走 EffectiveThrow（比赛中测试设计机也用轮次风）；被 throw 覆盖的滑块按 locks 语义锁定（官方赛风、生涯固定项），禁静默覆盖。纵深：即使投掷门控失效，`RecordThrow` 的同选手同轮重复检测仍是后备。
 - 2026-12-02 · G11-B3/R3-R4 · `fmtcheck` OK（一次 gofmt 对齐已修）/ `go vet` 干净 / `go test ./...` 24 包全绿（含新增 snapshot）/ `calibrate` 6/6（B3 未动引擎，仅构造确认）/ wasm 构建 OK。结论：VERIFY 通过，原子提交 `df62fb3`。
+- 2026-12-02 · G11-B4/R0 · 结算来源矩阵：record/ghost 在 landing 时活读 c.*（crosswind/plane 可 mid-flight 篡改）P0；官方赛 match.Paper 硬编码 a4 与 sim 用 c.paper 不一致；生涯 completeChallenge 用 flight 派生分 ✓ 无需改；分享是“当前配置”语义（读活值正确），但内容缺 grade/result/trim → 记 B5；standings 重放画布缺失记 G11-E（记录快照是其前置）。
+- 2026-12-02 · G11-B4/R1 · 建赛纸来源查到 TS 用当前选择（papers[paper].id），Go 硬编码 a4 纯属移植丢失，已改；TS 另有首位选手机型推荐仰角/力度初始化，Go catalog 无推荐数据，无法对等，备注不修。
+- 2026-12-02 · G11-B4/R2 · 抓两处：①幽灵 Lookup 漏改（key 用快照、读用活值，错位即幽灵永丢失）已修；②开赛/退赛/切关/下一位不抛弃旧轨迹——旧自由轨迹落地会误触发新会话结算（生涯挑战可被免费轨迹“完成”），已加 `abandonFlight` 四处调用（TS clearFlightSession flight=null 对等）；另记 B5：生涯挑战不清空 custom，自定几何可代打经典关。
+- 2026-12-02 · G11-B4/R3-R4 · `fmtcheck` OK / `go vet` 干净 / `go test ./...` 24 包全绿 / `calibrate` 6/6（B4 未动引擎）/ wasm 构建 OK。结论：VERIFY 通过，原子提交 `9e3cce1`。
