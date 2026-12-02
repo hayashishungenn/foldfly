@@ -376,9 +376,27 @@ func (c *controller) onCanvasClick(e js.Value, canvas js.Value) {
 		c.render()
 		return
 	}
-	c.design.Creases = append(c.design.Creases, share.Crease{
-		A: a, B: p, Kind: "valley", Layer: "all",
+	// TS commitCrease parity (main.ts:706-728): kind/layer/unfold enter the
+	// crease, and the candidate replays before it is committed — a sequence
+	// the engine cannot express is refused with a notice, never approximated.
+	kind := "valley"
+	if c.designKind == "mountain" {
+		kind = "mountain"
+	}
+	layer := "all"
+	if c.designLayer == "top" {
+		layer = "top"
+	}
+	candidate := append(append([]share.Crease{}, c.design.Creases...), share.Crease{
+		A: a, B: p, Kind: kind, Layer: layer, Open: c.designOpen,
 	})
+	steps := designSteps(share.Design{Version: 1, Sheet: c.design.Sheet, Creases: candidate})
+	if _, err := fold.Replay(c.sheet(), len(steps), steps); err != nil {
+		c.designNotice = c.meta(game.NewMeta(err.Error(), nil), "该折痕无法折叠")
+		c.render()
+		return
+	}
+	c.design.Creases = candidate
 	c.saveDesign()
 	c.designNotice = ""
 	c.render()
@@ -389,11 +407,32 @@ func (c *controller) guideCrease(kind string) {
 	switch kind {
 	case "horizontal":
 		a, b = [2]float64{0, 0.5}, [2]float64{1, 0.5}
+	case "vertical":
+		a, b = [2]float64{0.5, 0}, [2]float64{0.5, 1}
 	default:
 		a, b = [2]float64{0.5, 0}, [2]float64{0.5, 1}
 	}
-	c.design.Creases = append(c.design.Creases, share.Crease{A: a, B: b, Kind: "valley", Layer: "all"})
 	c.designFirst = nil
+	// Guided creases commit through the same engine preflight as hand-drawn
+	// ones (D-2): an inexpressible sequence is refused, never approximated.
+	// Like TS guide(), the current kind/layer/unfold toggles apply.
+	gkind, glayer := "valley", "all"
+	if c.designKind == "mountain" {
+		gkind = "mountain"
+	}
+	if c.designLayer == "top" {
+		glayer = "top"
+	}
+	candidate := append(append([]share.Crease{}, c.design.Creases...), share.Crease{
+		A: a, B: b, Kind: gkind, Layer: glayer, Open: c.designOpen,
+	})
+	steps := designSteps(share.Design{Version: 1, Sheet: c.design.Sheet, Creases: candidate})
+	if _, err := fold.Replay(c.sheet(), len(steps), steps); err != nil {
+		c.designNotice = c.meta(game.NewMeta(err.Error(), nil), "该折痕无法折叠")
+		c.render()
+		return
+	}
+	c.design.Creases = candidate
 	c.designNotice = ""
 	c.saveDesign()
 	c.render()
@@ -419,6 +458,53 @@ func (c *controller) shareDesign() {
 		js.Global().Get("location").Set("hash", b)
 		return js.Undefined()
 	})
+	c.render()
+}
+
+// designUndo drops the last crease (TS design-undo parity); storage follows
+// memory so a reload never resurrects an undone stroke.
+func (c *controller) designUndo() {
+	if len(c.design.Creases) == 0 {
+		return
+	}
+	c.design.Creases = c.design.Creases[:len(c.design.Creases)-1]
+	c.designFirst = nil
+	c.designNotice = ""
+	c.saveDesign()
+	c.render()
+}
+
+// designClear empties the workbench (TS design-clear parity).
+func (c *controller) designClear() {
+	c.design.Creases = []share.Crease{}
+	c.designFirst = nil
+	c.designNotice = ""
+	c.saveDesign()
+	c.render()
+}
+
+// loadDesign restores the locally saved workbench (TS design-load parity):
+// a missing or invalid archive reports "no valid archive", and a loaded
+// sheet switches the active paper.
+func (c *controller) loadDesign() {
+	raw := c.storageGet("foldfly-design-v1")
+	if raw == "" {
+		c.designNotice = c.t("本地没有有效设计存档")
+		c.render()
+		return
+	}
+	design, info := share.DecodeDesign(raw)
+	if design == nil || (info != nil && info.Invalid) {
+		c.designNotice = c.t("本地没有有效设计存档")
+		c.render()
+		return
+	}
+	c.design = *design
+	if _, ok := paperdata.PaperByID(design.Sheet); ok {
+		c.paper = design.Sheet
+	}
+	c.designFirst = nil
+	c.designNotice = ""
 	c.render()
 }
 
@@ -468,6 +554,10 @@ func (c *controller) designFly() {
 	}
 	c.flight, c.flightElapsed, c.last = flight, 0, 0
 	c.done, c.paused = false, false
+	// TS design-fly parity (main.ts:855): a test-flight always starts from
+	// zero tuning; the workbench tuning (if any) stays on the free-flight
+	// sliders instead of leaking into the design's flight.
+	c.trim = paper.TrimConfig{}
 	// Settlement snapshot (G11-B4), same as throw(). This is a design
 	// test-flight: it never writes the classic ghost (checked in onLanding),
 	// but an in-progress official turn still records it (TS main.ts:2390 has

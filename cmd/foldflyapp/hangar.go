@@ -4,16 +4,17 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"syscall/js"
 	"time"
 
-	"foldfly/internal/game"
 	"foldfly/internal/game/customplane"
 	"foldfly/internal/game/hangar"
 	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
 	"foldfly/internal/paper"
+	"foldfly/internal/paperdata"
 	"foldfly/internal/ui"
 )
 
@@ -53,25 +54,6 @@ func customDesign(p customplane.Plane) share.Design {
 		return share.Design{Version: 1, Sheet: "a4", Name: p.Name, Creases: []share.Crease{}}
 	}
 	return share.Design{Version: 1, Sheet: v.Paper, Name: p.Name, Creases: customCreases(v.Creases)}
-}
-
-func (c *controller) newCustomPlane() customplane.Plane {
-	now := time.Now().UTC().Format(time.RFC3339)
-	id := fmt.Sprintf("plane-%d", time.Now().UnixNano())
-	version := customplane.Version{
-		ID: fmt.Sprintf("v-%d", time.Now().UnixNano()), Paper: c.design.Sheet, Gsm: float64(c.gsm), Grade: c.grade,
-		Creases: designCreases(c.design.Creases), FoldQuality: 1,
-		Adjustments: map[string]customplane.Adjustment{}, Trim: customplane.Trim{},
-		FoldEngineVersion: game.CurrentFoldEngineVersion, DesignVersion: customplane.DesignVersion,
-		CreatedAt: now, FlightIDs: []string{},
-	}
-	description := c.text("由自定义折痕保存的纸飞机", "A paper plane saved from custom creases")
-	return customplane.Plane{
-		ID: id, Name: c.design.Name, Description: description, Origin: "original",
-		CreatedAt: now, ModifiedAt: now, CurrentVersionID: version.ID,
-		Versions: []customplane.Version{version}, Favorite: false,
-		GeometryVersion: 1, FormatVersion: customplane.FormatVersion,
-	}
 }
 
 func (c *controller) loadHangar() {
@@ -125,10 +107,68 @@ func (c *controller) persistHangar() {
 	c.loadAchievements()
 }
 
+func (c *controller) selectedHangar() *customplane.Plane {
+	for i := range c.hangar {
+		if c.hangar[i].ID == c.hangarPick {
+			return &c.hangar[i]
+		}
+	}
+	return nil
+}
+
+func (c *controller) hangarPaperName(id string) string {
+	for _, p := range paperdata.Papers {
+		if p.ID == id {
+			return i18n.T(c.lang, p.Name)
+		}
+	}
+	return id
+}
+
 func (c *controller) hangarSave() {
-	// Saving always creates a fresh plane from the current design; a damaged
-	// whole-file archive is preserved verbatim by hangar.Encode.
-	plane := c.newCustomPlane()
+	// TS saveCurrentDesignToHangar parity (main.ts:1958-1980): a selected
+	// plane grows a new version, otherwise a fresh plane is created. The
+	// live free-flight tuning rides along in both paths; failures report
+	// instead of silently producing an invalid record.
+	now := time.Now().UTC().Format(time.RFC3339)
+	creases := designCreases(c.design.Creases)
+	gsm := float64(c.gsm)
+	trim := customplane.Trim{
+		DihedralLeft: c.trim.DihedralLeft, DihedralRight: c.trim.DihedralRight,
+		Winglet: c.trim.Winglet, TrailingEdge: c.trim.TrailingEdge,
+	}
+	if sel := c.selectedHangar(); sel != nil {
+		next, err := customplane.Revise(*sel, customplane.Patch{
+			Paper: &c.design.Sheet, Gsm: &gsm, Grade: &c.grade,
+			Creases: &creases, Trim: &trim,
+		}, now)
+		if err != nil {
+			c.hangarNotice = c.t("保存失败")
+			c.render()
+			return
+		}
+		for i := range c.hangar {
+			if c.hangar[i].ID == next.ID {
+				c.hangar[i] = next
+			}
+		}
+		c.hangarPick = next.ID
+		c.persistHangar()
+		c.hangarNotice = c.t("已保存为当前机型的新版本")
+		c.render()
+		return
+	}
+	description := c.text("由"+c.hangarPaperName(c.design.Sheet)+"自由设计保存", "Saved from a freestyle design on "+c.design.Sheet)
+	plane, err := customplane.Create(customplane.CreateInput{
+		Name: c.design.Name, Description: description,
+		Paper: c.design.Sheet, Gsm: gsm, Grade: c.grade,
+		Creases: creases, Trim: trim,
+	}, now)
+	if err != nil {
+		c.hangarNotice = c.t("保存失败")
+		c.render()
+		return
+	}
 	c.hangar = append(c.hangar, plane)
 	c.hangarPick = plane.ID
 	c.persistHangar()
@@ -229,23 +269,38 @@ func (c *controller) hangarImport() {
 func (c *controller) renderHangar() {
 	var b strings.Builder
 	b.WriteString(`<p>` + ui.EscapeHTML(c.hangarNotice) + `</p>`)
-	if len(c.hangar) == 0 {
+	planes := hangar.List(c.hangar, hangar.Filter{Search: c.hangarSearch})
+	if len(planes) == 0 {
 		b.WriteString(`<p>` + ui.EscapeHTML(c.t("机库为空：把当前设计保存为新机型。")) + `</p>`)
 	}
-	for _, p := range c.hangar {
+	for _, p := range planes {
 		cls := "hangar-card"
 		if p.ID == c.hangarPick {
 			cls += " selected"
 		}
+		label := p.Name
+		if v, ok := customVersion(p); ok {
+			star := ""
+			if p.Favorite {
+				star = " ★"
+			}
+			label = fmt.Sprintf("%s · %s %dg · %d 折痕%s",
+				p.Name, c.hangarPaperName(v.Paper), int(v.Gsm), len(v.Creases), star)
+		}
 		b.WriteString(`<button class="` + cls + `" data-act="hangar-pick" data-id="` + ui.EscapeAttr(p.ID) + `">`)
-		b.WriteString(ui.EscapeHTML(p.Name) + `</button>`)
+		b.WriteString(ui.EscapeHTML(label) + `</button>`)
 	}
 	c.setHTML(".hangar-list", b.String())
 	if len(c.quarantine) > 0 {
 		var q strings.Builder
 		q.WriteString(`<h3>` + ui.EscapeHTML(c.t("隔离存档（未参与飞行，保存时原样保留）")) + `</h3>`)
-		for _, raw := range c.quarantine {
-			q.WriteString(`<code>` + ui.EscapeHTML(raw) + `</code>`)
+		for i, raw := range c.quarantine {
+			preview := raw
+			if len([]rune(preview)) > 160 {
+				preview = string([]rune(preview)[:160])
+			}
+			q.WriteString(`<div class="quarantine-row"><code class="mono">` + ui.EscapeHTML(preview) + `</code>`)
+			q.WriteString(`<button type="button" data-act="hangar-qview" data-idx="` + strconv.Itoa(i) + `">` + ui.EscapeHTML(c.t("查看原文")) + `</button></div>`)
 		}
 		c.setHTML(".hangar-quarantine", q.String())
 		c.visible(".hangar-quarantine", true)

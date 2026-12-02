@@ -7,11 +7,13 @@ import (
 	"strconv"
 	"strings"
 	"syscall/js"
+	"time"
 
 	"foldfly/internal/game"
 	"foldfly/internal/game/achievements"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
+	"foldfly/internal/game/hangar"
 	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
 	"foldfly/internal/paper"
@@ -65,8 +67,16 @@ func (c *controller) mount() {
 	b.WriteString(`<section id="design" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("自由设计台")) + `</h2>`)
 	b.WriteString(`<p>` + ui.EscapeHTML(c.t("在画布上点两点定一道折痕")) + `</p><p id="design-msg"></p></div>`)
 	b.WriteString(`<div class="actions"><button id="design-guide-h" data-act="guide-h">` + ui.EscapeHTML(c.text("水平辅助线", "Horizontal guide")) + `</button>`)
+	b.WriteString(`<button id="design-guide-v" data-act="guide-v">` + ui.EscapeHTML(c.text("垂直辅助线", "Vertical guide")) + `</button>`)
 	b.WriteString(`<button id="design-guide-center" data-act="guide-center">` + ui.EscapeHTML(c.text("中线", "Centerline")) + `</button>`)
+	b.WriteString(`<button id="design-kind" data-act="design-kind"></button>`)
+	b.WriteString(`<button id="design-layer" data-act="design-layer"></button>`)
+	b.WriteString(`<button id="design-unfold" data-act="design-unfold"></button>`)
 	b.WriteString(`<button id="design-snap" data-act="snap"></button>`)
+	b.WriteString(`<button id="design-undo" data-act="design-undo">` + ui.EscapeHTML(c.t("撤销上一道")) + `</button>`)
+	b.WriteString(`<button id="design-clear" data-act="design-clear">` + ui.EscapeHTML(c.t("清空重折")) + `</button>`)
+	b.WriteString(`<button id="design-save" data-act="design-save">` + ui.EscapeHTML(c.t("保存到本地")) + `</button>`)
+	b.WriteString(`<button id="design-load" data-act="design-load">` + ui.EscapeHTML(c.t("载入本地")) + `</button>`)
 	b.WriteString(`<button id="design-open" data-act="design-open">` + ui.EscapeHTML(c.text("返回设计", "Back to design")) + `</button>`)
 	b.WriteString(`<button id="design-hangar" data-act="hangar-open">` + ui.EscapeHTML(c.t("个人机库")) + `</button>`)
 	b.WriteString(`<button id="design-share" data-act="design-share">` + ui.EscapeHTML(c.t("分享这次配置")) + `</button>`)
@@ -125,11 +135,16 @@ func (c *controller) mount() {
 
 	b.WriteString(`<aside id="hangar-panel" class="hangar-panel" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("个人机库")) + `</h2><p id="hangar-msg"></p></div>`)
 	b.WriteString(`<div class="hangar-list"></div><div class="hangar-quarantine" hidden></div>`)
+	b.WriteString(`<input id="hangar-search" placeholder="` + ui.EscapeAttr(c.t("搜索机型")) + `">`)
 	b.WriteString(`<textarea id="hangar-json" rows="6"></textarea><div class="actions">`)
 	b.WriteString(`<button id="hangar-save" data-act="hangar-save">` + ui.EscapeHTML(c.t("保存到本地")) + `</button>`)
 	b.WriteString(`<button id="hangar-load" data-act="hangar-load">` + ui.EscapeHTML(c.t("载入本地")) + `</button>`)
+	b.WriteString(`<button id="hangar-favorite" data-act="hangar-favorite">` + ui.EscapeHTML(c.t("收藏")) + `</button>`)
+	b.WriteString(`<button id="hangar-delete" data-act="hangar-delete">` + ui.EscapeHTML(c.t("删除")) + `</button>`)
 	b.WriteString(`<button id="hangar-export" data-act="hangar-export">` + ui.EscapeHTML(c.t("导出 JSON")) + `</button>`)
 	b.WriteString(`<button id="hangar-import" data-act="hangar-import">` + ui.EscapeHTML(c.t("导入 JSON")) + `</button>`)
+	b.WriteString(`<button id="hangar-qimport" data-act="hangar-qimport">` + ui.EscapeHTML(c.t("导入隔离存档")) + `</button>`)
+	b.WriteString(`<button id="hangar-qdrop" data-act="hangar-qdrop">` + ui.EscapeHTML(c.t("丢弃隔离存档")) + `</button>`)
 	b.WriteString(`<button id="hangar-close" data-act="hangar-close">` + ui.EscapeHTML(c.t("关闭机库")) + `</button></div></aside>`)
 
 	b.WriteString(`<div id="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="折纸与飞行画布"></canvas></div>`)
@@ -274,10 +289,16 @@ func (c *controller) bind() {
 		}
 	})
 	c.on("app", "change", func(e js.Value) {
-		if c.docString(func() js.Value { return e.Get("target").Get("id") }) == "paper-grade" {
+		switch c.docString(func() js.Value { return e.Get("target").Get("id") }) {
+		case "paper-grade":
 			c.grade = c.value("#paper-grade")
 			c.saveConfig()
 			c.render()
+		case "hangar-search":
+			// Search repaints the list only: a full render would drop
+			// the input focus while typing.
+			c.hangarSearch = c.value("#hangar-search")
+			c.renderHangar()
 		}
 	})
 	c.bridge.OnGlobal("storage", func(e js.Value) {
@@ -343,14 +364,48 @@ func (c *controller) action(id string, node js.Value) {
 	case "start":
 		c.gotoFold()
 	case "design-start":
+		// TS parity (main.ts:628-635): entering from paper selection starts
+		// a fresh workbench on the current sheet.
+		c.design = share.Design{Version: 1, Sheet: c.paper, Name: c.text("我的纸飞机", "My plane"), Creases: []share.Crease{}}
 		c.stage = "design"
 		c.designNotice = ""
+		c.designKind, c.designLayer, c.designOpen = "valley", "all", false
+		c.designFirst = nil
 		c.render()
 	case "design-back":
 		c.stage = "paper"
 		c.render()
+	case "design-kind":
+		if c.designKind == "mountain" {
+			c.designKind = "valley"
+		} else {
+			c.designKind = "mountain"
+		}
+		c.render()
+	case "design-layer":
+		if c.designLayer == "top" {
+			c.designLayer = "all"
+		} else {
+			c.designLayer = "top"
+		}
+		c.render()
+	case "design-unfold":
+		c.designOpen = !c.designOpen
+		c.render()
+	case "design-undo":
+		c.designUndo()
+	case "design-clear":
+		c.designClear()
+	case "design-save":
+		c.designNotice = ""
+		c.saveDesign()
+		c.render()
+	case "design-load":
+		c.loadDesign()
 	case "guide-h":
 		c.guideCrease("horizontal")
+	case "guide-v":
+		c.guideCrease("vertical")
 	case "guide-center":
 		c.guideCrease("center")
 	case "snap":
@@ -371,6 +426,61 @@ func (c *controller) action(id string, node js.Value) {
 		c.render()
 	case "hangar-pick":
 		c.hangarPick = c.dataset(node, "id")
+		// TS select parity: touching a card refreshes its last-used stamp.
+		for i := range c.hangar {
+			if c.hangar[i].ID == c.hangarPick {
+				now := time.Now().UTC().Format(time.RFC3339)
+				c.hangar[i] = hangar.MarkUsed(c.hangar[i], now)
+			}
+		}
+		c.persistHangar()
+		c.render()
+	case "hangar-favorite":
+		for i := range c.hangar {
+			if c.hangar[i].ID == c.hangarPick {
+				c.hangar[i] = hangar.ToggleFavorite(c.hangar[i])
+			}
+		}
+		c.persistHangar()
+		c.render()
+	case "hangar-delete":
+		kept := c.hangar[:0]
+		for _, p := range c.hangar {
+			if p.ID != c.hangarPick {
+				kept = append(kept, p)
+			}
+		}
+		c.hangar = kept
+		c.hangarPick = ""
+		c.hangarNotice = c.t("机型已从机库移除")
+		c.persistHangar()
+		c.render()
+	case "hangar-qview":
+		if idx, err := strconv.Atoi(c.dataset(node, "idx")); err == nil && idx >= 0 && idx < len(c.quarantine) {
+			c.hangarJSON = c.quarantine[idx]
+			c.setHTMLValue("#hangar-json", c.hangarJSON)
+			c.hangarNotice = c.t("已把隔离原文放入文本框；导入前不会参与飞行")
+			c.render()
+		}
+	case "hangar-qdrop":
+		c.quarantine = []string{}
+		c.hangarNotice = c.t("已丢弃隔离存档")
+		c.persistHangar()
+		c.render()
+	case "hangar-qimport":
+		raw := strings.TrimSpace(c.hangarJSON)
+		if raw == "" {
+			raw = strings.TrimSpace(c.value("#hangar-json"))
+		}
+		if raw == "" {
+			c.hangarNotice = c.t("请先粘贴隔离存档内容")
+			c.render()
+			break
+		}
+		c.quarantine = append(c.quarantine, raw)
+		c.hangarJSON = ""
+		c.hangarNotice = c.t("已保留隔离存档（不会参与飞行）")
+		c.persistHangar()
 		c.render()
 	case "hangar-save":
 		c.hangarSave()
@@ -502,7 +612,33 @@ func (c *controller) render() {
 	c.setText("#flight-title", c.t("给它一次飞行"))
 	c.setText("#fold-heading", c.text("第 1 步", "Step 1"))
 	c.setText("#fold-step", c.text("按步骤完成折纸", "Fold following the steps"))
-	c.setText("#design-snap", c.text("折痕吸附：开启", "Crease snapping: on"))
+	kindLabel := c.text("谷折", "Valley")
+	if c.designKind == "mountain" {
+		kindLabel = c.text("山折", "Mountain")
+	}
+	layerLabel := c.text("全部纸层", "All layers")
+	if c.designLayer == "top" {
+		layerLabel = c.text("仅顶层", "Top layer")
+	}
+	unfoldLabel := c.text("折后展翼：关", "Unfold wings: off")
+	if c.designOpen {
+		unfoldLabel = c.text("折后展翼：开", "Unfold wings: on")
+	}
+	snapLabel := c.text("折痕吸附：关", "Crease snapping: off")
+	if c.designSnap {
+		snapLabel = c.text("折痕吸附：开", "Crease snapping: on")
+	}
+	c.setText("#design-kind", kindLabel)
+	c.setText("#design-layer", layerLabel)
+	c.setText("#design-unfold", unfoldLabel)
+	c.setText("#design-snap", snapLabel)
+	favLabel := c.t("收藏")
+	if sel := c.selectedHangar(); sel != nil && sel.Favorite {
+		favLabel = c.t("取消收藏")
+	}
+	c.setText("#hangar-favorite", favLabel)
+	c.setHTMLValue("#hangar-search", c.hangarSearch)
+	c.setText("#hangar-msg", c.hangarNotice)
 	c.setText("#design-msg", i18n.Translate(c.lang, "{count} 道折痕", i18n.Vars{"count": strconv.Itoa(len(c.design.Creases))}))
 	c.setText("#design-error", c.designNotice)
 	c.setText("#app-notice", c.notice)

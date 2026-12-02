@@ -73,16 +73,22 @@ type controller struct {
 	// even if the workbench is edited afterwards.
 	designSnapshot *fold.FoldState
 
-	design       share.Design
-	designFirst  *[2]float64
+	design      share.Design
+	designFirst *[2]float64
+	// designKind/designLayer/designOpen mirror the TS freestyle workbench
+	// toggles (valley|mountain, all|top, unfold-after-fold). designOpen was
+	// previously declared but never wired; D-1 puts it to its TS use.
+	designKind   string
+	designLayer  string
 	designSnap   bool
-	designNotice string
 	designOpen   bool
+	designNotice string
 
 	hangar       []customplane.Plane
 	quarantine   []string
 	hangarOpen   bool
 	hangarPick   string
+	hangarSearch string
 	hangarNotice string
 	hangarJSON   string
 
@@ -114,6 +120,7 @@ func main() {
 	c := &controller{
 		lang: i18n.ZH, paper: "a4", plane: "dart", gsm: 80, grade: "copy",
 		angle: 20, speed: 12, rate: 1, stage: "paper", designSnap: true,
+		designKind: "valley", designLayer: "all",
 		compEvent: competition.EventDistance, compPlayers: 2, compGrade: "copy",
 		compSeed: 2026, compNames: []string{"", ""},
 		ghosts: map[string]*game.Flight{}, achievements: map[string]bool{},
