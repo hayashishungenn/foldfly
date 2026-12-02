@@ -299,5 +299,15 @@ func (b *Bridge) OnGlobal(event string, callback func(js.Value)) {
 	b.Listen(b.global, event, callback)
 }
 
+// Dispose releases every js.Func retained by Listen. The app bridge lives for
+// the page lifetime so this is only needed for tests, hot reload and long
+// sessions that would otherwise leak one Func per listener.
+func (b *Bridge) Dispose() {
+	for _, fn := range b.funcs {
+		fn.Release()
+	}
+	b.funcs = nil
+}
+
 func (b *Bridge) Document() js.Value { return b.document }
 func (b *Bridge) Global() js.Value   { return b.global }

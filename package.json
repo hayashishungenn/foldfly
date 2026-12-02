@@ -2,6 +2,9 @@
   "name": "foldfly",
   "version": "1.0.0",
   "type": "module",
+  "engines": {
+    "node": "26.13.1"
+  },
   "scripts": {
     "dev": "vite --host",
     "build": "tsc --noEmit && vite build",

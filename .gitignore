@@ -4,3 +4,10 @@ dist/
 *.log
 .env
 .env.*
+
+# Go wasm 构建产物：CI 重新构建，不进仓（vendor/three.*.js 文本桥除外）
+*.wasm
+
+# G0 明确不迁移的临时脚本与调试用例（见 docs/GO-REWRITE-PLAN.md 非目标）
+_tmp_*
+e2e/_tmp_debug.spec.ts

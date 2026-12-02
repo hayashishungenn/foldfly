@@ -19,3 +19,6 @@ func (b *Bridge) SetHTML(id, value string)                     {}
 func (b *Bridge) SetAttribute(id, name, value string)          {}
 func (b *Bridge) RemoveAttribute(id, name string)              {}
 func (b *Bridge) Value(id string) string                       { return "" }
+
+// Dispose mirrors the wasm bridge; the native stub holds no js.Func.
+func (b *Bridge) Dispose() {}

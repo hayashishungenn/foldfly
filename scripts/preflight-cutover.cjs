@@ -194,7 +194,7 @@ function validateRollback(opts, baseline) {
   const dir = opts.rollbackDir;
   if (!fs.existsSync(dir)) {
     if (baseline.rollbackPackage && baseline.rollbackPackage.present) {
-      fail(`rollback package recorded as present but missing at ${dir}`);
+      fail(`rollback package recorded as present but missing at ${dir} (G0a 规定 tag 与包任何时点不得删除;用 git worktree 从 ${opts.tag} 重建, 或经 --rollback-dir/FOLDFLY_ROLLBACK_DIR 指向已挂载路径)`);
     } else {
       warn(`rollback package not mounted at ${dir}; tag + documented description checked only`);
     }
@@ -386,7 +386,11 @@ function validate(opts) {
   }
   const tc = manifest.toolchain || {};
   if (!/go1\.27\.4/.test(String(tc.go || ''))) fail(`evidence toolchain go mismatch: ${tc.go}`);
-  if (tc.node !== process.version) fail(`evidence toolchain node mismatch: ${tc.node} != ${process.version}`);
+  if (tc.node !== process.version) {
+    let pinned = '.nvmrc';
+    try { pinned = readText(path.join(root, '.nvmrc')).trim(); } catch (_) { /* keep default */ }
+    fail(`evidence toolchain node mismatch: ${tc.node} != ${process.version} (repo pins ${pinned} via .nvmrc/CI; switch with nvm use, then re-run)`);
+  }
   const tagCommit = gitCommit(opts.tag);
   if (!tagCommit) fail(`v6 tag ${opts.tag} cannot be resolved`);
   else if (tagCommit !== manifest.commit) fail('evidence commit != current v6 tag commit');

@@ -21,7 +21,7 @@ test:
 	npm test -- --maxWorkers=2
 
 test-go:
-	test -z "$$(gofmt -l . | while IFS= read -r f; do if ! cmp -s <(gofmt "$$f") <(tr -d '\r' < "$$f"); then printf '%s\n' "$$f"; fi; done)"
+	go run ./cmd/tools/fmtcheck
 	go vet ./...
 	go test ./... -count=1
 
