@@ -69,6 +69,21 @@ func designSteps(d share.Design) []fold.FoldStep {
 }
 
 func (c *controller) currentFoldState() (fold.FoldState, error) {
+	// TS usesWorkshopFolds parity (main.ts:1349): official matches and career
+	// challenges always fly the preset program. A loaded hangar custom only
+	// shapes free flight; it is kept (not cleared) but ignored here, so custom
+	// geometry can never settle a classic challenge or an official turn.
+	if (c.comp != nil || c.activeChallenge != "") && c.custom != nil {
+		programs, err := fold.AllPlaneSteps()
+		if err != nil || len(programs[c.plane]) == 0 {
+			return fold.FoldState{}, fmt.Errorf("unknown plane %s", c.plane)
+		}
+		limit := c.step
+		if limit < 0 || limit > len(programs[c.plane]) {
+			limit = len(programs[c.plane])
+		}
+		return fold.Replay(c.sheet(), limit, programs[c.plane])
+	}
 	if c.custom != nil {
 		version, ok := customVersion(*c.custom)
 		if !ok {
@@ -345,7 +360,9 @@ func (c *controller) saveDesign() {
 	if err != nil {
 		return
 	}
-	c.storageSet("foldfly-design-v1", b)
+	if !c.storageSet("foldfly-design-v1", b) {
+		c.designNotice = c.text("设计保存失败：浏览器存储不可用", "Design save failed: browser storage unavailable")
+	}
 	c.loadAchievements()
 }
 
@@ -386,8 +403,16 @@ func (c *controller) designFly() {
 	}
 	c.flight, c.flightElapsed, c.last = flight, 0, 0
 	c.done, c.paused = false, false
-	// Settlement snapshot (G11-B4), same as throw().
+	// Settlement snapshot (G11-B4), same as throw(). This is a design
+	// test-flight: it never writes the classic ghost (checked in onLanding),
+	// but an in-progress official turn still records it (TS main.ts:2390 has
+	// no flightDesign exclusion), as does an active career challenge.
 	c.lastLaunch, c.lastPlane = launch, c.plane
+	c.flightDesign = true
+	c.designSnapshot = &st
+	if c.comp != nil && !c.compRecorded {
+		c.recordCompetitionThrow(toGameFlight(flight))
+	}
 	c.stage = "flight"
 	c.designNotice = ""
 	c.render()

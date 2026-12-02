@@ -8,9 +8,11 @@ import (
 	"strings"
 	"syscall/js"
 
+	"foldfly/internal/game"
 	"foldfly/internal/game/achievements"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
+	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
 	"foldfly/internal/paperdata"
 	"foldfly/internal/ui"
@@ -183,6 +185,28 @@ func (c *controller) throwLabel() string {
 		return c.t("再次投掷 →")
 	}
 	return c.t("投掷纸飞机 →")
+}
+
+// sharedMessage reports the score embedded in an opened #flight= link and
+// whether the current model reproduces it (TS main.ts:1415 parity), instead
+// of unconditionally claiming reproducibility.
+func (c *controller) sharedMessage() string {
+	if !c.shared || c.sharedResult == nil {
+		return c.text("当前模型可复现", "Current model reproduces this result")
+	}
+	r := c.sharedResult
+	score := c.text(
+		fmt.Sprintf("分享的成绩：%.1f m · %.1f s · 最高 %.1f m。", r.Distance, r.Duration, r.Height),
+		fmt.Sprintf("Shared result: %.1f m · %.1f s · peak %.1f m.", r.Distance, r.Duration, r.Height),
+	)
+	reproduced := false
+	if pf := c.previewFlight(); pf != nil && pf.Landed {
+		reproduced = share.MatchesSharedResult(*r, game.Result{Distance: pf.Distance, Duration: pf.Duration, Height: pf.Height})
+	}
+	if reproduced {
+		return score + c.text("当前模型可复现。", "The current model reproduces it.")
+	}
+	return score + c.text("当前模型结果不同，可能来自其他版本。", "The current model gives a different result, possibly from another version.")
 }
 
 func (c *controller) bind() {
@@ -459,10 +483,10 @@ func (c *controller) render() {
 	c.setText("#design-error", c.designNotice)
 	c.setText("#app-notice", c.notice)
 	c.setText("#challenge-result", c.challengeResult)
-	c.setText("#shared-result", c.text("当前模型可复现", "Current model reproduces this result"))
+	c.setText("#shared-result", c.sharedMessage())
 	for _, node := range c.all(".shared-result") {
 		if c.shared {
-			node.Set("textContent", c.text("当前模型可复现", "Current model reproduces this result"))
+			node.Set("textContent", c.sharedMessage())
 			node.Call("removeAttribute", "hidden")
 		}
 	}

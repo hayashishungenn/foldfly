@@ -113,9 +113,11 @@ func (c *controller) previewKey() string {
 	if c.comp != nil {
 		comp = fmt.Sprintf("%s/%d/%d/%s/%t", c.comp.ID, c.comp.CurrentPlayerIndex, c.comp.CurrentRound, c.comp.Status, c.compRecorded)
 	}
-	return fmt.Sprintf("%s|%d|%s|%s|%s|%d|%v|%v|%v|%v|%s|%s",
+	// The design snapshot lives and dies with flightDesign, so the flag alone
+	// keys it: a test-flight rehearsal must never reuse a preset preview.
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%d|%v|%v|%v|%v|%s|%s|%t",
 		c.plane, c.step, custom, c.paper, c.grade, c.gsm,
-		c.angle, c.speed, c.wind, c.cross, c.activeChallenge, comp)
+		c.angle, c.speed, c.wind, c.cross, c.activeChallenge, comp, c.flightDesign)
 }
 
 // previewFlight returns the dashed-rehearsal trajectory for the current
@@ -133,11 +135,17 @@ func (c *controller) previewFlight() *aero.Flight {
 	}
 	c.previewCacheKey = key
 	c.preview = nil
-	st, err := c.currentFoldState()
-	if err != nil {
-		return nil
+	// A design test-flight rehearses its frozen geometry, not the current
+	// fold state (otherwise the dashed line would describe another plane).
+	st := c.designSnapshot
+	if st == nil {
+		current, err := c.currentFoldState()
+		if err != nil {
+			return nil
+		}
+		st = &current
 	}
-	a, opts, err := c.buildSimInput(st)
+	a, opts, err := c.buildSimInput(*st)
 	if err != nil {
 		return nil
 	}
@@ -148,6 +156,26 @@ func (c *controller) previewFlight() *aero.Flight {
 	}
 	c.preview = &flight
 	return c.preview
+}
+
+// shareTrim reports the hangar trim for outgoing share links (TS
+// main.ts:1828 parity: encoded when any of the four knobs is non-zero). It
+// reads the same source as simTrim but never affects the simulation.
+func (c *controller) shareTrim() *share.TrimConfig {
+	if c.comp != nil || c.activeChallenge != "" || c.custom == nil {
+		return nil
+	}
+	v, ok := customVersion(*c.custom)
+	if !ok {
+		return nil
+	}
+	if v.Trim.DihedralLeft == 0 && v.Trim.DihedralRight == 0 && v.Trim.Winglet == 0 && v.Trim.TrailingEdge == 0 {
+		return nil
+	}
+	return &share.TrimConfig{
+		DihedralLeft: v.Trim.DihedralLeft, DihedralRight: v.Trim.DihedralRight,
+		Winglet: v.Trim.Winglet, TrailingEdge: v.Trim.TrailingEdge,
+	}
 }
 
 // simShapeKeep maps the selected paper grade to the solver shapeKeep gate
@@ -198,6 +226,10 @@ func (c *controller) throw() {
 	c.flight = flight
 	c.flightElapsed, c.last = 0, 0
 	c.done, c.paused = false, false
+	// A real throw leaves any design test-flight behind (TS clearFlightSession
+	// nulls flightDesign on every new session).
+	c.flightDesign = false
+	c.designSnapshot = nil
 	// Settlement snapshot (G11-B4): record what flew, with turn winds already
 	// resolved. onLanding and everything downstream reads this, never c.*.
 	c.lastLaunch, c.lastPlane = throw, c.plane
@@ -208,7 +240,10 @@ func (c *controller) throw() {
 func (c *controller) onLanding() {
 	result := toGameFlight(c.flight)
 	cat, err := game.LoadCatalog()
-	if err == nil && c.comp == nil && c.activeChallenge == "" {
+	// TS main.ts:2411 parity: only a free flight with the preset program
+	// writes the global ghost. Career challenges never pollute the classic
+	// ghost, and neither does a freestyle design test-flight.
+	if err == nil && c.comp == nil && c.activeChallenge == "" && !c.flightDesign {
 		signature := ""
 		if p, ok := cat.Plane(c.lastPlane); ok {
 			signature = p.Signature
@@ -221,10 +256,13 @@ func (c *controller) onLanding() {
 				if found {
 					current, _ = ghost.DecodeGhost(raw, mode)
 				}
-				if best := ghost.BestFlight(mode, current, &result); best != nil && (current == nil || best == current) {
-					c.storageSet(key, ghost.EncodeGhost(mode, *best))
-				} else if best != nil {
-					c.storageSet(key, ghost.EncodeGhost(mode, *best))
+				// TS bestFlight parity (main.ts:2415): the write happens only
+				// when the landing improves the record; an unimproved landing
+				// leaves storage untouched.
+				if best := ghost.BestFlight(mode, current, &result); best != nil && best != current {
+					if !c.storageSet(key, ghost.EncodeGhost(mode, *best)) {
+						c.notice = c.text("幽灵记录保存失败：浏览器存储不可用", "Ghost record save failed: browser storage unavailable")
+					}
 				}
 			}
 		}
@@ -232,7 +270,9 @@ func (c *controller) onLanding() {
 	if c.activeChallenge != "" {
 		c.completeChallenge(result)
 	}
-	if c.comp != nil {
+	// TS main.ts:2390 parity (!compThrowRecorded): a turn already settled —
+	// e.g. by a design test-flight at designFly time — is never recorded twice.
+	if c.comp != nil && !c.compRecorded {
 		c.recordCompetitionThrow(result)
 	}
 	c.loadGhosts()
@@ -245,29 +285,45 @@ func (c *controller) completeChallenge(result game.Flight) {
 		return
 	}
 	score := result.Distance
-	unit := "m"
+	unit := " m"
 	if ch.Event == competition.EventDuration {
-		score, unit = result.Duration, "s"
+		score, unit = result.Duration, " s"
 	} else if ch.Event == competition.EventAccuracy {
 		target := 14.0
 		if ch.TargetLine != nil {
 			target = *ch.TargetLine
 		}
-		score, unit = accuracyMiss(result, target), "m"
+		score, unit = accuracyMiss(result, target), " m"
 	}
+	// TS main.ts:2440/2442 parity: success and failure report different notes.
+	// A failed challenge must never claim completion or a saved record.
+	accuracy := ""
+	if ch.Event == competition.EventAccuracy {
+		accuracy = c.text("(距靶)", "(off target)")
+	}
+	goal := c.meta(career.GoalMeta(ch), "")
 	if career.IsMet(ch, result.Landed, score) {
+		saved := true
 		state, changed := career.Complete(c.careerState, ch, score, time.Now().UTC().Format(time.RFC3339))
 		if changed {
 			c.careerState = state
 			if b, err := career.Encode(state); err == nil {
-				c.storageSet(career.StorageKey, string(b))
+				saved = c.storageSet(career.StorageKey, string(b))
+			} else {
+				saved = false
 			}
 		}
+		c.challengeResult = i18n.Translate(c.lang, "关卡完成!本次 {score}{unit}{accuracy},目标 {goal} · 已写入生涯进度,回生涯页继续下一关", i18n.Vars{
+			"score": fmt.Sprintf("%.2f", score), "unit": unit, "accuracy": accuracy, "goal": goal,
+		})
+		if !saved {
+			c.notice = c.text("生涯进度保存失败：浏览器存储不可用", "Career progress save failed: browser storage unavailable")
+		}
+	} else {
+		c.challengeResult = i18n.Translate(c.lang, "未达标:本次 {score}{unit}{accuracy},目标 {goal} · 调整后再试", i18n.Vars{
+			"score": fmt.Sprintf("%.2f", score), "unit": unit, "accuracy": accuracy, "goal": goal,
+		})
 	}
-	goal := c.meta(career.GoalMeta(ch), "")
-	c.challengeResult = i18n.Translate(c.lang, "关卡完成!本次 {score}{unit}{accuracy},目标 {goal} · 已写入生涯进度,回生涯页继续下一关", i18n.Vars{
-		"score": fmt.Sprintf("%.2f", score), "unit": unit, "accuracy": "", "goal": goal,
-	})
 	c.setText("#challenge-result", c.challengeResult)
 }
 
@@ -340,7 +396,9 @@ func (c *controller) updatePB(record competition.ThrowRecord) {
 		RecordedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if encoded, err := competition.EncodePb(pb); err == nil {
-		c.storageSet(key, encoded)
+		if !c.storageSet(key, encoded) {
+			c.notice = c.text("最佳成绩保存失败：浏览器存储不可用", "Personal best save failed: browser storage unavailable")
+		}
 	}
 }
 
@@ -380,8 +438,14 @@ func (c *controller) loadGhosts() {
 			if !ok {
 				continue
 			}
-			_, raw, _, found := ghost.Lookup(c.storageGet, plane, mode, p.Signature)
+			_, raw, keyInfo, found := ghost.Lookup(c.storageGet, plane, mode, p.Signature)
 			if !found {
+				continue
+			}
+			// Defense in depth: the lookup key is already built from the
+			// catalog signature, and Verify re-pins the plane/signature
+			// binding on every read path (G11-B5 ghost version binding).
+			if !keyInfo.Verify(cat) {
 				continue
 			}
 			flight, info := ghost.DecodeGhost(raw, mode)
@@ -448,6 +512,10 @@ func (c *controller) startChallenge(id string) {
 	c.wind, c.cross = ch.Wind, ch.Crosswind
 	c.challengeResult = ""
 	c.saveConfig()
+	// A career challenge is a new session: it ends any official match, like
+	// starting a match clears the active challenge.
+	c.comp = nil
+	c.compRecorded = false
 	c.abandonFlight()
 	c.gotoFold()
 	c.stage = "flight"
@@ -455,6 +523,13 @@ func (c *controller) startChallenge(id string) {
 }
 
 func (c *controller) startCompetition() {
+	// Custom hangar planes cannot enter official matches (TS comp-setup only
+	// offers catalog planes): fall back to the classic dart. The custom stays
+	// loaded for free flight — the sim bypass ignores it while racing.
+	if programs, err := fold.AllPlaneSteps(); err != nil || len(programs[c.plane]) == 0 {
+		c.plane = "dart"
+		c.notice = c.text("自定机型不能参加正式比赛，已切回经典机型", "Custom planes cannot enter official matches; switched back to the classic dart")
+	}
 	players := make([]competition.Player, 0, c.compPlayers)
 	for i := 0; i < c.compPlayers; i++ {
 		name := c.compNames[i]
@@ -499,6 +574,8 @@ func (c *controller) abandonFlight() {
 	c.flight = aero.Flight{}
 	c.flightElapsed, c.last, c.done, c.paused = 0, 0, false, false
 	c.lastLaunch, c.lastPlane = game.Throw{}, ""
+	c.flightDesign = false
+	c.designSnapshot = nil
 }
 
 func (c *controller) nextTurn() {
@@ -582,11 +659,33 @@ func (c *controller) shareFlight() {
 		return
 	}
 	fe, fm := game.CurrentFoldEngineVersion, game.CurrentFlightModelVersion
-	hash, err := share.EncodeFlight(share.SharedFlight{
+	// TS main.ts:1816-1832 parity: the link carries grade, trim (when the
+	// hangar trim is non-default), the active challenge and the settled
+	// result. Crosswind is omitted when zero so decoding resets it.
+	// The link carries the program's full step count (TS main.ts:1829), not
+	// the in-progress fold cursor: decoding validates Step == plane.Steps.
+	grade := c.grade
+	var cross *float64
+	if c.cross != 0 {
+		cross = &c.cross
+	}
+	shared := share.SharedFlight{
 		Version: 1, Plane: c.plane, Paper: c.paper, Gsm: float64(c.gsm),
-		Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: &c.cross,
-		Step: c.step, FoldSignature: p.Signature, FoldEngineVersion: &fe, ModelVersion: &fm,
-	})
+		Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: cross,
+		Grade: &grade, Step: p.Steps, FoldSignature: p.Signature,
+		FoldEngineVersion: &fe, ModelVersion: &fm,
+	}
+	if sharedTrim := c.shareTrim(); sharedTrim != nil {
+		shared.Trim = sharedTrim
+	}
+	if c.activeChallenge != "" {
+		shared.Challenge = &c.activeChallenge
+	}
+	if c.done {
+		finished := toGameFlight(c.flight)
+		shared.Result = share.ResultForShare(&finished, true, nil)
+	}
+	hash, err := share.EncodeFlight(shared)
 	if err != nil {
 		return
 	}

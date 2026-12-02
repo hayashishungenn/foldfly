@@ -56,6 +56,14 @@ type controller struct {
 	// state, so mid-flight slider/paper edits cannot rewrite history.
 	lastLaunch game.Throw
 	lastPlane  string
+	// flightDesign marks a freestyle design test-flight (G11-B5): its landing
+	// never writes the classic ghost (TS 2411 !flightDesign parity) but still
+	// settles an in-progress official turn or career challenge like TS.
+	flightDesign bool
+	// designSnapshot freezes the design geometry at test time so the dashed
+	// rehearsal keeps matching what actually flew (B3 preview key promise),
+	// even if the workbench is edited afterwards.
+	designSnapshot *fold.FoldState
 
 	design       share.Design
 	designFirst  *[2]float64
@@ -87,6 +95,9 @@ type controller struct {
 
 	ghosts       map[string]*game.Flight
 	achievements map[string]bool
+	// sharedResult carries the score embedded in an opened #flight= link,
+	// compared against the local replay (TS sharedResult/MatchesSharedResult).
+	sharedResult *game.Result
 
 	raf js.Func
 }
@@ -195,12 +206,25 @@ func (c *controller) applyShared(s *share.SharedFlight) {
 	}
 	c.paper, c.gsm = s.Paper, int(s.Gsm)
 	c.angle, c.speed, c.wind = s.Angle, s.Speed, s.Wind
+	// TS main.ts:490 parity: an absent crosswind resets to zero instead of
+	// keeping a stale slider value.
 	if s.Crosswind != nil {
 		c.cross = *s.Crosswind
+	} else {
+		c.cross = 0
 	}
 	if s.Grade != nil {
 		c.grade = *s.Grade
 	}
+	// The free-challenge selector (TS `challenge`) has no Go counterpart yet
+	// (G11-A matrix item): the link challenge is validated but not applied.
+	// Workshop adjustments (trim/creases/foldQuality) have no engine path
+	// before G11-C, so a link carrying them flies unadjusted and says so
+	// instead of silently diverging from the link intent.
+	if s.Trim != nil || len(s.Creases) > 0 || (s.FoldQuality != nil && *s.FoldQuality != 1) {
+		c.notice = c.text("分享链接含工作台调校，当前版本暂未应用，结果可能与链接不一致", "This share link carries workshop adjustments, which this version does not apply yet; results may differ")
+	}
+	c.sharedResult = s.Result
 }
 
 func (c *controller) saveConfig() {
