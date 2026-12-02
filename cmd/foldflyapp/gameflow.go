@@ -23,7 +23,7 @@ import (
 	"foldfly/internal/ui"
 )
 
-func toGameFlight(f aero.Flight, drift float64) game.Flight {
+func toGameFlight(f aero.Flight) game.Flight {
 	samples := make([]game.Sample, 0, len(f.Samples))
 	for _, s := range f.Samples {
 		z, psi, phi := s.Z, s.Psi, s.Phi
@@ -35,7 +35,7 @@ func toGameFlight(f aero.Flight, drift float64) game.Flight {
 	}
 	return game.Flight{
 		Distance: f.Distance, Duration: f.Duration, Height: f.Height,
-		Landed: f.Landed, Drift: drift, Samples: samples,
+		Landed: f.Landed, Drift: f.Drift, Samples: samples,
 	}
 }
 
@@ -48,14 +48,13 @@ func (c *controller) simulate(throw game.Throw) (aero.Flight, game.Flight, error
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
-	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind})
+	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind, Crosswind: throw.Crosswind})
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
-	// Crosswind is an environmental drift channel; it never rescales the
-	// geometry-derived aerodynamic coefficients.
-	drift := throw.Crosswind * flight.Duration * 0.25
-	return flight, toGameFlight(flight, drift), nil
+	// Drift is the physics-integrated lateral displacement (flight.Drift),
+	// never an app-layer estimate.
+	return flight, toGameFlight(flight), nil
 }
 
 func (c *controller) throw() {
@@ -80,8 +79,7 @@ func (c *controller) throw() {
 }
 
 func (c *controller) onLanding() {
-	drift := c.cross * c.flight.Duration * 0.25
-	result := toGameFlight(c.flight, drift)
+	result := toGameFlight(c.flight)
 	cat, err := game.LoadCatalog()
 	if err == nil && c.comp == nil && c.activeChallenge == "" {
 		signature := ""

@@ -49,6 +49,13 @@ type Solution struct {
 	TotalAerodynamicForce Vec3
 	LiftDirection         Vec3
 	DragDirection         Vec3
+	// Lateral moments (TS solver.solveAero parity). Only consumed by the
+	// lateral branch of Simulate; zero for symmetric longitudinal states.
+	// PitchMoment is about the trimmed angle; the integrator normalizes it
+	// by PitchInertia (TS parity).
+	PitchMoment float64
+	YawMoment   float64
+	RollMoment  float64
 }
 
 // SolverContext is prepared once per flight from geometry and options.
@@ -76,12 +83,23 @@ func PrepareSolver(a model.Aero, dragModel string, heightMoment bool) SolverCont
 	penetratorMode := cambered * smoothstep(0.095, 0.12, sm) * smoothstep(1.08, 1.40, slenderness)
 	distanceGliderMode := cambered * (1 - enduranceMode) * (1 - penetratorMode) * smoothstep(0.92, 1.04, slenderness) * smoothstep(0.088, 0.068, sm)
 	clSlope := (math.Pi * ar) / (1 + math.Sqrt(1+(ar/2)*(ar/2)))
+	span := math.Max(1e-4, a.Span)
+	cyBeta := 1.1 * (1 + 0.5*math.Min(1, bodyRatio))
+	// Lateral gates: TS solver.prepareSolver parity (keel/cgDepth/dihedral
+	// proxies, all geometry-derived). See src/aero/solver.ts.
+	cnBeta := math.Pi * (a.KeelAftArea * a.KeelAftLever) / math.Max(1e-6, a.WingArea*span)
+	cnrNorm := -2*cnBeta*(a.KeelAftLever/span) - cyBeta/3
 	return SolverContext{
 		Aero: a,
 		Gates: GateValues{
 			Cambered: cambered, EnduranceMode: enduranceMode, PenetratorMode: penetratorMode,
 			DistanceGliderMode: distanceGliderMode, ShapeKeep: 1, ClSlope: clSlope,
 			AR: ar, Slenderness: slenderness, BodyRatio: bodyRatio, ForceLift: 1, ForceDrag: 1,
+			CyBeta: cyBeta, CnBeta: cnBeta, CnrNorm: cnrNorm,
+			ClBeta:      -1.1 * (a.BodySideArea * math.Max(0, a.CGDepth)) / math.Max(1e-6, a.WingArea*span),
+			ClpNorm:     -2.2 * (ar / (ar + 1.5)),
+			RollInertia: math.Max(1e-12, a.Mass*(span/4)*(span/4)),
+			YawInertia:  math.Max(1e-12, a.PitchInertia+a.Mass*(span/4)*(span/4)),
 		},
 		HeightMoment: heightMoment,
 		DragModel:    dragModel,
@@ -138,6 +156,7 @@ func SolveAero(ctx SolverContext, state PhysicsState, env Environment) Solution 
 	baseCl, baseCd := Coefficients(alpha, a, v, ctx.DragModel)
 	cl := baseCl * ctx.Gates.ForceLift
 	cd := baseCd * ctx.Gates.ForceDrag
+	trim, effectiveRate := 0.0, state.AngularVelocity.Pitch
 	if ctx.Gates.Cambered != 0 && v >= 1e-4 && !ctx.Baseline {
 		gamma := math.Atan2(relative.Y, math.Hypot(relative.X, relative.Z))
 		corr := EmpiricalCorrectionsOf(EmpiricalInput{
@@ -148,19 +167,41 @@ func SolveAero(ctx SolverContext, state PhysicsState, env Environment) Solution 
 			BaseCl: baseCl, BaseCd: baseCd,
 		})
 		cl, cd = corr.CL, corr.CD
+		trim, effectiveRate = corr.Trim, corr.EffectiveRate
 	}
 	lift := q * cl
 	drag := q * cd
-	cyBeta := 1.1 * (1 + 0.5*math.Min(1, ctx.Gates.BodyRatio))
-	sideForce := q * cyBeta * math.Sin(beta)
+	sideForce := q * ctx.Gates.CyBeta * math.Sin(beta)
 	total := Vec3{
 		X: lift*(math.Cos(phi)*liftDir.X+math.Sin(phi)*r.X) - drag*airDir.X - sideForce*r.X,
 		Y: lift*(math.Cos(phi)*liftDir.Y+math.Sin(phi)*r.Y) - drag*airDir.Y - sideForce*r.Y,
 		Z: lift*(math.Cos(phi)*liftDir.Z+math.Sin(phi)*r.Z) - drag*airDir.Z - sideForce*r.Z,
 	}
+	// Pitch moment about the trimmed angle (TS parity: the lateral branch of
+	// the integrator normalizes this by pitchInertia, like TS).
+	// Recomputed here so the integrator need not re-derive trim.
+	momentAlpha := alpha - trim
+	momentCl, momentCd := Coefficients(momentAlpha, a, v, ctx.DragModel)
+	normal := momentCl*ctx.Gates.ForceLift*math.Cos(momentAlpha) + momentCd*ctx.Gates.ForceDrag*math.Sin(momentAlpha)
+	axial := momentCd*ctx.Gates.ForceDrag*math.Cos(momentAlpha) - momentCl*ctx.Gates.ForceLift*math.Sin(momentAlpha)
+	pressureY := a.WingCentroid.Y + (a.AerodynamicCenter.Y-a.WingCentroid.Y)*math.Cos(momentAlpha)
+	lever := pressureY - a.CG.Y
+	slope := 2 * math.Pi * ctx.Gates.AR / (ctx.Gates.AR + 2)
+	extra := 0.0
+	if ctx.HeightMoment {
+		extra = axial * a.CGDepth
+	}
+	pitchMoment := q * a.WingArea * (-normal*lever - slope*effectiveRate*a.WingPitchSecondMoment/math.Max(v, 1e-6) + extra)
+	// Lateral moments: TS solver.solveAero parity. qMoment uses span (not
+	// wing area); gravity term restores upright roll via cgDepth.
+	qMoment := q * a.Span
+	yawMoment := qMoment * (ctx.Gates.CnBeta*math.Sin(beta) + ctx.Gates.CnrNorm*(state.AngularVelocity.Yaw*a.Span/(2*math.Max(v, 0.5))))
+	rollMoment := qMoment*(ctx.Gates.ClBeta*math.Sin(beta)+ctx.Gates.ClpNorm*(state.AngularVelocity.Roll*a.Span/(2*math.Max(v, 0.5)))) -
+		a.Mass*GRAVITY*math.Max(0, a.CGDepth)*math.Sin(phi)
 	return Solution{
 		RelativeVelocity: relative, RelativeSpeed: v, Alpha: alpha, Beta: beta,
 		DynamicPressure: q, CL: cl, CD: cd, TotalAerodynamicForce: total,
 		LiftDirection: liftDir, DragDirection: dragDir,
+		PitchMoment: pitchMoment, YawMoment: yawMoment, RollMoment: rollMoment,
 	}
 }

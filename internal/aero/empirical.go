@@ -15,6 +15,16 @@ type GateValues struct {
 	BodyRatio          float64
 	ForceLift          float64
 	ForceDrag          float64
+	// Lateral gates (ported from TS solver.prepareSolver; geometry-derived,
+	// no tuned coefficients). Consumed only by the lateral branch of
+	// Simulate; the longitudinal fast path is untouched.
+	CyBeta      float64
+	CnBeta      float64
+	CnrNorm     float64
+	ClBeta      float64
+	ClpNorm     float64
+	RollInertia float64
+	YawInertia  float64
 }
 
 // EmpiricalInput is assembled by the caller in the original operand order.

@@ -122,9 +122,7 @@ func TestPrepareSolverUsesGeometryOnly(t *testing.T) {
 	}
 }
 
-func TestSimulateRejectsLateralPath(t *testing.T) {
-	a := goldenAero(t, "dart", 80)
-	if _, err := Simulate(a, model.Throw{Angle: 20, Speed: 8, Crosswind: 1}); err == nil {
-		t.Fatal("lateral path must not silently degrade")
-	}
-}
+// TestSimulateRejectsLateralPath was removed in G11-B1: the lateral path is
+// no longer rejected but simulated (TS parity, see lateral_test.go).
+// Out-of-envelope crosswind is still rejected; that contract now lives in
+// TestSimulateCrosswindValidation.

@@ -355,7 +355,7 @@ func (c *controller) designFly() {
 		c.render()
 		return
 	}
-	flight, err := aero.Simulate(a, model.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind})
+	flight, err := aero.Simulate(a, model.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross})
 	if err != nil {
 		c.designNotice = c.t("无效的投掷参数")
 		c.render()
