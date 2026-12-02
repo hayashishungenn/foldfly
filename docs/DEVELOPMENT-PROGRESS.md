@@ -23,7 +23,7 @@
 | G11-B4 | G11 | 结算参数来源（禁从可变 UI 状态重读） | P1 | DONE | `9e3cce1` | throw时快照lastLaunch/lastPlane，结算只读快照；官方赛/生涯环境进sim（建赛用当前纸，弃a4硬编码）；新会话抛弃旧轨迹；幽灵读快照机型；mid-flight切自定机型打挑战记B5；share缺grade/result记B5 |
 | G11-B5 | G11 | 生涯失败显示成功 / 自定义机型污染经典纪录 / 模式间污染 / 写入失败提示 / 幽灵版本绑定 | P0 | DONE | `b928b62` | 生涯成功/失败分支、生涯官方 bypass custom、flightDesign 隔离＋快照预演、按改进写幽灵＋写失败提示、share 编码 grade/result/trim、shared-result 按 MatchesSharedResult 判定 |
 | G11-C | G11 | 折纸工作台能力恢复 | P1 | DONE | – | 引擎 C-1..C-6 落地（adjustProgram/offset/workshop 状态机/试飞门禁/兼容预检＋单测）；接线：全局 trim（链接/机库播种＋sliders）、调校进真实几何、设计试飞门禁、折纸入口预检；残差记 G11-E：指针手折交互 C-7、自动演示 C-8、live 草稿存取 C-11 |
-| G11-D | G11 | 自由设计与机库等价 | P1 | TODO | – | 前置：G11-A |
+| G11-D | G11 | 自由设计与机库等价 | P1 | IN_PROGRESS | – | R0 矩阵已落盘（REVIEW-LOG）：P0×1 机库保存永不新增版本＋丢 trim；P1×5 种/层/展翼开关、快照吸附＋引导＋提交预检、撤销/清空/存取、试飞 trim 重置、机库搜索/收藏/删除；P2×3 设计分享反馈、隔离区查看/丢弃/文件导入、版本对比详情面板。R1 起串行修复 |
 | G11-E | G11 | 试飞/渲染/音效完整接线 | P1 | TODO | – | 前置：G11-A |
 | G11-F | G11 | 存档世代原子切换（f5-a6→f6-a7） | P0 | TODO | – | 前置：G11-B…E 证据齐 |
 | G11-G | G11 | E2E 等价与完整验收（30/30 对标） | P0 | TODO | – | 前置：G11-F |
