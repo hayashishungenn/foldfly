@@ -197,6 +197,9 @@ func (c *controller) foldAnimFrames(program []fold.FoldStep, cursor fold.Cursor)
 		ops = []fold.FoldOperation{stepDef.FoldOperation}
 	}
 	sub := cursor.SubOp
+	if c.foldForceFull {
+		sub = 0
+	}
 	if sub < 0 {
 		sub = 0
 	}
@@ -243,7 +246,10 @@ func (c *controller) syncFoldCanvasClass() {
 	})
 }
 func (c *controller) foldInteraction(program []fold.FoldStep, cursor fold.Cursor) *render2d.FoldInteraction {
-	if !c.manualMode || cursor.Step >= len(program) {
+	// TS drawFold parity (main.ts:1896): the target resolves whenever the
+	// folded view is mid-program, independent of the manual mode; the mode
+	// (plus the auto full-step flag) only flips the Manual marker.
+	if cursor.Step >= len(program) {
 		return nil
 	}
 	target, err := fold.ResolveInteractiveTarget(c.sheet(), program, fold.Cursor{Step: cursor.Step, SubOp: cursor.SubOp})
@@ -259,7 +265,7 @@ func (c *controller) foldInteraction(program []fold.FoldStep, cursor fold.Cursor
 		moving = append(moving, render2d.FoldLayer{Points: pts})
 	}
 	return &render2d.FoldInteraction{
-		Manual: true, ShowHint: c.foldHint, DragStatus: string(c.dragStatus),
+		Manual: c.manualMode && !c.foldForceFull, ShowHint: c.foldHint, DragStatus: string(c.dragStatus),
 		Target: &render2d.FoldInteractionTarget{
 			Kind:        target.Kind,
 			GrabPoint:   render2d.Point{X: target.GrabPoint.X, Y: target.GrabPoint.Y},

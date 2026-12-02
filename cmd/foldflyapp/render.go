@@ -182,6 +182,7 @@ func (c *controller) enterFold(d *draft.WorkshopDraft) {
 	c.manualMode, c.freeChallenge = manual, challenge
 	c.foldProgress, c.dragStatus = 0, fold.DragIdle
 	c.foldHint, c.foldAnimating, c.autoFold = false, false, false
+	c.clearAutoTimer()
 	c.trim = paper.TrimConfig{}
 	c.shared = false
 	c.abandonFlight()

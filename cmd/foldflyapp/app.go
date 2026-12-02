@@ -111,6 +111,15 @@ type controller struct {
 	foldDragStart   fold.Point
 	foldDragTarget  *fold.InteractiveTarget
 	foldDragProgram []fold.FoldStep
+	// Auto-demo loop state (C-8): the repeating single-step advance, its
+	// 250ms chain timer and the full-step animation flag consumed by draw.
+	// foldForceFull mirrors the TS drawFold forceFullStepAnim argument:
+	// whole-step auto ticks animate from sub-op 0 with a non-manual
+	// interaction input.
+	foldForceFull bool
+	autoTimerID   int
+	autoTimerOn   bool
+	autoTimerFn   js.Func
 	// activeGhostPath freezes the ghost overlay at throw time (TS activeGhost
 	// parity); celebrate marks a beaten-record landing for the confetti pass.
 	activeGhostPath *render2d.FlightPath

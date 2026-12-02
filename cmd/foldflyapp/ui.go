@@ -584,6 +584,7 @@ func (c *controller) action(id string, node js.Value) {
 			break
 		}
 		if program, err := c.foldProgram(); err == nil {
+			c.stopAutoFold()
 			c.commitWorkshopFold(draft.Snapshot{Step: len(program)}, nil)
 		}
 		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
@@ -591,8 +592,7 @@ func (c *controller) action(id string, node js.Value) {
 		c.render()
 	case "fold-next":
 		// TS #next parity (main.ts:1093): at completion the stage hands off
-		// to the aim screen, otherwise the current step commits instantly.
-		// (R2d upgrades the mid-fold commit to the animated advance.)
+		// to the aim screen, otherwise one animated advance tick plays.
 		if c.foldAnimating {
 			break
 		}
@@ -602,22 +602,13 @@ func (c *controller) action(id string, node js.Value) {
 			c.render()
 			break
 		}
-		cursor := c.foldCursor(len(program))
-		if cursor.Step >= len(program) {
+		if c.foldCursor(len(program)).Step >= len(program) {
+			c.stopAutoFold()
 			c.stage = "ready"
 			c.render()
 			break
 		}
-		var next draft.Snapshot
-		if cursor.SubOp > 0 {
-			ns, no := draft.NextCursor(cursor.Step, cursor.SubOp, program)
-			next = draft.Snapshot{Step: ns, SubOp: no}
-		} else {
-			next = draft.Snapshot{Step: cursor.Step + 1}
-		}
-		c.commitWorkshopFold(next, nil)
-		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
-		c.render()
+		c.advanceFold()
 	case "next":
 		c.stage = "flight"
 		c.render()
@@ -646,6 +637,7 @@ func (c *controller) action(id string, node js.Value) {
 			c.foldHistory.Cursor = draft.SnapshotAt(c.foldHistory.Cursor, previous.Cursor, nil)
 		}
 		c.saveWorkshopProgress()
+		c.stopAutoFold()
 		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.render()
 	case "fold-redo":
@@ -654,20 +646,24 @@ func (c *controller) action(id string, node js.Value) {
 		}
 		c.foldHistory = draft.RedoHistory(c.foldHistory)
 		c.saveWorkshopProgress()
+		c.stopAutoFold()
 		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.render()
 	case "fold-hint":
 		if c.foldAnimating {
 			break
 		}
+		// TS hint parity (main.ts:1067): toggling the hint never stops the
+		// loop; a pending tick still advances and resets the hint on commit.
 		c.foldHint = !c.foldHint
 		c.render()
 	case "toggle-fold-mode":
-		// TS toggle-fold-mode parity (main.ts:1015): flip the mode, persist
-		// it, and drop transient interaction state. (auto=false lands in R2d.)
+		// TS toggle-fold-mode parity (main.ts:1015): stop the loop, flip the
+		// mode, persist it, and drop transient interaction state.
 		if c.foldAnimating {
 			break
 		}
+		c.stopAutoFold()
 		c.manualMode = !c.manualMode
 		c.saveWorkshopProgress()
 		c.foldProgress, c.dragStatus = 0, fold.DragIdle
@@ -693,6 +689,7 @@ func (c *controller) action(id string, node js.Value) {
 			target = len(program)
 		}
 		c.commitWorkshopFold(draft.Snapshot{Step: target}, nil)
+		c.stopAutoFold()
 		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.render()
 	case "resume-fold":
@@ -700,11 +697,28 @@ func (c *controller) action(id string, node js.Value) {
 	case "continue-fold":
 		c.gotoFold()
 	case "fold-auto":
-		c.notice = c.t("自动演示")
-		c.render()
+		// TS auto parity (main.ts:1073): toggle the loop. Stopping
+		// mid-animation only flips the button back without disturbing the
+		// running tick; the tick sees autoFold=false and does not reschedule.
+		if c.foldAnimating && !c.autoFold {
+			break
+		}
+		if program, err := c.foldProgram(); err != nil || c.foldCursor(len(program)).Step >= len(program) {
+			break
+		}
+		c.autoFold = !c.autoFold
+		c.clearAutoTimer()
+		if c.autoFold {
+			c.advanceFold()
+		} else if !c.foldAnimating {
+			c.render()
+		} else {
+			c.setText("#auto", c.t("自动演示"))
+		}
 	case "fold-workshop":
 		// TS fold-workshop parity (main.ts:913): the workshop is the paper
-		// stage, not the design stage.
+		// stage, not the design stage. Leaving the stage stops the loop.
+		c.stopAutoFold()
 		c.stage = "paper"
 		c.render()
 	}
@@ -1034,9 +1048,9 @@ func (c *controller) renderFoldStage() {
 		autoLabel = c.t("停止演示")
 	}
 	c.setText("#auto", autoLabel)
-	// R2d refines this with the auto-loop exemption (TS animating && !auto):
-	// with no loop yet, any animation locks the demo button.
-	c.setDisabled("#auto", step >= n || c.foldAnimating)
+	// TS auto-button parity (main.ts:892): the loop keeps its own button
+	// live mid-animation so the run can be stopped; anything else locks it.
+	c.setDisabled("#auto", step >= n || (c.foldAnimating && !c.autoFold))
 	c.visible("#finish-fold", step < n)
 	c.setDisabled("#finish-fold", c.foldAnimating)
 	c.setDisabled("#fold-workshop", c.foldAnimating)
