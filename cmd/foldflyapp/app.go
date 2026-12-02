@@ -103,6 +103,14 @@ type controller struct {
 	autoFold           bool
 	workshopDraftSaved bool
 	freeChallenge      string
+	// Fold hand-drag gesture state (C-7): the active pointer, its press
+	// point in sheet coordinates, the resolved target and the program it
+	// was resolved against (for the commit-time next-cursor step).
+	foldDragOn      bool
+	foldDragID      int
+	foldDragStart   fold.Point
+	foldDragTarget  *fold.InteractiveTarget
+	foldDragProgram []fold.FoldStep
 	// activeGhostPath freezes the ghost overlay at throw time (TS activeGhost
 	// parity); celebrate marks a beaten-record landing for the confetti pass.
 	activeGhostPath *render2d.FlightPath

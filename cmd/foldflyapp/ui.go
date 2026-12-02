@@ -324,22 +324,27 @@ func (c *controller) bind() {
 			c.renderLists()
 		}
 	})
-	// Drag-to-throw slingshot (E-2): delegated at the document level so the
-	// handlers survive canvas re-mounts; dragDown gates on stage and mode.
+	// Drag-to-throw slingshot (E-2) and fold hand-drag (C-7), both delegated
+	// at the document level so the handlers survive canvas re-mounts. Each
+	// gates on its own stage, so the two gestures never overlap.
 	c.bridge.OnGlobal("pointerdown", func(e js.Value) {
 		defer func() { _ = recover() }()
+		c.foldDown(e)
 		c.dragDown(e)
 	})
 	c.bridge.OnGlobal("pointermove", func(e js.Value) {
 		defer func() { _ = recover() }()
+		c.foldMove(e)
 		c.dragMove(e)
 	})
 	c.bridge.OnGlobal("pointerup", func(e js.Value) {
 		defer func() { _ = recover() }()
+		c.foldUp(e, false)
 		c.dragUp(e, false)
 	})
 	c.bridge.OnGlobal("pointercancel", func(e js.Value) {
 		defer func() { _ = recover() }()
+		c.foldUp(e, true)
 		c.dragUp(e, true)
 	})
 }
@@ -652,11 +657,17 @@ func (c *controller) action(id string, node js.Value) {
 		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.render()
 	case "fold-hint":
+		if c.foldAnimating {
+			break
+		}
 		c.foldHint = !c.foldHint
 		c.render()
 	case "toggle-fold-mode":
 		// TS toggle-fold-mode parity (main.ts:1015): flip the mode, persist
 		// it, and drop transient interaction state. (auto=false lands in R2d.)
+		if c.foldAnimating {
+			break
+		}
 		c.manualMode = !c.manualMode
 		c.saveWorkshopProgress()
 		c.foldProgress, c.dragStatus = 0, fold.DragIdle
