@@ -18,6 +18,7 @@ import (
 	"foldfly/internal/i18n"
 	"foldfly/internal/paper"
 	foldjs "foldfly/internal/platform/js"
+	"foldfly/internal/render2d"
 )
 
 // controller is the single owner of UI state. Engine work stays in the pure
@@ -72,6 +73,25 @@ type controller struct {
 	// rehearsal keeps matching what actually flew (B3 preview key promise),
 	// even if the workbench is edited afterwards.
 	designSnapshot *fold.FoldState
+	// charging/drag* is the drag-to-throw slingshot state (E-2): the anchor
+	// in 960x600 canvas space, the active pointer, and the resolved throw.
+	// Sliders keep their values until release; dragFlight rehearses the
+	// dragged values without touching the cached dashed preview.
+	charging        bool
+	chargeHasID     bool
+	chargePointerID int
+	chargeAnchor    render2d.Point
+	dragAngle       float64
+	dragSpeed       float64
+	dragRatio       float64
+	dragReady       bool
+	dragPointer     render2d.Point
+	dragPull        render2d.Point
+	dragFlight      *aero.Flight
+	// activeGhostPath freezes the ghost overlay at throw time (TS activeGhost
+	// parity); celebrate marks a beaten-record landing for the confetti pass.
+	activeGhostPath *render2d.FlightPath
+	celebrate       bool
 
 	design      share.Design
 	designFirst *[2]float64

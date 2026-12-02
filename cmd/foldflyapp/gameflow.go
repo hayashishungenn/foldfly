@@ -220,6 +220,11 @@ func (c *controller) throw() {
 	// nulls flightDesign on every new session).
 	c.flightDesign = false
 	c.designSnapshot = nil
+	// TS launchNow parity: the ghost overlay freezes to the pre-throw lookup
+	// and any previous celebration ends with the new session.
+	c.activeGhostPath = c.displayGhostPath()
+	c.celebrate = false
+	c.clearCharge()
 	// Settlement snapshot (G11-B4): record what flew, with turn winds already
 	// resolved. onLanding and everything downstream reads this, never c.*.
 	c.lastLaunch, c.lastPlane = throw, c.plane
@@ -230,6 +235,17 @@ func (c *controller) throw() {
 func (c *controller) onLanding() {
 	result := toGameFlight(c.flight)
 	cat, err := game.LoadCatalog()
+	// TS main.ts:2406 parity: a non-official beaten record lands with a
+	// celebration. The comparison runs against the stored bests before the
+	// write below refreshes them.
+	if c.comp == nil && result.Landed && !c.flightDesign {
+		if prev, ok := c.ghosts[c.lastPlane+"/distance"]; !ok || prev == nil || result.Distance > prev.Distance {
+			c.celebrate = true
+		}
+		if prev, ok := c.ghosts[c.lastPlane+"/duration"]; !ok || prev == nil || result.Duration > prev.Duration {
+			c.celebrate = true
+		}
+	}
 	// TS main.ts:2411 parity: only a free flight with the preset program
 	// writes the global ghost. Career challenges never pollute the classic
 	// ghost, and neither does a freestyle design test-flight.
@@ -293,6 +309,8 @@ func (c *controller) completeChallenge(result game.Flight) {
 	}
 	goal := c.meta(career.GoalMeta(ch), "")
 	if career.IsMet(ch, result.Landed, score) {
+		// A beaten career challenge celebrates like a beaten free record.
+		c.celebrate = true
 		saved := true
 		state, changed := career.Complete(c.careerState, ch, score, time.Now().UTC().Format(time.RFC3339))
 		if changed {
@@ -566,6 +584,8 @@ func (c *controller) abandonFlight() {
 	c.lastLaunch, c.lastPlane = game.Throw{}, ""
 	c.flightDesign = false
 	c.designSnapshot = nil
+	c.clearCharge()
+	c.celebrate = false
 }
 
 func (c *controller) nextTurn() {

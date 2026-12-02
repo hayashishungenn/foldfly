@@ -254,6 +254,11 @@ func (c *controller) draw() {
 			if pf := c.previewFlight(); pf != nil {
 				preview = flightPathOf(*pf)
 			}
+			// While aiming, the dragged values rehearse instead of the
+			// slider configuration (TS chargePreview parity).
+			if c.charging && c.dragFlight != nil {
+				preview = flightPathOf(*c.dragFlight)
+			}
 		}
 		actual := flightPathOf(path)
 		actual.Landed, actual.Distance = finished, path.Distance
@@ -265,6 +270,7 @@ func (c *controller) draw() {
 			Launch:  &render2d.Launch{Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind, Angle: launch.Angle},
 			Options: render2d.FlightOptions{HidePreview: hidePreview},
 			Lang:    c.lang,
+			Ghost:   c.flightGhost(), Charge: c.chargeState(), Celebrate: c.celebrate,
 		})
 		if err == nil {
 			stream = built
@@ -554,6 +560,10 @@ func (c *controller) designFly() {
 	}
 	c.flight, c.flightElapsed, c.last = flight, 0, 0
 	c.done, c.paused = false, false
+	// A design test-flight is its own session: drop any aim or celebration
+	// carried over from free flight.
+	c.clearCharge()
+	c.celebrate = false
 	// TS design-fly parity (main.ts:855): a test-flight always starts from
 	// zero tuning; the workbench tuning (if any) stays on the free-flight
 	// sliders instead of leaking into the design's flight.

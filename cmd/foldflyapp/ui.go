@@ -309,6 +309,24 @@ func (c *controller) bind() {
 			c.renderLists()
 		}
 	})
+	// Drag-to-throw slingshot (E-2): delegated at the document level so the
+	// handlers survive canvas re-mounts; dragDown gates on stage and mode.
+	c.bridge.OnGlobal("pointerdown", func(e js.Value) {
+		defer func() { _ = recover() }()
+		c.dragDown(e)
+	})
+	c.bridge.OnGlobal("pointermove", func(e js.Value) {
+		defer func() { _ = recover() }()
+		c.dragMove(e)
+	})
+	c.bridge.OnGlobal("pointerup", func(e js.Value) {
+		defer func() { _ = recover() }()
+		c.dragUp(e, false)
+	})
+	c.bridge.OnGlobal("pointercancel", func(e js.Value) {
+		defer func() { _ = recover() }()
+		c.dragUp(e, true)
+	})
 }
 
 func (c *controller) act(node js.Value) {
@@ -664,6 +682,9 @@ func (c *controller) render() {
 		// in free flight only. Values sync from the tuning state (seeded by
 		// links/hangar), so the panel never displays a stale zero.
 		c.visible("#trim-panel", c.comp == nil && !careerActive)
+		// The throw button locks when the turn is already recorded (E-6):
+		// it mirrors the throw() refusal instead of inviting a dead click.
+		c.setDisabled("#throw", c.comp != nil && c.compRecorded)
 		c.setHTMLValue("#trim-left", strconv.FormatFloat(c.trim.DihedralLeft, 'f', 1, 64))
 		c.setHTMLValue("#trim-right", strconv.FormatFloat(c.trim.DihedralRight, 'f', 1, 64))
 		if c.done {
