@@ -129,6 +129,9 @@ type controller struct {
 
 	ghosts       map[string]*game.Flight
 	achievements map[string]bool
+	// sound owns the Web Audio bridge state (E-1). The event sequences come
+	// from internal/audio; this field only carries the context across frames.
+	sound audioPlayer
 	// sharedResult carries the score embedded in an opened #flight= link,
 	// compared against the local replay (TS sharedResult/MatchesSharedResult).
 	sharedResult *game.Result
@@ -144,6 +147,7 @@ func main() {
 		compEvent: competition.EventDistance, compPlayers: 2, compGrade: "copy",
 		compSeed: 2026, compNames: []string{"", ""},
 		ghosts: map[string]*game.Flight{}, achievements: map[string]bool{},
+		sound:  newAudioPlayer(),
 		design: share.Design{Version: 1, Sheet: "a4", Name: "我的纸飞机", Creases: []share.Crease{}},
 	}
 	c.bridge = foldjs.New()

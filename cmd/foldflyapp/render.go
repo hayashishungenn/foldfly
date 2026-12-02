@@ -262,6 +262,8 @@ func (c *controller) draw() {
 		}
 		actual := flightPathOf(path)
 		actual.Landed, actual.Distance = finished, path.Distance
+		// Wind follows airspeed every frame (TS drawFlight sound.wind parity).
+		c.soundWind(finished, elapsed, path.Samples, c.lastLaunch.Wind)
 		// The launch readout shows the effective throw (turn winds in
 		// competition), never a slider value the throw will override.
 		launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
@@ -334,6 +336,8 @@ func (c *controller) onCanvasClick(e js.Value, canvas js.Value) {
 	if c.stage != "design" {
 		return
 	}
+	// Pointer contact unlocks the audio context (TS canvas parity).
+	c.sound.apply(c.sound.ctl.Activate())
 	rect, ok := safe(func() js.Value { return canvas.Call("getBoundingClientRect") })
 	if !ok {
 		return
@@ -404,6 +408,7 @@ func (c *controller) onCanvasClick(e js.Value, canvas js.Value) {
 	}
 	c.design.Creases = candidate
 	c.saveDesign()
+	c.sound.apply(c.sound.ctl.Fold())
 	c.designNotice = ""
 	c.render()
 }
@@ -441,6 +446,7 @@ func (c *controller) guideCrease(kind string) {
 	c.design.Creases = candidate
 	c.designNotice = ""
 	c.saveDesign()
+	c.sound.apply(c.sound.ctl.Fold())
 	c.render()
 }
 

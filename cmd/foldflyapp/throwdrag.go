@@ -75,6 +75,8 @@ func (c *controller) dragDown(e js.Value) {
 	if !c.dragAllowed() || c.charging {
 		return
 	}
+	// Pointer contact unlocks the audio context (TS canvas parity).
+	c.sound.apply(c.sound.ctl.Activate())
 	node, x, y, ok := c.dragHitCanvas(e)
 	if !ok || y > 530 {
 		return

@@ -198,6 +198,8 @@ func (c *controller) simTrim(a model.Aero) (model.Aero, error) {
 }
 
 func (c *controller) throw() {
+	// First gesture unlocks the audio context (TS launchNow parity).
+	c.sound.apply(c.sound.ctl.Activate())
 	// TS parity (main.ts:1482): after a record is committed the arena keeps
 	// showing that throw until the next turn starts; re-throwing is blocked.
 	if c.comp != nil && c.compRecorded {
@@ -234,6 +236,8 @@ func (c *controller) throw() {
 
 func (c *controller) onLanding() {
 	result := toGameFlight(c.flight)
+	// The touchdown gets its noise burst (TS drawFlight sound.land parity).
+	c.sound.apply(c.sound.ctl.Land())
 	cat, err := game.LoadCatalog()
 	// TS main.ts:2406 parity: a non-official beaten record lands with a
 	// celebration. The comparison runs against the stored bests before the
@@ -586,6 +590,8 @@ func (c *controller) abandonFlight() {
 	c.designSnapshot = nil
 	c.clearCharge()
 	c.celebrate = false
+	// Leaving the arena silences the wind bed (TS sound.wind(0) parity).
+	c.sound.apply(c.sound.ctl.Wind(0))
 }
 
 func (c *controller) nextTurn() {

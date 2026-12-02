@@ -377,7 +377,9 @@ func (c *controller) action(id string, node js.Value) {
 		c.mount()
 		c.render()
 	case "sound":
-		c.notice = c.t("声音开启")
+		// TS sound-toggle parity: flip the controller, apply the mute/unmute
+		// ramps, and label the button with the new state.
+		c.sound.apply(c.sound.ctl.Toggle())
 		c.render()
 	case "start":
 		c.gotoFold()
@@ -628,6 +630,14 @@ func (c *controller) render() {
 	}
 	c.setText("#title", title)
 	c.setText("#flight-title", c.t("给它一次飞行"))
+	soundLabel := c.t("声音关闭")
+	if c.sound.enabled() {
+		soundLabel = c.t("声音开启")
+	}
+	c.setText("#sound-toggle", soundLabel)
+	for _, node := range c.all("#sound-toggle") {
+		c.setPressed(node, c.sound.enabled())
+	}
 	c.setText("#fold-heading", c.text("第 1 步", "Step 1"))
 	c.setText("#fold-step", c.text("按步骤完成折纸", "Fold following the steps"))
 	kindLabel := c.text("谷折", "Valley")
