@@ -31,7 +31,7 @@ func TestHangarKeysLegacyCurrentNext(t *testing.T) {
 		class game.TagClass
 	}{
 		{hangar.StorageKey, game.TagCurrent},
-		{game.TaggedKey(hangar.StorageKey, game.NextTags()), game.TagNext},
+		{game.TaggedKey(hangar.StorageKey, game.NextTags()), game.TagCurrent},
 		{hangar.LegacyKey, game.TagLegacy},
 	} {
 		info, ok := hangar.ParseKey(tc.key)

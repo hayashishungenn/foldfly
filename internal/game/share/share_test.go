@@ -50,12 +50,12 @@ func TestLegacyFlightHashReadableAndNotRelabelled(t *testing.T) {
 	}
 }
 
-func TestNextGenerationFlightHashRecognised(t *testing.T) {
+func TestCurrentFlightHashRecognised(t *testing.T) {
 	p := planeInfo(t)
 	raw := fmt.Sprintf(`{"version":1,"plane":"dart","paper":"a4","gsm":80,"angle":0,"speed":20,"wind":0,"step":%d,"foldSignature":%q,"foldEngineVersion":6,"modelVersion":7}`,
 		p.Steps, p.Signature)
 	f, info := share.DecodeFlight("#flight=" + game.EncodeURIComponent(raw))
-	if f == nil || !info.Archive.Next || info.Archive.Comparable || *f.ModelVersion != 7 {
+	if f == nil || info.Archive.Next || info.Archive.Legacy || !info.Archive.Comparable || *f.ModelVersion != 7 {
 		t.Fatalf("f6-a7 link not recognised: %+v %+v", f, info)
 	}
 }

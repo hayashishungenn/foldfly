@@ -67,12 +67,12 @@ func TestCollectIgnoresArchivedGenerations(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := cat.Plane("dart")
-	oldGhost := "foldfly-ghost-v4-dart-distance-" + p.Signature + "-f6-a7"
+	oldGhost := "foldfly-ghost-v4-dart-distance-" + p.Signature + "-f5-a6"
 	newGhost := ghost.CurrentKey("dart", ghost.ModeDuration, p.Signature)
 	oldPb := competition.LegacyPbKey(competition.EventDistance)
 	newPb := competition.PbKey(competition.EventAccuracy, game.CurrentTags())
 	legacyRaw := `{"event":"distance","score":99,"playerName":"A","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":5,"recordedAt":"2025-01-01T00:00:00Z"}`
-	currentPb := `{"event":"accuracy","score":2,"playerName":"A","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":6,"recordedAt":"2026-01-01T00:00:00Z"}`
+	currentPb := `{"event":"accuracy","score":2,"playerName":"A","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":7,"recordedAt":"2026-01-01T00:00:00Z"}`
 	store := map[string]string{
 		oldGhost:                      `{"version":4,"mode":"distance","flight":{"distance":100,"duration":10,"height":0,"landed":true,"samples":[{"t":0,"x":0,"y":0,"pitch":0},{"t":10,"x":100,"y":0,"pitch":0}]}}`,
 		newGhost:                      `{"version":4,"mode":"duration","flight":{"distance":30,"duration":25,"height":0,"landed":true,"samples":[{"t":0,"x":0,"y":0,"pitch":0},{"t":25,"x":30,"y":0,"pitch":0}]}}`,

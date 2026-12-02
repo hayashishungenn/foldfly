@@ -17,13 +17,13 @@ func TestCollectFromUsesInjectedStorageKeys(t *testing.T) {
 	}
 	p, _ := cat.Plane("dart")
 	currentGhost := ghost.CurrentKey("dart", ghost.ModeDuration, p.Signature)
-	archivedGhost := ghost.NextKey("dart", ghost.ModeDuration, p.Signature)
+	archivedGhost := ghost.GhostStorageKey("dart", ghost.ModeDuration, p.Signature, game.VersionTags{FoldEngine: 5, FlightModel: 6})
 	currentPb := competition.PbKey(competition.EventAccuracy, game.CurrentTags())
 	archivedPb := competition.LegacyPbKey(competition.EventDistance)
 	store := game.NewMemStorageFrom(map[string]string{
 		currentGhost:      `{"version":4,"mode":"duration","flight":{"distance":30,"duration":25,"height":0,"landed":true,"samples":[{"t":0,"x":0,"y":0,"pitch":0},{"t":25,"x":30,"y":0,"pitch":0}]}}`,
 		archivedGhost:     `{"version":4,"mode":"duration","flight":{"distance":300,"duration":250,"height":0,"landed":true,"samples":[{"t":0,"x":0,"y":0,"pitch":0},{"t":250,"x":300,"y":0,"pitch":0}]}}`,
-		currentPb:         `{"event":"accuracy","score":2,"playerName":"A","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":6,"recordedAt":"2026-01-01T00:00:00Z"}`,
+		currentPb:         `{"event":"accuracy","score":2,"playerName":"A","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":7,"recordedAt":"2026-01-01T00:00:00Z"}`,
 		archivedPb:        `{"event":"distance","score":99,"playerName":"old","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":5,"recordedAt":"2025-01-01T00:00:00Z"}`,
 		career.StorageKey: `{"version":1,"completed":{}}`,
 		"unrelated-key":   "ignored",

@@ -30,7 +30,8 @@ func TestGhostKeysLegacyCurrentAndNext(t *testing.T) {
 		class game.TagClass
 	}{
 		{ghost.CurrentKey("mach5", ghost.ModeDistance, p.Signature), game.TagCurrent},
-		{ghost.NextKey("mach5", ghost.ModeDuration, p.Signature), game.TagNext},
+		{ghost.NextKey("mach5", ghost.ModeDuration, p.Signature), game.TagCurrent},
+		{"foldfly-ghost-v4-mach5-distance-" + p.Signature + "-f5-a6", game.TagLegacy},
 		{"foldfly-ghost-v4-mach5-distance-" + p.Signature + "-f4-a5", game.TagLegacy},
 		{"foldfly-ghost-v4-mach5-duration-" + p.Signature, game.TagLegacy},
 	}
@@ -60,15 +61,17 @@ func TestGhostLookupKeepsOriginalKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := cat.Plane("dart")
-	next := ghost.NextKey("dart", ghost.ModeDistance, p.Signature)
+	// An old-generation key stays readable under its own key; lookup never
+	// re-labels it to the current key.
+	old := ghost.GhostStorageKey("dart", ghost.ModeDistance, p.Signature, game.VersionTags{FoldEngine: 5, FlightModel: 6})
 	store := map[string]string{
-		next: ghost.EncodeGhost(ghost.ModeDistance, settledFlight(12, 5)),
+		old: ghost.EncodeGhost(ghost.ModeDistance, settledFlight(12, 5)),
 	}
 	key, raw, info, found := ghost.Lookup(func(k string) string { return store[k] }, "dart", ghost.ModeDistance, p.Signature)
-	if !found || key != next || raw == "" || info.Class != game.TagNext {
+	if !found || key != old || raw == "" || info.Class != game.TagLegacy {
 		t.Fatalf("lookup failed: %q %+v %v", key, info, found)
 	}
-	if strings.HasPrefix(key, ghost.CurrentKey("dart", ghost.ModeDistance, p.Signature)) {
+	if key == ghost.CurrentKey("dart", ghost.ModeDistance, p.Signature) {
 		t.Fatal("archived key was relabelled to current")
 	}
 }

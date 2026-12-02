@@ -79,9 +79,16 @@ func CreateHistory() History {
 	return History{Cursor: Snapshot{Step: 0, SubOp: 0, Edits: map[string]Edit{}}, UndoStack: []Snapshot{}, RedoStack: []Snapshot{}}
 }
 
-// CandidateKeys lists current, next and untagged draft paths.
+// CandidateKeys lists current, next-alias, retired f5-a6 and untagged draft
+// paths. Since G11 the next alias duplicates the current key (de-duplicated
+// by WriteCurrent/DeleteCurrent); the retired entry keeps pre-G11 drafts
+// readable.
 func CandidateKeys() []string {
-	return []string{DraftKey, game.TaggedKey(DraftKey, game.NextTags()), DraftKey + "-f4-a5"}
+	return []string{
+		DraftKey, game.TaggedKey(DraftKey, game.NextTags()),
+		game.TaggedKey(DraftKey, game.VersionTags{FoldEngine: 5, FlightModel: 6}),
+		DraftKey + "-f4-a5",
+	}
 }
 
 // ParseKey recognises untagged and generation-tagged draft keys.

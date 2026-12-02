@@ -8,9 +8,9 @@ import (
 	"foldfly/internal/i18n"
 )
 
-func TestVersionTagsAreNotFlipped(t *testing.T) {
-	if game.CurrentTags() != (game.VersionTags{FoldEngine: 5, FlightModel: 6}) {
-		t.Fatalf("G10 authoritative tags flipped: %+v", game.CurrentTags())
+func TestVersionTagsAreG11(t *testing.T) {
+	if game.CurrentTags() != (game.VersionTags{FoldEngine: 6, FlightModel: 7}) {
+		t.Fatalf("G11 authoritative tags mismatch: %+v", game.CurrentTags())
 	}
 	if game.NextTags().Suffix() != "-f6-a7" {
 		t.Fatalf("next tags: %s", game.NextTags().Suffix())
@@ -19,19 +19,24 @@ func TestVersionTagsAreNotFlipped(t *testing.T) {
 		tag  game.VersionTags
 		want game.TagClass
 	}{
-		{game.VersionTags{FoldEngine: 5, FlightModel: 6}, game.TagCurrent},
+		{game.VersionTags{FoldEngine: 6, FlightModel: 7}, game.TagCurrent},
+		{game.VersionTags{FoldEngine: 5, FlightModel: 6}, game.TagLegacy},
 		{game.VersionTags{FoldEngine: 4, FlightModel: 5}, game.TagLegacy},
 		{game.VersionTags{FoldEngine: 5, FlightModel: 5}, game.TagLegacy},
-		{game.NextTags(), game.TagNext},
+		{game.NextTags(), game.TagCurrent},
 		{game.VersionTags{FoldEngine: 9, FlightModel: 9}, game.TagUnknown},
 	} {
 		if got := game.ClassifyTags(tc.tag); got != tc.want {
 			t.Errorf("classify %+v = %d, want %d", tc.tag, got, tc.want)
 		}
 	}
-	oldTags := game.VersionTags{FoldEngine: 4, FlightModel: 5}
-	if game.NextTags().Comparable() || oldTags.Comparable() {
+	oldTags := game.VersionTags{FoldEngine: 5, FlightModel: 6}
+	if oldTags.Comparable() {
 		t.Fatal("archived generations must not be comparable")
+	}
+	// NextTags is an alias of the current generation since G11.
+	if !game.NextTags().Comparable() {
+		t.Fatal("next alias must stay comparable")
 	}
 }
 

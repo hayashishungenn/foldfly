@@ -13,17 +13,18 @@ func TestGhostWriteKeepsArchivedGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := cat.Plane("dart")
-	nextKey := ghost.NextKey("dart", ghost.ModeDistance, p.Signature)
+	oldTagged := ghost.GhostStorageKey("dart", ghost.ModeDistance, p.Signature, game.VersionTags{FoldEngine: 4, FlightModel: 5})
+	oldF5 := ghost.GhostStorageKey("dart", ghost.ModeDistance, p.Signature, game.VersionTags{FoldEngine: 5, FlightModel: 6})
 	archivedRaw := ghost.EncodeGhost(ghost.ModeDistance, settledFlight(99, 9))
-	store := game.NewMemStorageFrom(map[string]string{nextKey: archivedRaw})
+	store := game.NewMemStorageFrom(map[string]string{oldTagged: archivedRaw, oldF5: archivedRaw})
 
 	flight := settledFlight(21.5, 6)
 	res := ghost.Save(store, "dart", ghost.ModeDistance, p.Signature, flight)
-	if res.Err != nil || !res.Wrote || len(res.Archived) != 1 || res.Archived[0] != nextKey {
+	if res.Err != nil || !res.Wrote || len(res.Archived) != 2 || res.Archived[0] != oldTagged || res.Archived[1] != oldF5 {
 		t.Fatalf("ghost save failed: %+v", res)
 	}
 	current := ghost.CurrentKey("dart", ghost.ModeDistance, p.Signature)
-	if store.Get(nextKey) != archivedRaw || store.Get(current) == "" {
+	if store.Get(oldTagged) != archivedRaw || store.Get(oldF5) != archivedRaw || store.Get(current) == "" {
 		t.Fatal("archived ghost changed or current ghost missing")
 	}
 	if _, info := ghost.DecodeGhost(store.Get(current), ghost.ModeDistance); info.Reason != nil {
@@ -53,7 +54,7 @@ func TestGhostWriteKeepsArchivedGeneration(t *testing.T) {
 	if del := ghost.Delete(store, "dart", ghost.ModeDistance, p.Signature); del.Err != nil || !del.Deleted {
 		t.Fatalf("ghost delete failed: %+v", del)
 	}
-	if store.Get(nextKey) != archivedRaw {
+	if store.Get(oldTagged) != archivedRaw || store.Get(oldF5) != archivedRaw {
 		t.Fatal("ghost delete removed archived generation")
 	}
 }

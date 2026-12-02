@@ -1,6 +1,6 @@
-// Package ghost implements read-only ghost storage keys and record decoding.
-// Old keys (f4/f5, -f5-a6) remain readable; the -f6-a7 generation is
-// recognised as archived. No key is renamed or re-labelled.
+// Package ghost implements ghost storage keys and record decoding. Old keys
+// (f4/f5, -f5-a6) remain readable and read-only; the -f6-a7 generation is
+// authoritative since the G11 atomic switch. No key is renamed or re-labelled.
 package ghost
 
 import (
@@ -41,12 +41,12 @@ func GhostStorageKey(plane string, mode Mode, signature string, tags game.Versio
 	return fmt.Sprintf("foldfly-ghost-v%d-%s-%s-%s%s", GhostVersion, plane, mode, signature, tags.Suffix())
 }
 
-// CurrentKey returns the G10 authoritative ghost key.
+// CurrentKey returns the authoritative ghost key (f6-a7 since G11).
 func CurrentKey(plane string, mode Mode, signature string) string {
 	return GhostStorageKey(plane, mode, signature, game.CurrentTags())
 }
 
-// NextKey returns the -f6-a7 ghost key (recognised but not authoritative).
+// NextKey returns the -f6-a7 ghost key (alias of the current key since G11).
 func NextKey(plane string, mode Mode, signature string) string {
 	return GhostStorageKey(plane, mode, signature, game.NextTags())
 }
@@ -95,13 +95,16 @@ func (i *KeyInfo) Verify(cat game.Catalog) bool {
 	return true
 }
 
-// CandidateKeys lists lookup candidates in priority order: current, next,
-// older tagged generations, then an untagged legacy key. All are read-only.
+// CandidateKeys lists lookup candidates in priority order: current, the
+// next alias, the retired f5-a6 generation, older tagged generations, then
+// an untagged legacy key. The f5-a6 entry keeps pre-G11 ghosts readable;
+// the current key always wins, so old records never outrank new ones.
 func CandidateKeys(plane string, mode Mode, signature string) []string {
 	base := fmt.Sprintf("foldfly-ghost-v%d-%s-%s-%s", GhostVersion, plane, mode, signature)
 	return []string{
 		base + game.CurrentTags().Suffix(),
 		base + game.NextTags().Suffix(),
+		base + game.VersionTags{FoldEngine: 5, FlightModel: 6}.Suffix(),
 		base + game.VersionTags{FoldEngine: 4, FlightModel: 5}.Suffix(),
 		base,
 	}

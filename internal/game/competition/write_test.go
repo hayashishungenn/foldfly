@@ -18,16 +18,18 @@ func currentPb(score float64) competition.PersonalBest {
 
 func TestSavePbIsolatesLegacyAndNextKeys(t *testing.T) {
 	legacyRaw := `{"event":"distance","score":99,"playerName":"old","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":5,"recordedAt":"2025-01-01T00:00:00Z"}`
-	nextKey := competition.PbKey(competition.EventDistance, game.NextTags())
+	oldTaggedKey := competition.PbKey(competition.EventDistance, game.VersionTags{FoldEngine: 5, FlightModel: 6})
 	store := game.NewMemStorageFrom(map[string]string{
 		competition.LegacyPbKey(competition.EventDistance): legacyRaw,
-		nextKey: legacyRaw,
+		oldTaggedKey: legacyRaw,
 	})
 	res := competition.SavePb(store, currentPb(88))
+	// Since G11 the next alias duplicates the current key; the legacy and
+	// retired f5-a6 siblings are reported and left untouched.
 	if res.Err != nil || !res.Wrote || len(res.Archived) != 2 {
 		t.Fatalf("PB save failed: %+v", res)
 	}
-	if store.Get(competition.LegacyPbKey(competition.EventDistance)) != legacyRaw || store.Get(nextKey) != legacyRaw {
+	if store.Get(competition.LegacyPbKey(competition.EventDistance)) != legacyRaw || store.Get(oldTaggedKey) != legacyRaw {
 		t.Fatal("archived PB keys were overwritten")
 	}
 	archived := currentPb(70)
@@ -38,7 +40,7 @@ func TestSavePbIsolatesLegacyAndNextKeys(t *testing.T) {
 	if del := competition.DeletePb(store, competition.EventDistance); del.Err != nil || !del.Deleted {
 		t.Fatalf("PB delete failed: %+v", del)
 	}
-	if store.Get(competition.LegacyPbKey(competition.EventDistance)) != legacyRaw || store.Get(nextKey) != legacyRaw {
+	if store.Get(competition.LegacyPbKey(competition.EventDistance)) != legacyRaw || store.Get(oldTaggedKey) != legacyRaw {
 		t.Fatal("PB delete touched archived keys")
 	}
 }

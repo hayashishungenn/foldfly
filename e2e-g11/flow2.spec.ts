@@ -1,6 +1,11 @@
 import {test, expect, type Page} from '@playwright/test';
+import {ghostStorageKey} from '../src/game/ghost';
 
 const BASE = 'http://localhost:4175/';
+
+// Go 权威幽灵键：TS helper 提供 catalog signature，世代后缀按 G11 切换
+// 参数化为 -f6-a7（无 signature 的旧硬编码键精确匹配恒 miss，预置空转）。
+const dartGhostKey = ghostStorageKey('dart', 'distance').replace(/-f\d+-a\d+$/, '-f6-a7');
 
 async function openApp(page: Page, hash = '') {
   await page.addInitScript(() => sessionStorage.setItem('fly-rate', '10'));
@@ -42,7 +47,7 @@ test.describe('G11 wasm 扩展路径（二）', () => {
   test('幽灵存档遥测损坏时飞行页仍能正常进入', async ({page}) => {
     await page.addInitScript(() => {
       sessionStorage.setItem('fly-rate', '10');
-      localStorage.setItem('foldfly-ghost-v4-dart-distance-f5-a6', JSON.stringify({
+      localStorage.setItem(dartGhostKey, JSON.stringify({
         version: 4, mode: 'distance',
         flight: {samples: [{t: 0, x: 0, y: 1.5, pitch: 0, z: 'x'}, {t: 4, x: 10, y: 0, pitch: 0, z: 0}], distance: 10, duration: 4, height: 1.5, landed: true},
       }));

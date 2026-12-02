@@ -92,14 +92,18 @@ type VersionTags struct {
 }
 
 const (
-	// CurrentFoldEngineVersion mirrors fold.FOLD_ENGINE_VERSION at G10; it is
-	// deliberately not flipped by this migration stage.
-	CurrentFoldEngineVersion = 5
-	// CurrentFlightModelVersion mirrors the G10 flight model constant without
-	// importing internal/aero from the game packages.
-	CurrentFlightModelVersion = 6
-	// NextFoldEngineVersion / NextFlightModelVersion are the -f6-a7 generation.
-	// Records carrying them are recognised and read-only until the G11 switch.
+	// CurrentFoldEngineVersion is the G11 authoritative fold engine: the
+	// storage generation flipped atomically with the runtime switch, so it
+	// now matches fold.FOLD_ENGINE_VERSION (6). There is no "v7 label with
+	// v6 physics" window by construction.
+	CurrentFoldEngineVersion = 6
+	// CurrentFlightModelVersion is the G11 authoritative flight model,
+	// matching aero.FLIGHT_MODEL_VERSION (7).
+	CurrentFlightModelVersion = 7
+	// NextFoldEngineVersion / NextFlightModelVersion are the alias of the
+	// current -f6-a7 generation. Pre-G11 they named the recognised-but-
+	// archived generation; after the atomic switch they equal Current*.
+	// Records carrying older tags stay readable and read-only.
 	NextFoldEngineVersion  = 6
 	NextFlightModelVersion = 7
 )
@@ -140,13 +144,14 @@ func ParseSuffix(s string) (VersionTags, bool) {
 	return VersionTags{FoldEngine: fe, FlightModel: fa}, true
 }
 
-// TagClass classifies a storage generation relative to the G10 runtime.
+// TagClass classifies a storage generation relative to the authoritative
+// runtime. Since the G11 atomic switch the authoritative generation is f6-a7.
 type TagClass uint8
 
 const (
-	TagLegacy  TagClass = iota // f4/f5 with a5/a6
-	TagCurrent                 // f5-a6 at G10
-	TagNext                    // f6-a7, recognised but not yet authoritative
+	TagLegacy  TagClass = iota // f4/f5 with a5/a6, or f5-a6 after G11
+	TagCurrent                 // the authoritative generation (f6-a7 at G11)
+	TagNext                    // alias of the current generation since G11
 	TagUnknown                 // readable and archived, but never comparable
 )
 
@@ -165,8 +170,8 @@ func ClassifyTags(t VersionTags) TagClass {
 }
 
 // Comparable reports whether a record may enter current-version rankings.
-// Only the authoritative generation is comparable; old and next-generation
-// records are archived and must keep their original tags.
+// Only the authoritative generation is comparable; old-generation records
+// are archived and must keep their original tags.
 func (t VersionTags) Comparable() bool { return t == CurrentTags() }
 
 // ArchiveInfo is attached to a legacy/foreign record instead of throwing it

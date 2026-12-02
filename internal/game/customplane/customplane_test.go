@@ -73,9 +73,12 @@ func TestImportPlaneFormatVersionNotice(t *testing.T) {
 	}
 }
 
-func TestNextGenerationPlaneRecognised(t *testing.T) {
-	p, info := customplane.ImportPlane(rawPlane(t, makePlane(game.NextFoldEngineVersion)))
-	if p.ID == "" || !info.Archive.Legacy || info.Archive.Comparable || p.Versions[0].FoldEngineVersion != 6 {
-		t.Fatalf("f6 custom plane rejected: %+v %+v", p, info)
+func TestOldGenerationPlaneRejected(t *testing.T) {
+	// The f5 generation is no longer a known version after G11: import
+	// refuses it instead of silently re-labelling it (hangar quarantine
+	// owns the read-only archive path).
+	p, info := customplane.ImportPlane(rawPlane(t, makePlane(5)))
+	if p.ID != "" || !info.Invalid {
+		t.Fatalf("f5 custom plane accepted: %+v %+v", p, info)
 	}
 }

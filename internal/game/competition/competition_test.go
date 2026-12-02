@@ -133,19 +133,24 @@ func TestAccuracyLowerBetterQuantization(t *testing.T) {
 	}
 }
 
-func TestLegacyAndNextPBKeys(t *testing.T) {
+func TestLegacyAndCurrentPBKeys(t *testing.T) {
 	oldKey := competition.LegacyPbKey(competition.EventDistance)
-	nextKey := competition.PbKey(competition.EventDistance, game.NextTags())
-	if oldKey != "foldfly.competition.pb.v1.distance" || nextKey != oldKey+"-f6-a7" {
-		t.Fatalf("pb keys: %s %s", oldKey, nextKey)
+	currentKey := competition.PbKey(competition.EventDistance, game.CurrentTags())
+	if oldKey != "foldfly.competition.pb.v1.distance" || currentKey != oldKey+"-f6-a7" {
+		t.Fatalf("pb keys: %s %s", oldKey, currentKey)
 	}
 	oldInfo, ok := competition.ParsePbKey(oldKey)
 	if !ok || oldInfo.Class != game.TagLegacy {
 		t.Fatalf("legacy pb key missed: %+v", oldInfo)
 	}
-	nextInfo, ok := competition.ParsePbKey(nextKey)
-	if !ok || nextInfo.Class != game.TagNext {
-		t.Fatalf("next pb key missed: %+v", nextInfo)
+	currentInfo, ok := competition.ParsePbKey(currentKey)
+	if !ok || currentInfo.Class != game.TagCurrent {
+		t.Fatalf("current pb key missed: %+v", currentInfo)
+	}
+	oldTagged := competition.PbKey(competition.EventDistance, game.VersionTags{FoldEngine: 5, FlightModel: 6})
+	taggedInfo, ok := competition.ParsePbKey(oldTagged)
+	if !ok || taggedInfo.Class != game.TagLegacy {
+		t.Fatalf("old-generation pb key missed: %+v", taggedInfo)
 	}
 	raw := fmt.Sprintf(`{"event":"distance","score":88,"playerName":"A","plane":"dart","paper":"a4","gsm":80,"seed":1,"modelVersion":5,"recordedAt":"2026-01-01T00:00:00Z"}`)
 	pb, info := competition.DecodePb(raw, competition.EventDistance)
@@ -155,15 +160,16 @@ func TestLegacyAndNextPBKeys(t *testing.T) {
 	if !hasNotice(info.Archive.Notices, game.NoticeOtherVersionResult) {
 		t.Fatal("old PB missing incomparable notice")
 	}
-	store := map[string]string{nextKey: raw}
+	currentRaw := strings.Replace(raw, `"modelVersion":5`, `"modelVersion":7`, 1)
+	store := map[string]string{currentKey: currentRaw}
 	key, foundRaw, keyInfo, found := competition.LookupPb(func(k string) string { return store[k] }, competition.EventDistance)
-	if !found || key != nextKey || foundRaw != raw || keyInfo.Class != game.TagNext {
+	if !found || key != currentKey || foundRaw != currentRaw || keyInfo.Class != game.TagCurrent {
 		t.Fatalf("pb lookup failed: %q %+v", key, keyInfo)
 	}
-	futureRaw := strings.Replace(raw, `"modelVersion":5`, `"modelVersion":7`, 1)
+	futureRaw := strings.Replace(raw, `"modelVersion":5`, `"modelVersion":8`, 1)
 	future, futureInfo := competition.DecodePb(futureRaw, competition.EventDistance)
-	if future == nil || !futureInfo.Archive.Next || futureInfo.Archive.Comparable || future.ModelVersion != 7 {
-		t.Fatalf("f7 PB not recognised: %+v %+v", future, futureInfo)
+	if future == nil || futureInfo.Archive.Next || !futureInfo.Archive.Legacy || futureInfo.Archive.Comparable || future.ModelVersion != 8 {
+		t.Fatalf("unknown-generation PB not archived: %+v %+v", future, futureInfo)
 	}
 }
 

@@ -203,10 +203,13 @@ func ParsePbKey(key string) (PbKeyInfo, bool) {
 	return PbKeyInfo{Key: key, Event: event, Tags: tags, Class: class}, true
 }
 
-// CandidatePbKeys lists current, next and unsuffixed legacy key paths.
+// CandidatePbKeys lists current, next-alias, retired f5-a6 and unsuffixed
+// legacy key paths. The retired entry keeps pre-G11 records readable; the
+// current key always wins, so old records never outrank new ones.
 func CandidatePbKeys(event Event) []string {
 	return []string{
-		PbKey(event, game.CurrentTags()), PbKey(event, game.NextTags()), LegacyPbKey(event),
+		PbKey(event, game.CurrentTags()), PbKey(event, game.NextTags()),
+		PbKey(event, game.VersionTags{FoldEngine: 5, FlightModel: 6}), LegacyPbKey(event),
 	}
 }
 

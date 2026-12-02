@@ -37,12 +37,14 @@ func ParseKey(key string) (KeyInfo, bool) {
 		class = game.TagCurrent
 	}
 	if tagged {
-		if tags == game.NextTags() {
-			class = game.TagNext
-		} else if !tags.Comparable() {
-			class = game.ClassifyTags(tags)
-		} else {
+		// The comparable check comes first: since G11 the next alias
+		// equals the current generation and must classify as current.
+		if tags.Comparable() {
 			class = game.TagCurrent
+		} else if tags == game.NextTags() {
+			class = game.TagNext
+		} else {
+			class = game.ClassifyTags(tags)
 		}
 	}
 	return KeyInfo{Key: key, Base: base, Class: class}, true
