@@ -9,10 +9,12 @@ import (
 	"syscall/js"
 	"time"
 
+	"foldfly/internal/fold"
 	"foldfly/internal/game"
 	"foldfly/internal/game/achievements"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
+	"foldfly/internal/game/draft"
 	"foldfly/internal/game/hangar"
 	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
@@ -57,11 +59,14 @@ func (c *controller) mount() {
 		b.WriteString(`<option value="` + g + `">` + ui.EscapeHTML(c.gradeName(g)) + `</option>`)
 	}
 	b.WriteString(`</select></label><table><tr><td>` + ui.EscapeHTML(c.planeName(c.plane)) + `</td><td>` + ui.EscapeHTML(c.paperName()) + `</td></tr></table></details>`)
-	b.WriteString(`<div class="actions"><button id="start" data-act="start">` + ui.EscapeHTML(c.t("开始折纸")+" →") + `</button>`)
+	b.WriteString(`<div class="actions"><button id="resume-fold" class="primary" data-act="resume-fold" hidden></button>`)
+	b.WriteString(`<button id="start" data-act="start">` + ui.EscapeHTML(c.t("开始折纸")+" →") + `</button>`)
 	b.WriteString(`<button id="design-start" data-act="design-start">` + ui.EscapeHTML(c.t("自由设计台")) + `</button>`)
 	b.WriteString(`<button id="career-start" data-act="career-start">` + ui.EscapeHTML(c.t("生涯模式")) + `</button>`)
 	b.WriteString(`<button id="archive-open" data-act="archive-open">` + ui.EscapeHTML(c.t("成就")) + `</button>`)
-	b.WriteString(`<button id="lang" data-act="lang">` + c.langLabel() + `</button></div>`)
+	b.WriteString(`<button id="lang" data-act="lang">` + c.langLabel() + `</button>`)
+	b.WriteString(`<button id="continue-fold" class="primary" data-act="continue-fold">` + ui.EscapeHTML(c.t("开始折纸")+" →") + `</button></div>`)
+	b.WriteString(`<p id="draft-note" hidden></p>`)
 	b.WriteString(`<p id="shared-result" class="shared-result" hidden></p></section>`)
 
 	b.WriteString(`<section id="design" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("自由设计台")) + `</h2>`)
@@ -84,13 +89,23 @@ func (c *controller) mount() {
 	b.WriteString(`<button id="design-back" data-act="design-back">` + ui.EscapeHTML(c.t("返回设计台")) + `</button></div>`)
 	b.WriteString(`<div class="section-head"><p id="design-error"></p></div></section>`)
 
-	b.WriteString(`<section id="fold-stage" hidden><div class="fold-panel"><div class="section-head"><h2 id="fold-heading">` + ui.EscapeHTML(c.t("开始折纸")) + `</h2><p id="fold-step"></p></div>`)
-	b.WriteString(`<label>` + ui.EscapeHTML(c.text("折纸预览", "Fold preview")) + ` <input id="fold-preview" type="range" min="0" max="100" value="100"></label>`)
-	b.WriteString(`<div class="actions"><button id="back" data-act="fold-back">` + ui.EscapeHTML(c.text("撤销", "Undo")) + `</button>`)
-	b.WriteString(`<button id="redo" data-act="fold-redo">` + ui.EscapeHTML(c.text("重做", "Redo")) + `</button>`)
+	b.WriteString(`<section id="fold-stage" hidden><div class="fold-panel"><div class="section-head"><div><p class="eyebrow" id="fold-plane"></p><h2 id="fold-heading"></h2><p id="fold-sub"></p></div>`)
+	b.WriteString(`<div class="fold-head-tools"><button id="fold-workshop" data-act="fold-workshop">` + ui.EscapeHTML(c.t("返回工坊")) + `</button>`)
+	b.WriteString(`<button id="toggle-fold-mode" data-act="toggle-fold-mode"></button>`)
+	b.WriteString(`<span class="step-count mono" id="fold-count"></span></div></div>`)
+	b.WriteString(`<div class="canvas-wrap fold-canvas"><canvas id="fold" width="960" height="600" aria-label="` + ui.EscapeAttr(c.t("折纸工作台")) + `"></canvas></div>`)
+	b.WriteString(`<div class="fold-preview"><label for="fold-preview">` + ui.EscapeHTML(c.t("折纸预览")) + `</label>`)
+	b.WriteString(` <input id="fold-preview" type="range" min="0" max="100" step="1" value="0" aria-valuetext="0%">`)
+	b.WriteString(` <output class="mono" id="fold-preview-value" for="fold-preview" aria-live="off">0%</output></div>`)
+	b.WriteString(`<p id="workshop-notice" class="workshop-notice" role="status" hidden></p>`)
+	b.WriteString(`<div class="step-timeline" id="fold-timeline" role="group" aria-label="` + ui.EscapeAttr(c.t("步骤时间轴")) + `"></div>`)
+	b.WriteString(`<div class="legend" id="fold-legend"></div>`)
+	b.WriteString(`<div class="actions"><button id="back" data-act="fold-back">` + ui.EscapeHTML(c.t("← 上一步")) + `</button>`)
+	b.WriteString(`<button id="redo" data-act="fold-redo">` + ui.EscapeHTML(c.t("重做 ↻")) + `</button>`)
+	b.WriteString(`<button id="fold-hint" data-act="fold-hint">` + ui.EscapeHTML(c.t("提示")) + `</button>`)
 	b.WriteString(`<button id="auto" data-act="fold-auto">` + ui.EscapeHTML(c.t("自动演示")) + `</button>`)
-	b.WriteString(`<button id="fold-workshop" data-act="fold-workshop">` + ui.EscapeHTML(c.t("返回设计台")) + `</button>`)
-	b.WriteString(`<button id="finish-fold" data-act="finish-fold">` + ui.EscapeHTML(c.t("上场投掷")) + `</button></div></div></section>`)
+	b.WriteString(`<button id="finish-fold" data-act="finish-fold">` + ui.EscapeHTML(c.t("跳过教学")) + `</button><span class="spacer"></span>`)
+	b.WriteString(`<button class="primary" id="fold-next" data-act="fold-next">` + ui.EscapeHTML(c.t("完成这一步 →")) + `</button></div></div></section>`)
 
 	b.WriteString(`<section id="ready" hidden><div class="section-head"><h2 id="ready-title">` + ui.EscapeHTML(c.t("给它一次飞行")) + `</h2><p>` + ui.EscapeHTML(c.t("准备起飞 · 拖动蓄力或调整滑块，查看虚线预演")) + `</p></div>`)
 	b.WriteString(`<button id="next" data-act="next">` + ui.EscapeHTML(c.t("投掷纸飞机")+" →") + `</button><p class="shared-result" hidden></p></section>`)
@@ -557,7 +572,46 @@ func (c *controller) action(id string, node js.Value) {
 		c.stage = "comp-setup"
 		c.render()
 	case "finish-fold":
+		// TS finish-fold parity (main.ts:1081): skipping the tutorial
+		// completes every step (keeping committed edits), then the stage
+		// hands off to the aim screen.
+		if c.foldAnimating {
+			break
+		}
+		if program, err := c.foldProgram(); err == nil {
+			c.commitWorkshopFold(draft.Snapshot{Step: len(program)}, nil)
+		}
+		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.stage = "ready"
+		c.render()
+	case "fold-next":
+		// TS #next parity (main.ts:1093): at completion the stage hands off
+		// to the aim screen, otherwise the current step commits instantly.
+		// (R2d upgrades the mid-fold commit to the animated advance.)
+		if c.foldAnimating {
+			break
+		}
+		program, err := c.foldProgram()
+		if err != nil {
+			c.notice = c.t("未知的参赛机型")
+			c.render()
+			break
+		}
+		cursor := c.foldCursor(len(program))
+		if cursor.Step >= len(program) {
+			c.stage = "ready"
+			c.render()
+			break
+		}
+		var next draft.Snapshot
+		if cursor.SubOp > 0 {
+			ns, no := draft.NextCursor(cursor.Step, cursor.SubOp, program)
+			next = draft.Snapshot{Step: ns, SubOp: no}
+		} else {
+			next = draft.Snapshot{Step: cursor.Step + 1}
+		}
+		c.commitWorkshopFold(next, nil)
+		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.render()
 	case "next":
 		c.stage = "flight"
@@ -574,19 +628,73 @@ func (c *controller) action(id string, node js.Value) {
 	case "share":
 		c.shareFlight()
 	case "fold-back":
-		c.step--
-		if c.step < 0 {
-			c.step = 0
+		// TS back parity (main.ts:1042): undo through the stack, otherwise
+		// step the cursor back while pruning edits at/after the destination.
+		if c.foldAnimating {
+			break
 		}
+		previous := draft.UndoHistory(c.foldHistory)
+		if len(c.foldHistory.UndoStack) > 0 {
+			c.foldHistory = previous
+		} else {
+			c.foldHistory = previous
+			c.foldHistory.Cursor = draft.SnapshotAt(c.foldHistory.Cursor, previous.Cursor, nil)
+		}
+		c.saveWorkshopProgress()
+		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.render()
 	case "fold-redo":
-		c.step++
+		if c.foldAnimating {
+			break
+		}
+		c.foldHistory = draft.RedoHistory(c.foldHistory)
+		c.saveWorkshopProgress()
+		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
 		c.render()
+	case "fold-hint":
+		c.foldHint = !c.foldHint
+		c.render()
+	case "toggle-fold-mode":
+		// TS toggle-fold-mode parity (main.ts:1015): flip the mode, persist
+		// it, and drop transient interaction state. (auto=false lands in R2d.)
+		c.manualMode = !c.manualMode
+		c.saveWorkshopProgress()
+		c.foldProgress, c.dragStatus = 0, fold.DragIdle
+		c.render()
+	case "jump-step":
+		// TS timeline parity (main.ts:1029): jumping replays to the step
+		// boundary, keeping earlier edits and pruning later ones.
+		if c.foldAnimating {
+			break
+		}
+		program, err := c.foldProgram()
+		if err != nil {
+			break
+		}
+		target, err := strconv.Atoi(c.dataset(node, "jumpStep"))
+		if err != nil {
+			break
+		}
+		if target < 0 {
+			target = 0
+		}
+		if target > len(program) {
+			target = len(program)
+		}
+		c.commitWorkshopFold(draft.Snapshot{Step: target}, nil)
+		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
+		c.render()
+	case "resume-fold":
+		c.resumeFold()
+	case "continue-fold":
+		c.gotoFold()
 	case "fold-auto":
 		c.notice = c.t("自动演示")
 		c.render()
 	case "fold-workshop":
-		c.stage = "design"
+		// TS fold-workshop parity (main.ts:913): the workshop is the paper
+		// stage, not the design stage.
+		c.stage = "paper"
 		c.render()
 	}
 }
@@ -638,8 +746,8 @@ func (c *controller) render() {
 	for _, node := range c.all("#sound-toggle") {
 		c.setPressed(node, c.sound.enabled())
 	}
-	c.setText("#fold-heading", c.text("第 1 步", "Step 1"))
-	c.setText("#fold-step", c.text("按步骤完成折纸", "Fold following the steps"))
+	c.renderPaperResume()
+	c.renderFoldStage()
 	kindLabel := c.text("谷折", "Valley")
 	if c.designKind == "mountain" {
 		kindLabel = c.text("山折", "Mountain")
@@ -789,6 +897,156 @@ func unlockedAchievements(m map[string]bool) int {
 		}
 	}
 	return n
+}
+
+// renderPaperResume mirrors the TS paper-stage draft block (workshop.ts):
+// a comparable saved draft offers #resume-fold plus the progress note, and
+// both start buttons switch to "start fresh" labels.
+func (c *controller) renderPaperResume() {
+	if c.stage != "paper" {
+		return
+	}
+	show, steps, total := false, 0, 0
+	var planeID string
+	if d := c.savedDraft; d != nil {
+		if program, err := fold.LoadPlaneSteps(d.Plane); err == nil {
+			show, planeID = true, d.Plane
+			steps = d.History.Cursor.Step
+			if steps < 0 {
+				steps = 0
+			}
+			if steps > len(program) {
+				steps = len(program)
+			}
+			total = len(program)
+		}
+	}
+	c.visible("#resume-fold", show)
+	c.visible("#draft-note", show)
+	startLabel := c.t("开始折纸") + " →"
+	if !show {
+		c.setText("#start", startLabel)
+		c.setText("#continue-fold", startLabel)
+		c.setAttr("#start", "class", "primary")
+		return
+	}
+	// A saved draft takes the primary call-to-action (TS workshop parity).
+	c.removeAttr("#start", "class")
+	c.setText("#resume-fold", c.t("继续上次折纸")+" →")
+	c.setText("#draft-note", i18n.Translate(c.lang, "{name} · 已完成 {step} / {total} 步 · 本机保留一份进度", i18n.Vars{
+		"name": c.planeName(planeID), "step": strconv.Itoa(steps), "total": strconv.Itoa(total),
+	}))
+	freshLabel := c.t("开始新折") + " →"
+	c.setText("#start", freshLabel)
+	c.setText("#continue-fold", freshLabel)
+}
+
+// renderFoldStage mirrors the TS fold-stage shell (main.ts:879-893): the
+// step heading with side badge, timeline pills, legend, mode toggle and the
+// action row. It owns every fold-stage label, so mount() leaves them empty.
+func (c *controller) renderFoldStage() {
+	if c.stage != "fold" {
+		return
+	}
+	program, err := c.foldProgram()
+	if err != nil {
+		return
+	}
+	n := len(program)
+	cursor := c.foldCursor(n)
+	step := cursor.Step
+	c.setText("#fold-plane", c.planeName(c.plane))
+	if step >= n {
+		c.setText("#fold-heading", c.t("折好了，准备试飞"))
+		c.setText("#fold-sub", c.t("轻轻压平折痕，让机翼保持对称；画布已标出重心 CG、气动焦点 AC 与龙骨剖面。"))
+	} else {
+		head := i18n.Translate(c.lang, "第 {step} 步", i18n.Vars{"step": strconv.Itoa(step + 1)})
+		if title := program[step].Title; title != "" {
+			head += " · " + title
+		}
+		if target, err := fold.ResolveInteractiveTarget(c.sheet(), program, cursor); err == nil && target != nil && target.SubOpCount > 1 {
+			head += " · " + i18n.Translate(c.lang, "第 {current}/{total} 侧", i18n.Vars{
+				"current": strconv.Itoa(cursor.SubOp + 1), "total": strconv.Itoa(target.SubOpCount),
+			})
+		}
+		c.setText("#fold-heading", head)
+		c.setText("#fold-sub", program[step].Description)
+	}
+	c.setText("#fold-count", i18n.Translate(c.lang, "{step} / {total} 步", i18n.Vars{
+		"step": strconv.Itoa(step), "total": strconv.Itoa(n),
+	}))
+	var pills strings.Builder
+	for idx := 0; idx <= n; idx++ {
+		label := strconv.Itoa(idx)
+		if idx == 0 {
+			label = c.t("展开")
+		} else if idx == n {
+			label = c.t("完成")
+		}
+		cls, aria, dis := "step-pill mono", "", ""
+		if idx == step {
+			cls += " selected"
+			aria = ` aria-current="step"`
+		}
+		if c.foldAnimating {
+			dis = " disabled"
+		}
+		pills.WriteString(`<button type="button" class="` + cls + `" data-act="jump-step" data-jump-step="` + strconv.Itoa(idx) + `"` + aria + dis + `>` + ui.EscapeHTML(label) + `</button>`)
+	}
+	c.setHTML("#fold-timeline", pills.String())
+	legend := `<span><i class="legend-valley" aria-hidden="true"></i>` + ui.EscapeHTML(c.t("谷折")) + `</span>` +
+		`<span><i class="legend-mountain" aria-hidden="true"></i>` + ui.EscapeHTML(c.t("山折")) + `</span>`
+	if step >= n {
+		legend += `<span>` + ui.EscapeHTML(c.t("⊕ 重心 CG · ◎ 焦点 AC")) + `</span>`
+	} else {
+		legend += `<span>` + ui.EscapeHTML(c.t("◎ 金圈吸附目标")) + `</span>`
+	}
+	c.setHTML("#fold-legend", legend)
+	modeLabel := c.t("手动折纸")
+	if !c.manualMode {
+		modeLabel = c.t("自动教学")
+	}
+	c.setText("#toggle-fold-mode", modeLabel)
+	for _, node := range c.all("#toggle-fold-mode") {
+		c.setPressed(node, c.manualMode)
+	}
+	for _, node := range c.all("#fold-hint") {
+		c.setPressed(node, c.foldHint)
+	}
+	canUndo := len(c.foldHistory.UndoStack) > 0 || step > 0 || cursor.SubOp > 0
+	c.setDisabled("#back", !canUndo || c.foldAnimating)
+	c.setDisabled("#redo", len(c.foldHistory.RedoStack) == 0 || c.foldAnimating)
+	c.visible("#fold-hint", step < n)
+	c.setDisabled("#fold-hint", c.foldAnimating)
+	autoLabel := c.t("自动演示")
+	if c.autoFold {
+		autoLabel = c.t("停止演示")
+	}
+	c.setText("#auto", autoLabel)
+	// R2d refines this with the auto-loop exemption (TS animating && !auto):
+	// with no loop yet, any animation locks the demo button.
+	c.setDisabled("#auto", step >= n || c.foldAnimating)
+	c.visible("#finish-fold", step < n)
+	c.setDisabled("#finish-fold", c.foldAnimating)
+	c.setDisabled("#fold-workshop", c.foldAnimating)
+	nextLabel := c.t("完成这一步 →")
+	if step >= n {
+		nextLabel = c.t("前往试飞 →")
+	}
+	c.setText("#fold-next", nextLabel)
+	c.setDisabled("#fold-next", c.foldAnimating)
+	pct := fmt.Sprintf("%.0f", c.foldProgress*100)
+	c.setHTMLValue("#fold-preview", pct)
+	c.setText("#fold-preview-value", pct+"%")
+	c.setAttr("#fold-preview", "aria-valuetext", pct+"%")
+	c.setDisabled("#fold-preview", c.autoFold || c.foldAnimating)
+	if c.workshopDraftSaved {
+		c.visible("#workshop-notice", false)
+	} else {
+		c.setText("#workshop-notice", c.t("浏览器无法保存折纸进度。"))
+		c.visible("#workshop-notice", true)
+	}
+	c.syncFoldCanvasClass()
 }
 
 func (c *controller) renderLists() {

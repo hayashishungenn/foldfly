@@ -14,6 +14,7 @@ import (
 	"foldfly/internal/game"
 	"foldfly/internal/game/competition"
 	"foldfly/internal/game/customplane"
+	"foldfly/internal/game/draft"
 	"foldfly/internal/game/share"
 	"foldfly/internal/model"
 	"foldfly/internal/paper"
@@ -72,46 +73,18 @@ func designSteps(d share.Design) []fold.FoldStep {
 }
 
 func (c *controller) currentFoldState() (fold.FoldState, error) {
-	// TS usesWorkshopFolds parity (main.ts:1349/1358): official matches and
-	// career challenges always fly the preset program. In free flight the
-	// committed crease offsets enter the true geometry through AdjustProgram:
-	// a loaded hangar custom flies its own stored adjustments, a preset
-	// program flies decoded share-link adjustments. Design test-flights
-	// bypass this (TS: adjustments never apply to designProgram).
-	if (c.comp != nil || c.activeChallenge != "") && c.custom != nil {
-		programs, err := fold.AllPlaneSteps()
-		if err != nil || len(programs[c.plane]) == 0 {
-			return fold.FoldState{}, fmt.Errorf("unknown plane %s", c.plane)
-		}
-		limit := c.step
-		if limit < 0 || limit > len(programs[c.plane]) {
-			limit = len(programs[c.plane])
-		}
-		return fold.Replay(c.sheet(), limit, programs[c.plane])
+	// TS usesWorkshopFolds parity (main.ts:1349): official matches and
+	// career challenges always fly the full preset program. In free flight
+	// the committed crease offsets enter the true geometry through
+	// AdjustProgram: a loaded hangar custom flies its own stored
+	// adjustments, a preset program flies decoded share-link adjustments.
+	// Design test-flights bypass this (TS: adjustments never apply to
+	// designProgram).
+	program, err := c.foldProgram()
+	if err != nil {
+		return fold.FoldState{}, err
 	}
-	if c.custom != nil {
-		version, ok := customVersion(*c.custom)
-		if !ok {
-			return fold.FoldState{}, fmt.Errorf("invalid custom plane version")
-		}
-		d := share.Design{Version: 1, Sheet: version.Paper, Name: c.custom.Name, Creases: customCreases(version.Creases)}
-		steps := designSteps(d)
-		steps = fold.AdjustProgram(steps, versionAdjustments(version))
-		return fold.Replay(c.sheet(), len(steps), steps)
-	}
-	programs, err := fold.AllPlaneSteps()
-	if err != nil || len(programs[c.plane]) == 0 {
-		return fold.FoldState{}, fmt.Errorf("unknown plane %s", c.plane)
-	}
-	steps := programs[c.plane]
-	if c.comp == nil && c.activeChallenge == "" {
-		steps = fold.AdjustProgram(steps, c.linkAdjustments)
-	}
-	limit := c.step
-	if limit < 0 || limit > len(steps) {
-		limit = len(steps)
-	}
-	return fold.Replay(c.sheet(), limit, steps)
+	return fold.StateAtCursor(c.sheet(), program, c.foldCursor(len(program)))
 }
 
 // versionAdjustments converts a hangar version's stored crease offsets.
@@ -125,71 +98,94 @@ func versionAdjustments(v customplane.Version) fold.Adjustments {
 }
 
 func (c *controller) previewFold(raw string) {
+	// TS fold-preview parity (main.ts:899-912): the slider scrubs the
+	// current step's animation progress, not the timeline. Scrubbing never
+	// touches the committed cursor; a full render would drop the slider
+	// focus, so only the canvas and the readout update.
 	percent, err := strconv.ParseFloat(raw, 64)
 	if err != nil || c.stage != "fold" {
 		return
 	}
-	total := 0
-	if c.custom != nil {
-		if v, ok := customVersion(*c.custom); ok {
-			total = len(v.Creases)
-		}
-	} else {
-		programs, e := fold.AllPlaneSteps()
-		if e != nil {
-			return
-		}
-		total = len(programs[c.plane])
+	if percent < 0 {
+		percent = 0
 	}
-	c.step = int(percent / 100 * float64(total))
-	if c.step < 0 {
-		c.step = 0
+	if percent > 100 {
+		percent = 100
 	}
-	if c.step > total {
-		c.step = total
-	}
-	c.render()
+	c.foldProgress = percent / 100
+	c.setText("#fold-preview-value", fmt.Sprintf("%.0f%%", percent))
+	c.setAttr("#fold-preview", "aria-valuetext", fmt.Sprintf("%.0f%%", percent))
+	c.syncFoldCanvasClass()
+	c.draw()
 }
 
 func (c *controller) gotoFold() {
-	// TS enterFolding parity (main.ts:375-387): validate sheet × program
-	// compatibility before folding, not after. Freestyle customs gate at
-	// designFly time instead, so only the preset entry is checked here.
+	// Fresh entry (TS #start/#continue-fold parity): the stored draft never
+	// leaks into a new fold; only #resume-fold restores it.
+	c.enterFold(nil)
+}
+
+// resumeFold restores the last comparable draft (TS #resume-fold parity).
+// Anything else — including a foreign-generation draft — starts fresh.
+func (c *controller) resumeFold() {
+	var restored *draft.WorkshopDraft
+	if _, d, info, ok := draft.LoadFrom(c.jsStorage()); ok && info != nil && !info.Invalid && info.Archive.Comparable {
+		restored = &d
+	}
+	c.enterFold(restored)
+}
+
+func (c *controller) enterFold(d *draft.WorkshopDraft) {
+	// TS enterFolding parity (main.ts:375-414): a comparable saved draft
+	// restores paper/grade/gsm/plane/launch/history/mode, otherwise the
+	// stage starts fresh on the current selection. Sheet × program
+	// compatibility is validated before folding, not after. Freestyle
+	// customs gate at designFly time instead, so only the preset entry is
+	// checked here. Entering the stage resets trim (TS 406) and clears any
+	// finished flight session.
+	paperID, gsm, grade, plane := c.paper, c.gsm, c.grade, c.plane
+	history := draft.CreateHistory()
+	// A fresh entry keeps the current mode, launch and challenge (TS only
+	// assigns those inside `if (draft)`); customs never restore drafts.
+	manual, challenge := c.manualMode, c.freeChallenge
+	angle, speed := c.angle, c.speed
+	if d != nil && c.custom == nil {
+		paperID, gsm, grade, plane = d.Paper, int(d.Gsm), d.Grade, d.Plane
+		history, manual, challenge = d.History, d.ManualMode, d.Challenge
+		angle, speed = d.Angle, d.Speed
+	}
 	if c.custom == nil {
 		programs, err := fold.AllPlaneSteps()
-		if err != nil || len(programs[c.plane]) == 0 {
+		if err != nil || len(programs[plane]) == 0 {
 			c.notice = c.text("未知的参赛机型", "Unknown plane")
 			c.stage = "paper"
 			c.render()
 			return
 		}
-		inst, err := paper.MakeInstance(paper.PaperSizeID(c.paper), paper.GradeID(c.grade), float64(c.gsm))
+		inst, err := paper.MakeInstance(paper.PaperSizeID(paperID), paper.GradeID(grade), float64(gsm))
 		if err != nil {
 			c.notice = err.Error()
 			c.stage = "paper"
 			c.render()
 			return
 		}
-		if ok, reason := paper.CheckFoldCompatibility(inst, programs[c.plane]); !ok {
+		if ok, reason := paper.CheckFoldCompatibility(inst, programs[plane]); !ok {
 			c.notice = reason
 			c.stage = "paper"
 			c.render()
 			return
 		}
 	}
-	programs, err := fold.AllPlaneSteps()
-	if err != nil || len(programs[c.plane]) == 0 {
-		if c.custom == nil {
-			c.notice = c.text("未知的参赛机型", "Unknown plane")
-			c.render()
-			return
-		}
-	}
-	if c.custom == nil {
-		c.step = len(programs[c.plane])
-	} else {
-		c.step = len(designSteps(customDesign(*c.custom)))
-	}
+	c.paper, c.gsm, c.grade, c.plane = paperID, gsm, grade, plane
+	c.angle, c.speed = angle, speed
+	c.foldHistory = history
+	c.manualMode, c.freeChallenge = manual, challenge
+	c.foldProgress, c.dragStatus = 0, fold.DragIdle
+	c.foldHint, c.foldAnimating, c.autoFold = false, false, false
+	c.trim = paper.TrimConfig{}
+	c.shared = false
+	c.abandonFlight()
+	c.saveWorkshopProgress()
 	st, err := c.currentFoldState()
 	if err == nil {
 		c.state = st
@@ -231,15 +227,25 @@ func (c *controller) draw() {
 			stream = built
 		}
 	case "fold":
-		st, err := c.currentFoldState()
-		if err == nil {
-			built, e := render2d.BuildFoldCommands(render2d.FoldInput{
-				Sheet:  render2d.Sheet{Width: c.sheet().Width, Height: c.sheet().Height},
-				Layers: c.layersOf(st), Step: c.step, Total: c.step, Progress: 1,
-			})
-			if e == nil {
-				stream = built
-			}
+		program, err := c.foldProgram()
+		if err != nil {
+			break
+		}
+		cursor := c.foldCursor(len(program))
+		st, err := fold.StateAtCursor(c.sheet(), program, cursor)
+		if err != nil {
+			break
+		}
+		input := render2d.FoldInput{
+			Sheet:  render2d.Sheet{Width: c.sheet().Width, Height: c.sheet().Height},
+			Layers: c.layersOf(st), Step: cursor.Step, Total: len(program),
+			Progress: c.foldProgress, Lang: c.lang,
+			Frames:      c.foldAnimFrames(program, cursor),
+			Interaction: c.foldInteraction(program, cursor),
+		}
+		built, e := render2d.BuildFoldCommands(input)
+		if e == nil {
+			stream = built
 		}
 	case "flight":
 		elapsed := c.flightElapsed

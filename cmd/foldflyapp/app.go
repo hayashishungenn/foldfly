@@ -14,6 +14,7 @@ import (
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
 	"foldfly/internal/game/customplane"
+	"foldfly/internal/game/draft"
 	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
 	"foldfly/internal/paper"
@@ -46,7 +47,6 @@ type controller struct {
 	rate            float64
 
 	stage string
-	step  int
 	state fold.FoldState
 
 	flight        aero.Flight
@@ -88,6 +88,21 @@ type controller struct {
 	dragPointer     render2d.Point
 	dragPull        render2d.Point
 	dragFlight      *aero.Flight
+	// Fold workshop live state (C-7/C-8/C-11): the cursor plus committed
+	// per-crease scores, the manual/auto fold mode, hint and drag status,
+	// the intra-step animation progress, and draft persistence. savedDraft
+	// is the last comparable draft (start fresh when nil); freeChallenge
+	// round-trips the draft's distance/duration selector.
+	foldHistory        draft.History
+	savedDraft         *draft.WorkshopDraft
+	manualMode         bool
+	foldHint           bool
+	foldProgress       float64
+	dragStatus         fold.DragStatus
+	foldAnimating      bool
+	autoFold           bool
+	workshopDraftSaved bool
+	freeChallenge      string
 	// activeGhostPath freezes the ghost overlay at throw time (TS activeGhost
 	// parity); celebrate marks a beaten-record landing for the confetti pass.
 	activeGhostPath *render2d.FlightPath
@@ -147,7 +162,8 @@ func main() {
 		compEvent: competition.EventDistance, compPlayers: 2, compGrade: "copy",
 		compSeed: 2026, compNames: []string{"", ""},
 		ghosts: map[string]*game.Flight{}, achievements: map[string]bool{},
-		sound:  newAudioPlayer(),
+		sound: newAudioPlayer(), manualMode: true, freeChallenge: "distance",
+		foldHistory: draft.CreateHistory(), workshopDraftSaved: true,
 		design: share.Design{Version: 1, Sheet: "a4", Name: "我的纸飞机", Creases: []share.Crease{}},
 	}
 	c.bridge = foldjs.New()
@@ -479,4 +495,5 @@ func (c *controller) loadAll() {
 	c.loadHangar()
 	c.loadGhosts()
 	c.loadAchievements()
+	c.loadWorkshopDraft()
 }

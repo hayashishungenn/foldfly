@@ -118,8 +118,11 @@ func (c *controller) previewKey() string {
 	// The design snapshot lives and dies with flightDesign, so the flag alone
 	// keys it: a test-flight rehearsal must never reuse a preset preview.
 	// Trim and link adjustments feed the simulation, so they key it too.
-	return fmt.Sprintf("%s|%d|%s|%s|%s|%d|%v|%v|%v|%v|%s|%s|%t|%v|%v",
-		c.plane, c.step, custom, c.paper, c.grade, c.gsm,
+	// The workshop cursor keys it as well: committed offsets change the
+	// geometry throw() will fly.
+	cursor := c.foldHistory.Cursor
+	return fmt.Sprintf("%s|%d/%d|%s|%s|%s|%d|%v|%v|%v|%v|%s|%s|%t|%v|%v",
+		c.plane, cursor.Step, cursor.SubOp, custom, c.paper, c.grade, c.gsm,
 		c.angle, c.speed, c.wind, c.cross, c.activeChallenge, comp, c.flightDesign,
 		c.trim, c.linkAdjustments)
 }
