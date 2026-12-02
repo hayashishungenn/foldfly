@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"foldfly/internal/fold"
 	"foldfly/internal/paperdata"
 	"foldfly/internal/testutil"
 )
@@ -184,5 +185,28 @@ func TestRecommendedAspect(t *testing.T) {
 	}
 	if _, ok := RecommendedAspect("unknown"); ok {
 		t.Error("unknown plane accepted")
+	}
+}
+
+func TestCheckFoldCompatibility(t *testing.T) {
+	inst, err := MakeInstance("a4", GradeCopy, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	programs, err := fold.AllPlaneSteps()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := CheckFoldCompatibility(inst, programs["dart"]); !ok {
+		t.Fatalf("a4 dart rejected: %s", reason)
+	}
+	// An empty program replays to the bare sheet: conserving, so compatible.
+	if ok, reason := CheckFoldCompatibility(inst, nil); !ok {
+		t.Fatalf("empty program rejected: %s", reason)
+	}
+	// A zero-size sheet cannot complete any fold.
+	zero := PaperInstance{Size: CustomSize, Width: 0, Height: 0, Material: GradeCopy, GSM: 80}
+	if ok, _ := CheckFoldCompatibility(zero, programs["dart"]); ok {
+		t.Fatal("zero sheet accepted")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"foldfly/internal/game/competition"
 	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
+	"foldfly/internal/paper"
 	"foldfly/internal/paperdata"
 	"foldfly/internal/ui"
 )
@@ -94,6 +95,8 @@ func (c *controller) mount() {
 	b.WriteString(`<button id="share" data-act="share">` + ui.EscapeHTML(c.t("分享这次配置")) + `</button>`)
 	b.WriteString(`<button id="mode-comp" data-act="comp-mode">` + ui.EscapeHTML(c.t("正式比赛")) + `</button>`)
 	b.WriteString(`<button id="change" data-act="change">` + ui.EscapeHTML(c.t("换纸重折")) + `</button></div>`)
+	b.WriteString(`<details id="trim-panel"><summary>` + ui.EscapeHTML(c.t("机翼调校")) + `</summary><div class="controls"><label>` + ui.EscapeHTML(c.t("左上反角")) + ` <input id="trim-left" type="range" min="-20" max="20" step="0.5" value="0"></label>`)
+	b.WriteString(`<label>` + ui.EscapeHTML(c.t("右上反角")) + ` <input id="trim-right" type="range" min="-20" max="20" step="0.5" value="0"></label></div></details>`)
 	b.WriteString(`<p class="comp-banner" hidden></p><p class="flight-status"></p><div class="results"><div></div><div></div><div></div></div>`)
 	b.WriteString(`<p id="challenge-result"></p><p class="shared-result" hidden></p>`)
 	b.WriteString(`<div class="actions"><button id="comp-next-turn" data-act="comp-next" hidden></button><button id="comp-review-next" data-act="comp-next" hidden></button>`)
@@ -240,6 +243,27 @@ func (c *controller) bind() {
 			c.saveConfig()
 			// Live dashed rehearsal: the flight canvas previews the current
 			// configuration (G11-B3), so sliders must re-render immediately.
+			if c.stage == "flight" {
+				c.render()
+			}
+		case "trim-left", "trim-right":
+			// TS trim sliders parity (main.ts:1460-1461/1731-1732): free
+			// flight only; the sim validates the tuning at throw time.
+			if c.comp != nil || c.activeChallenge != "" {
+				break
+			}
+			v, _ := strconv.ParseFloat(c.value("#"+id), 64)
+			if v < -paper.TrimBounds.Dihedral {
+				v = -paper.TrimBounds.Dihedral
+			}
+			if v > paper.TrimBounds.Dihedral {
+				v = paper.TrimBounds.Dihedral
+			}
+			if id == "trim-left" {
+				c.trim.DihedralLeft = v
+			} else {
+				c.trim.DihedralRight = v
+			}
 			if c.stage == "flight" {
 				c.render()
 			}
@@ -500,6 +524,12 @@ func (c *controller) render() {
 		c.setDisabled("#speed", c.comp == nil && careerActive && ch.Speed != nil)
 		c.setDisabled("#wind", c.comp != nil || careerActive)
 		c.setDisabled("#crosswind", careerActive)
+		// TS trim-panel parity (main.ts:1459): the wing-tuning sliders show
+		// in free flight only. Values sync from the tuning state (seeded by
+		// links/hangar), so the panel never displays a stale zero.
+		c.visible("#trim-panel", c.comp == nil && !careerActive)
+		c.setHTMLValue("#trim-left", strconv.FormatFloat(c.trim.DihedralLeft, 'f', 1, 64))
+		c.setHTMLValue("#trim-right", strconv.FormatFloat(c.trim.DihedralRight, 'f', 1, 64))
 		if c.done {
 			status = c.t("试飞完成 · 调整参数，再挑战一次")
 		} else if c.paused {

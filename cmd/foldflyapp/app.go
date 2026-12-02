@@ -16,6 +16,7 @@ import (
 	"foldfly/internal/game/customplane"
 	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
+	"foldfly/internal/paper"
 	foldjs "foldfly/internal/platform/js"
 )
 
@@ -30,11 +31,18 @@ type controller struct {
 	custom *customplane.Plane
 	gsm    int
 	grade  string
-	angle  float64
-	speed  float64
-	wind   float64
-	cross  float64
-	rate   float64
+	// trim is the free-flight wing tuning (TS global trim parity): it applies
+	// in free flight only, seeded by share links and hangar customs, edited
+	// with the flight-view sliders. linkAdjustments carries decoded share-link
+	// crease offsets for preset programs (G11-C); the workshop recorder that
+	// would produce them interactively is still open (C-7).
+	trim            paper.TrimConfig
+	linkAdjustments fold.Adjustments
+	angle           float64
+	speed           float64
+	wind            float64
+	cross           float64
+	rate            float64
 
 	stage string
 	step  int
@@ -218,13 +226,32 @@ func (c *controller) applyShared(s *share.SharedFlight) {
 	}
 	// The free-challenge selector (TS `challenge`) has no Go counterpart yet
 	// (G11-A matrix item): the link challenge is validated but not applied.
-	// Workshop adjustments (trim/creases/foldQuality) have no engine path
-	// before G11-C, so a link carrying them flies unadjusted and says so
-	// instead of silently diverging from the link intent.
-	if s.Trim != nil || len(s.Creases) > 0 || (s.FoldQuality != nil && *s.FoldQuality != 1) {
-		c.notice = c.text("分享链接含工作台调校，当前版本暂未应用，结果可能与链接不一致", "This share link carries workshop adjustments, which this version does not apply yet; results may differ")
-	}
 	c.sharedResult = s.Result
+	// TS main.ts:484-486 parity: a link's workshop tuning becomes the current
+	// tuning. Trim seeds the free-flight sliders; crease offsets ride the
+	// preset program through AdjustProgram. Fold quality has no simulation
+	// effect on either side (TS qualityForModel defaults to 1), so unlike B5
+	// it needs no warning: there is nothing to diverge.
+	if s.Trim != nil {
+		if validated, err := paper.ValidateTrim(paper.TrimConfig{
+			DihedralLeft: s.Trim.DihedralLeft, DihedralRight: s.Trim.DihedralRight,
+			Winglet: s.Trim.Winglet, TrailingEdge: s.Trim.TrailingEdge,
+		}); err == nil {
+			c.trim = validated
+		} else {
+			c.trim = paper.TrimConfig{}
+		}
+	} else {
+		c.trim = paper.TrimConfig{}
+	}
+	c.linkAdjustments = nil
+	if len(s.Creases) > 0 {
+		out := make(fold.Adjustments, len(s.Creases))
+		for key, crease := range s.Creases {
+			out[key] = fold.CreaseOffset{AX: crease.AX, AY: crease.AY, BX: crease.BX, BY: crease.BY}
+		}
+		c.linkAdjustments = out
+	}
 }
 
 func (c *controller) saveConfig() {

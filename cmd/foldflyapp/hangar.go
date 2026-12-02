@@ -13,6 +13,7 @@ import (
 	"foldfly/internal/game/hangar"
 	"foldfly/internal/game/share"
 	"foldfly/internal/i18n"
+	"foldfly/internal/paper"
 	"foldfly/internal/ui"
 )
 
@@ -146,6 +147,17 @@ func (c *controller) hangarLoad() {
 		c.custom = &p
 		if v, ok := customVersion(p); ok {
 			c.gsm, c.grade = int(v.Gsm), v.Grade
+			// The plane's stored tuning becomes the current free-flight
+			// tuning (trim state is global in TS); invalid entries reset to
+			// zero instead of blocking the load.
+			if tuned, err := paper.ValidateTrim(paper.TrimConfig{
+				DihedralLeft: v.Trim.DihedralLeft, DihedralRight: v.Trim.DihedralRight,
+				Winglet: v.Trim.Winglet, TrailingEdge: v.Trim.TrailingEdge,
+			}); err == nil {
+				c.trim = tuned
+			} else {
+				c.trim = paper.TrimConfig{}
+			}
 		}
 		c.hangarOpen = false
 		c.stage = "design"

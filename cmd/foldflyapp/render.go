@@ -6,14 +6,17 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"syscall/js"
 
 	"foldfly/internal/aero"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
 	"foldfly/internal/game/competition"
+	"foldfly/internal/game/customplane"
 	"foldfly/internal/game/share"
 	"foldfly/internal/model"
+	"foldfly/internal/paper"
 	"foldfly/internal/paperdata"
 	"foldfly/internal/render2d"
 )
@@ -69,10 +72,12 @@ func designSteps(d share.Design) []fold.FoldStep {
 }
 
 func (c *controller) currentFoldState() (fold.FoldState, error) {
-	// TS usesWorkshopFolds parity (main.ts:1349): official matches and career
-	// challenges always fly the preset program. A loaded hangar custom only
-	// shapes free flight; it is kept (not cleared) but ignored here, so custom
-	// geometry can never settle a classic challenge or an official turn.
+	// TS usesWorkshopFolds parity (main.ts:1349/1358): official matches and
+	// career challenges always fly the preset program. In free flight the
+	// committed crease offsets enter the true geometry through AdjustProgram:
+	// a loaded hangar custom flies its own stored adjustments, a preset
+	// program flies decoded share-link adjustments. Design test-flights
+	// bypass this (TS: adjustments never apply to designProgram).
 	if (c.comp != nil || c.activeChallenge != "") && c.custom != nil {
 		programs, err := fold.AllPlaneSteps()
 		if err != nil || len(programs[c.plane]) == 0 {
@@ -91,6 +96,7 @@ func (c *controller) currentFoldState() (fold.FoldState, error) {
 		}
 		d := share.Design{Version: 1, Sheet: version.Paper, Name: c.custom.Name, Creases: customCreases(version.Creases)}
 		steps := designSteps(d)
+		steps = fold.AdjustProgram(steps, versionAdjustments(version))
 		return fold.Replay(c.sheet(), len(steps), steps)
 	}
 	programs, err := fold.AllPlaneSteps()
@@ -98,11 +104,24 @@ func (c *controller) currentFoldState() (fold.FoldState, error) {
 		return fold.FoldState{}, fmt.Errorf("unknown plane %s", c.plane)
 	}
 	steps := programs[c.plane]
+	if c.comp == nil && c.activeChallenge == "" {
+		steps = fold.AdjustProgram(steps, c.linkAdjustments)
+	}
 	limit := c.step
 	if limit < 0 || limit > len(steps) {
 		limit = len(steps)
 	}
 	return fold.Replay(c.sheet(), limit, steps)
+}
+
+// versionAdjustments converts a hangar version's stored crease offsets.
+// Entries that no longer normalize are dropped by AdjustProgram itself.
+func versionAdjustments(v customplane.Version) fold.Adjustments {
+	out := make(fold.Adjustments, len(v.Adjustments))
+	for key, adj := range v.Adjustments {
+		out[key] = fold.CreaseOffset{AX: adj.AX, AY: adj.AY, BX: adj.BX, BY: adj.BY}
+	}
+	return out
 }
 
 func (c *controller) previewFold(raw string) {
@@ -133,6 +152,31 @@ func (c *controller) previewFold(raw string) {
 }
 
 func (c *controller) gotoFold() {
+	// TS enterFolding parity (main.ts:375-387): validate sheet × program
+	// compatibility before folding, not after. Freestyle customs gate at
+	// designFly time instead, so only the preset entry is checked here.
+	if c.custom == nil {
+		programs, err := fold.AllPlaneSteps()
+		if err != nil || len(programs[c.plane]) == 0 {
+			c.notice = c.text("未知的参赛机型", "Unknown plane")
+			c.stage = "paper"
+			c.render()
+			return
+		}
+		inst, err := paper.MakeInstance(paper.PaperSizeID(c.paper), paper.GradeID(c.grade), float64(c.gsm))
+		if err != nil {
+			c.notice = err.Error()
+			c.stage = "paper"
+			c.render()
+			return
+		}
+		if ok, reason := paper.CheckFoldCompatibility(inst, programs[c.plane]); !ok {
+			c.notice = reason
+			c.stage = "paper"
+			c.render()
+			return
+		}
+	}
 	programs, err := fold.AllPlaneSteps()
 	if err != nil || len(programs[c.plane]) == 0 {
 		if c.custom == nil {
@@ -392,6 +436,27 @@ func (c *controller) designFly() {
 		c.render()
 		return
 	}
+	// TS flight-check parity (main.ts:844-856): a design that cannot fly is
+	// refused with its reasons; a questionable one flies with a warning.
+	ready := aero.CheckFlightReady(st, c.sheet(), steps, a, c.activeGsm())
+	if ready.Level == aero.CheckBlock {
+		msgs := make([]string, 0, len(ready.Issues))
+		for _, issue := range ready.Issues {
+			msgs = append(msgs, issue.Message)
+		}
+		c.designNotice = c.text("无法试飞：", "Cannot test-fly: ") + strings.Join(msgs, "；")
+		c.render()
+		return
+	}
+	if ready.Level == aero.CheckCaution {
+		msgs := make([]string, 0, len(ready.Issues))
+		for _, issue := range ready.Issues {
+			msgs = append(msgs, issue.Message)
+		}
+		c.designNotice = c.text("试飞提示：", "Test-flight note: ") + strings.Join(msgs, "；")
+	} else {
+		c.designNotice = ""
+	}
 	// Design flights honor the effective launch too (TS parity: official turn
 	// winds apply even when test-flying a freestyle design mid-match).
 	launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
@@ -414,6 +479,5 @@ func (c *controller) designFly() {
 		c.recordCompetitionThrow(toGameFlight(flight))
 	}
 	c.stage = "flight"
-	c.designNotice = ""
 	c.render()
 }

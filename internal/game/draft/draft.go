@@ -145,6 +145,9 @@ func Decode(raw string) (*WorkshopDraft, *DecodeInfo) {
 }
 
 // Encode serialises a draft without changing engineVersion or signature.
+// Live saves go through EncodeCurrent (which stamps the current generation
+// with archive guards, mirroring encodeWorkshopDraft); EncodeArchived keeps
+// already-decoded records byte-for-byte.
 func Encode(d WorkshopDraft) ([]byte, error) {
 	d.Version = DraftVersion
 	return json.Marshal(d)
@@ -172,6 +175,11 @@ func Load(read func(string) string) (string, WorkshopDraft, *DecodeInfo, bool) {
 var editKey = regexp.MustCompile(`^\d+:\d+$`)
 
 func stepOpCount(step fold.FoldStep) int {
+	// TS stepOperations parity: an unfold step advances as one cursor unit,
+	// even if it carries an operations array.
+	if step.Unfold {
+		return 1
+	}
 	if len(step.Operations) > 0 {
 		return len(step.Operations)
 	}
@@ -223,8 +231,10 @@ func validSnapshot(s Snapshot, steps []fold.FoldStep) bool {
 		}
 		if edit.Offset != nil {
 			o := edit.Offset
-			if !game.FiniteFields(o.AX, o.AY, o.BX, o.BY) ||
-				abs(o.AX) > 0.04 || abs(o.AY) > 0.04 || abs(o.BX) > 0.04 || abs(o.BY) > 0.04 {
+			// TS validSnapshot parity: workshop offsets must pass
+			// normalizeOffset (non-finite, over-limit and all-negligible
+			// entries are invalid here; share links validate laxer).
+			if _, ok := fold.NormalizeOffset(fold.CreaseOffset{AX: o.AX, AY: o.AY, BX: o.BX, BY: o.BY}); !ok {
 				return false
 			}
 		}
@@ -244,11 +254,4 @@ func validHistory(h History, steps []fold.FoldStep) bool {
 		}
 	}
 	return true
-}
-
-func abs(v float64) float64 {
-	if v < 0 {
-		return -v
-	}
-	return v
 }

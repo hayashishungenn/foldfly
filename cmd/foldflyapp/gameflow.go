@@ -115,9 +115,11 @@ func (c *controller) previewKey() string {
 	}
 	// The design snapshot lives and dies with flightDesign, so the flag alone
 	// keys it: a test-flight rehearsal must never reuse a preset preview.
-	return fmt.Sprintf("%s|%d|%s|%s|%s|%d|%v|%v|%v|%v|%s|%s|%t",
+	// Trim and link adjustments feed the simulation, so they key it too.
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%d|%v|%v|%v|%v|%s|%s|%t|%v|%v",
 		c.plane, c.step, custom, c.paper, c.grade, c.gsm,
-		c.angle, c.speed, c.wind, c.cross, c.activeChallenge, comp, c.flightDesign)
+		c.angle, c.speed, c.wind, c.cross, c.activeChallenge, comp, c.flightDesign,
+		c.trim, c.linkAdjustments)
 }
 
 // previewFlight returns the dashed-rehearsal trajectory for the current
@@ -158,23 +160,16 @@ func (c *controller) previewFlight() *aero.Flight {
 	return c.preview
 }
 
-// shareTrim reports the hangar trim for outgoing share links (TS
+// shareTrim reports the free-flight tuning for outgoing share links (TS
 // main.ts:1828 parity: encoded when any of the four knobs is non-zero). It
-// reads the same source as simTrim but never affects the simulation.
+// reads the same state simTrim applies but never affects the simulation.
 func (c *controller) shareTrim() *share.TrimConfig {
-	if c.comp != nil || c.activeChallenge != "" || c.custom == nil {
-		return nil
-	}
-	v, ok := customVersion(*c.custom)
-	if !ok {
-		return nil
-	}
-	if v.Trim.DihedralLeft == 0 && v.Trim.DihedralRight == 0 && v.Trim.Winglet == 0 && v.Trim.TrailingEdge == 0 {
+	if c.comp != nil || c.activeChallenge != "" || paper.IsDefaultTrim(c.trim) {
 		return nil
 	}
 	return &share.TrimConfig{
-		DihedralLeft: v.Trim.DihedralLeft, DihedralRight: v.Trim.DihedralRight,
-		Winglet: v.Trim.Winglet, TrailingEdge: v.Trim.TrailingEdge,
+		DihedralLeft: c.trim.DihedralLeft, DihedralRight: c.trim.DihedralRight,
+		Winglet: c.trim.Winglet, TrailingEdge: c.trim.TrailingEdge,
 	}
 }
 
@@ -191,20 +186,15 @@ func (c *controller) simShapeKeep() (float64, error) {
 	return paper.ShapeKeepForGrade(paper.GradeID(grade))
 }
 
-// simTrim applies the hangar plane's stored trim in free mode only
-// (TS parity: official matches and career challenges fly baseAero).
+// simTrim applies the free-flight wing tuning (TS parity: the global trim
+// applies in free flight only; official matches and career challenges fly
+// baseAero). The tuning is seeded by share links and hangar customs and
+// edited with the flight-view sliders.
 func (c *controller) simTrim(a model.Aero) (model.Aero, error) {
-	if c.comp != nil || c.activeChallenge != "" || c.custom == nil {
+	if c.comp != nil || c.activeChallenge != "" {
 		return a, nil
 	}
-	v, ok := customVersion(*c.custom)
-	if !ok {
-		return a, nil
-	}
-	return paper.TrimAero(a, paper.TrimConfig{
-		DihedralLeft: v.Trim.DihedralLeft, DihedralRight: v.Trim.DihedralRight,
-		Winglet: v.Trim.Winglet, TrailingEdge: v.Trim.TrailingEdge,
-	})
+	return paper.TrimAero(a, c.trim)
 }
 
 func (c *controller) throw() {

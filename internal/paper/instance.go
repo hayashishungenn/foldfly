@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"foldfly/internal/fold"
 	"foldfly/internal/paperdata"
 )
 
@@ -117,6 +118,28 @@ func CustomInstance(width, height float64, material GradeID, gsm float64) (Paper
 		return PaperInstance{}, err
 	}
 	return inst, nil
+}
+
+// CheckFoldCompatibility pre-validates sheet × program before folding starts,
+// mirroring checkFoldCompatibility: a replay failure or a non-conserving
+// result is reported with its reason instead of surfacing mid-fold.
+func CheckFoldCompatibility(inst PaperInstance, program []fold.FoldStep) (bool, string) {
+	state, err := fold.Replay(fold.Sheet{Width: inst.Width, Height: inst.Height}, len(program), program)
+	if err != nil {
+		return false, err.Error()
+	}
+	total := 0.0
+	for _, p := range state.Layers {
+		total += fold.Area(p)
+	}
+	area := inst.Width * inst.Height
+	if !(total > 0) {
+		return false, "折叠结果无有效纸面"
+	}
+	if math.Abs(total-area) > area*1e-6 {
+		return false, "折叠过程面积不守恒"
+	}
+	return true, ""
 }
 
 // ResolvedInstance is the geometry/mass/material snapshot of an instance.
