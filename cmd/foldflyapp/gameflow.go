@@ -21,6 +21,8 @@ import (
 	"foldfly/internal/i18n"
 	"foldfly/internal/model"
 	"foldfly/internal/paper"
+	"foldfly/internal/paperdata"
+	"foldfly/internal/render2d"
 	"foldfly/internal/ui"
 )
 
@@ -650,19 +652,132 @@ func (c *controller) renderStandings() {
 	if c.comp == nil {
 		return
 	}
-	result := competition.ComputeStandingsCurrent(*c.comp)
-	c.setText("#standings-info", c.gradeName(c.compGrade))
+	m := *c.comp
+	unit := eventUnit(m.Event)
+	result := competition.ComputeStandingsCurrent(m)
+	// Champion banner (TS settlement parity): winner, official personal best
+	// and the locked per-round winds that decided it.
+	info := c.t("暂无有效成绩")
+	if len(result.Standings) > 0 {
+		top := result.Standings[0]
+		best := "—"
+		if top.BestScore != nil {
+			best = fmt.Sprintf("%.2f%s", *top.BestScore, unit)
+		}
+		info = c.text("冠军：", "Champion: ") + top.Player.Name + " · " + best
+		if _, raw, _, found := competition.LookupPb(c.storageGet, m.Event); found {
+			if pb, _ := competition.DecodePb(raw, m.Event); pb != nil {
+				info += " · " + c.text("正式赛个人最佳 ", "Official personal best ") + fmt.Sprintf("%.2f%s", pb.Score, unit)
+			}
+		}
+		winds := make([]string, 0, len(m.RoundWinds))
+		for i, w := range m.RoundWinds {
+			winds = append(winds, fmt.Sprintf("R%d %+.1f/%+.1fm/s", i+1, w.Head, w.Cross))
+		}
+		if len(winds) > 0 {
+			info += " · " + c.text("每轮锁定风场：", "Locked round winds: ") + strings.Join(winds, " · ")
+		}
+	}
+	c.setText("#standings-info", info)
 	var b strings.Builder
 	for _, s := range result.Standings {
-		b.WriteString(`<tr><td>` + strconv.Itoa(s.Rank) + `</td><td>` + ui.EscapeHTML(s.Player.Name) + `</td><td>`)
-		if s.BestScore != nil {
-			b.WriteString(fmt.Sprintf("%.2f", *s.BestScore))
-		} else {
-			b.WriteString("—")
+		byRound := map[int]string{}
+		for _, r := range s.Throws {
+			if r.Score != nil {
+				byRound[r.Round] = fmt.Sprintf("%.2f", *r.Score)
+			} else {
+				byRound[r.Round] = "—"
+			}
 		}
-		b.WriteString(`</td></tr>`)
+		b.WriteString(`<tr><td>` + strconv.Itoa(s.Rank) + `</td><td>` + ui.EscapeHTML(s.Player.Name) + `</td><td>` +
+			ui.EscapeHTML(c.planeName(s.Player.Plane)) + `</td>`)
+		for round := 1; round <= m.Rounds; round++ {
+			cell, ok := byRound[round]
+			if !ok {
+				cell = "—"
+			}
+			b.WriteString(`<td>` + cell + `</td>`)
+		}
+		best := "—"
+		if s.BestScore != nil {
+			best = fmt.Sprintf("%.2f", *s.BestScore)
+		}
+		b.WriteString(`<td>` + best + `</td></tr>`)
 	}
 	c.setHTML(".standings-table tbody", b.String())
+}
+
+// eventUnit reports the scoring unit (TS settlement unit parity).
+func eventUnit(event competition.Event) string {
+	if event == competition.EventDuration {
+		return " s"
+	}
+	return " m"
+}
+
+// comparisonEntries rebuilds the best trajectories for the settlement
+// overlay (TS compThrowFlights-or-resimulate parity): records carry no
+// samples, so each best throw is re-simulated through the locked match
+// environment. Entries without a simulatable best are skipped, never
+// approximated.
+func (c *controller) comparisonEntries() []render2d.ComparisonEntry {
+	if c.comp == nil {
+		return nil
+	}
+	m := *c.comp
+	programs, err := fold.AllPlaneSteps()
+	if err != nil {
+		return nil
+	}
+	sheetPaper, ok := paperdata.PaperByID(m.Paper)
+	if !ok {
+		return nil
+	}
+	sheet := fold.Sheet{Width: sheetPaper.Width, Height: sheetPaper.Height}
+	grade := "copy"
+	if m.Grade != nil {
+		grade = *m.Grade
+	}
+	keep, err := paper.ShapeKeepForGrade(paper.GradeID(grade))
+	if err != nil {
+		return nil
+	}
+	unit := eventUnit(m.Event)
+	result := competition.ComputeStandingsCurrent(m)
+	out := []render2d.ComparisonEntry{}
+	for _, s := range result.Standings {
+		if s.BestThrow == nil || s.BestThrow.Score == nil {
+			continue
+		}
+		steps := programs[s.BestThrow.Plane]
+		if len(steps) == 0 {
+			continue
+		}
+		st, err := fold.Replay(sheet, len(steps), steps)
+		if err != nil {
+			continue
+		}
+		a, err := aero.Extract(st, m.Gsm)
+		if err != nil {
+			continue
+		}
+		launch := s.BestThrow.Launch
+		flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, aero.SimOptions{ShapeKeep: keep})
+		if err != nil {
+			continue
+		}
+		samples := make([]render2d.FlightSample, 0, len(flight.Samples))
+		for _, sample := range flight.Samples {
+			samples = append(samples, render2d.FlightSample{T: sample.T, X: sample.X, Y: sample.Y})
+		}
+		out = append(out, render2d.ComparisonEntry{
+			Label:     fmt.Sprintf("#%d %s (%s)", s.Rank, s.Player.Name, c.planeName(s.Player.Plane)),
+			Samples:   samples,
+			Distance:  flight.Distance,
+			ScoreText: fmt.Sprintf("%.2f%s", *s.BestThrow.Score, unit),
+		})
+	}
+	return out
 }
 
 func (c *controller) shareFlight() {

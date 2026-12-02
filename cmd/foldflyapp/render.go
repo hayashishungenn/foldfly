@@ -277,6 +277,18 @@ func (c *controller) draw() {
 		if err == nil {
 			stream = built
 		}
+	case "standings":
+		// Settlement overlay (TS renderComparisonCanvas parity): every best
+		// throw is re-simulated through the locked match environment.
+		if entries := c.comparisonEntries(); len(entries) > 0 {
+			if built, err := render2d.BuildComparisonCommands(entries); err == nil {
+				stream = built
+			}
+		} else {
+			c.bridge.DrawFrame(0)
+			c.present()
+			return
+		}
 	default:
 		c.bridge.DrawFrame(0)
 		c.present()

@@ -124,7 +124,7 @@ func (c *controller) mount() {
 	b.WriteString(`<button id="comp-start" data-act="comp-start">` + ui.EscapeHTML(c.t("开始正式比赛 →")) + `</button></section>`)
 
 	b.WriteString(`<section id="standings" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("正式比赛排行榜")) + `</h2><p id="standings-info"></p></div>`)
-	b.WriteString(`<table class="standings-table"><thead><tr><th>#</th><th>` + ui.EscapeHTML(c.t("选手")) + `</th><th>` + ui.EscapeHTML(c.t("成绩")) + `</th></tr></thead><tbody></tbody></table>`)
+	b.WriteString(`<table class="standings-table"><thead><tr><th>#</th><th>` + ui.EscapeHTML(c.t("选手")) + `</th><th>` + ui.EscapeHTML(c.t("机型")) + `</th><th>` + ui.EscapeHTML(c.t("第 1 投")) + `</th><th>` + ui.EscapeHTML(c.t("第 2 投")) + `</th><th>` + ui.EscapeHTML(c.t("第 3 投")) + `</th><th>` + ui.EscapeHTML(c.t("最佳有效成绩")) + `</th></tr></thead><tbody></tbody></table>`)
 	b.WriteString(`<button id="comp-rematch" data-act="comp-rematch">` + ui.EscapeHTML(c.text("重赛", "Rematch")) + `</button></section>`)
 
 	b.WriteString(`<section id="career" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("生涯模式")) + `</h2><p id="career-progress"></p></div>`)
@@ -605,7 +605,7 @@ func (c *controller) render() {
 		{"#standings", c.stage == "standings"},
 		{"#career", c.stage == "career"},
 		{"#archive", c.stage == "archive"},
-		{"#canvas-wrap", c.stage == "design" || c.stage == "fold" || c.stage == "flight" || c.stage == "ready"},
+		{"#canvas-wrap", c.stage == "design" || c.stage == "fold" || c.stage == "flight" || c.stage == "ready" || c.stage == "standings"},
 		{"#hangar-panel", c.hangarOpen},
 	} {
 		c.visible(item.id, item.show)
