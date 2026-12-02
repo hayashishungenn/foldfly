@@ -116,6 +116,60 @@ func (c *controller) selectedHangar() *customplane.Plane {
 	return nil
 }
 
+// renderHangarDetail mirrors the TS hangar detail block (main.ts:1989-1998):
+// name, description, the version history with geometry numbers, and the
+// first-to-latest CompareVersions facts with the preview endpoints. Like
+// the engine diff it displays, it claims facts only, never performance.
+func (c *controller) renderHangarDetail() {
+	sel := c.selectedHangar()
+	if sel == nil {
+		c.setHTML(".hangar-detail", `<p>`+ui.EscapeHTML(c.text("选择一架机型查看版本历史与事实对比。", "Select a plane to see its version history and fact comparison."))+`</p>`)
+		return
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="hangar-detail"><h4>` + ui.EscapeHTML(sel.Name) + `</h4>`)
+	b.WriteString(`<p>` + ui.EscapeHTML(sel.Description) + `</p><ol>`)
+	n := len(sel.Versions)
+	for i, v := range sel.Versions {
+		current := ""
+		if v.ID == sel.CurrentVersionID {
+			current = c.text("（当前）", " (current)")
+		}
+		migrated := ""
+		if v.MigratedFrom != nil {
+			migrated = c.text(" · 已迁移待校核", " · migrated, pending verification")
+		}
+		geom := sel.GeometryVersion - (n - 1 - i)
+		b.WriteString(`<li>` + ui.EscapeHTML(c.text(
+			fmt.Sprintf("版本 %d%s：%s %.0f g · %d 道折痕 · 几何 #%d%s", i+1, current, c.hangarPaperName(v.Paper), v.Gsm, len(v.Creases), geom, migrated),
+			fmt.Sprintf("Version %d%s: %s %.0f gsm · %d creases · geometry #%d%s", i+1, current, c.hangarPaperName(v.Paper), v.Gsm, len(v.Creases), geom, migrated),
+		)) + `</li>`)
+	}
+	b.WriteString(`</ol>`)
+	if n > 1 {
+		if diff, err := hangar.CompareVersions(*sel, sel.Versions[0].ID, sel.CurrentVersionID); err == nil {
+			changed := func(yes bool) string {
+				if yes {
+					return c.text("变", "changed")
+				}
+				return c.text("不变", "unchanged")
+			}
+			delta := diff.CreaseCountDelta
+			deltaText := fmt.Sprintf("%+d", delta)
+			b.WriteString(`<p class="mono">` + ui.EscapeHTML(c.text(
+				fmt.Sprintf("版本对比：纸张%s · 材质%s · 克重%s · 折痕%s · 几何版本 Δ%+d", changed(diff.PaperChanged), changed(diff.MaterialChanged), changed(diff.GSMChanged), deltaText, diff.GeometryVersionDelta),
+				fmt.Sprintf("Version comparison: paper %s · material %s · gsm %s · creases %s · geometry Δ%+d", changed(diff.PaperChanged), changed(diff.MaterialChanged), changed(diff.GSMChanged), deltaText, diff.GeometryVersionDelta),
+			)) + `</p>`)
+			from, to := c.meta(diff.PreviewFrom, ""), c.meta(diff.PreviewTo, "")
+			if from != "" || to != "" {
+				b.WriteString(`<p class="mono">` + ui.EscapeHTML(from) + ` → ` + ui.EscapeHTML(to) + `</p>`)
+			}
+		}
+	}
+	b.WriteString(`</div>`)
+	c.setHTML(".hangar-detail", b.String())
+}
+
 func (c *controller) hangarPaperName(id string) string {
 	for _, p := range paperdata.Papers {
 		if p.ID == id {
@@ -291,6 +345,7 @@ func (c *controller) renderHangar() {
 		b.WriteString(ui.EscapeHTML(label) + `</button>`)
 	}
 	c.setHTML(".hangar-list", b.String())
+	c.renderHangarDetail()
 	if len(c.quarantine) > 0 {
 		var q strings.Builder
 		q.WriteString(`<h3>` + ui.EscapeHTML(c.t("隔离存档（未参与飞行，保存时原样保留）")) + `</h3>`)

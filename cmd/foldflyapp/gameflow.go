@@ -15,6 +15,7 @@ import (
 	"foldfly/internal/game/achievements"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
+	"foldfly/internal/game/draft"
 	"foldfly/internal/game/ghost"
 	"foldfly/internal/game/share"
 	"foldfly/internal/game/winds"
@@ -228,9 +229,12 @@ func (c *controller) throw() {
 	c.flightDesign = false
 	c.designSnapshot = nil
 	// TS launchNow parity: the ghost overlay freezes to the pre-throw lookup
-	// and any previous celebration ends with the new session.
+	// and any previous celebration ends with the new session. The opened
+	// link's quality stops shadowing fresh programs (TS 1487 parity), so a
+	// later share re-derives it from the live cursor.
 	c.activeGhostPath = c.displayGhostPath()
 	c.celebrate = false
+	c.sharedFoldQuality = nil
 	c.clearCharge()
 	// Settlement snapshot (G11-B4): record what flew, with turn winds already
 	// resolved. onLanding and everything downstream reads this, never c.*.
@@ -815,6 +819,12 @@ func (c *controller) shareFlight() {
 	if c.activeChallenge != "" {
 		shared.Challenge = &c.activeChallenge
 	}
+	// TS main.ts:1828 parity: a hand-folded program below perfect quality
+	// says so in the link (official/career/design-test flights are perfect
+	// by construction, main.ts:1350).
+	if q := c.shareFoldQualityValue(); q != nil {
+		shared.FoldQuality = q
+	}
 	if c.done {
 		finished := toGameFlight(c.flight)
 		shared.Result = share.ResultForShare(&finished, true, nil)
@@ -829,4 +839,68 @@ func (c *controller) shareFlight() {
 	})
 	c.shared = true
 	c.render()
+	c.clipboardShareFeedback("#share")
+}
+
+// shareFoldQualityValue mirrors the TS usesWorkshopFolds gate
+// (main.ts:1350): official matches, career challenges, design test-flights
+// and loaded customs fly at perfect quality; a free workshop keeps the
+// opened link's value, falling back to the live cursor's mean score.
+func (c *controller) shareFoldQualityValue() *float64 {
+	if c.comp != nil || c.activeChallenge != "" || c.flightDesign || c.custom != nil {
+		return nil
+	}
+	if c.sharedFoldQuality != nil {
+		return c.sharedFoldQuality
+	}
+	program, err := c.foldProgram()
+	if err != nil {
+		return nil
+	}
+	q := draft.SnapshotQuality(program, c.foldHistory.Cursor)
+	if q >= 1 {
+		return nil
+	}
+	out := q
+	return &out
+}
+
+// clipboardShareFeedback mirrors the TS share then-chains
+// (main.ts:824/1834): the pressed button reports whether the link reached
+// the clipboard, and a missing clipboard falls back to the address-bar hint.
+func (c *controller) clipboardShareFeedback(selector string) {
+	okText, failText := c.t("链接已复制"), c.t("请复制地址栏链接")
+	href := c.globalString(func() js.Value { return js.Global().Get("location").Get("href") })
+	var onOK, onFail js.Func
+	release := func() {
+		onOK.Release()
+		onFail.Release()
+	}
+	onOK = js.FuncOf(func(this js.Value, args []js.Value) any {
+		defer func() { _ = recover() }()
+		c.setText(selector, okText)
+		release()
+		return nil
+	})
+	onFail = js.FuncOf(func(this js.Value, args []js.Value) any {
+		defer func() { _ = recover() }()
+		c.setText(selector, failText)
+		release()
+		return nil
+	})
+	p, good := safe(func() js.Value {
+		return js.Global().Get("navigator").Get("clipboard").Call("writeText", href)
+	})
+	if !good || p.Type() != js.TypeObject {
+		release()
+		c.setText(selector, failText)
+		return
+	}
+	if _, good := safe(func() js.Value {
+		p.Call("then", onOK, onFail)
+		return js.Undefined()
+	}); !good {
+		release()
+		c.setText(selector, failText)
+	}
 }

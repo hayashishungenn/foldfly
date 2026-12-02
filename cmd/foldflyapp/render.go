@@ -20,6 +20,7 @@ import (
 	"foldfly/internal/paper"
 	"foldfly/internal/paperdata"
 	"foldfly/internal/render2d"
+	"foldfly/internal/theme"
 )
 
 func (c *controller) paperWidthMeters() float64 {
@@ -183,6 +184,9 @@ func (c *controller) enterFold(d *draft.WorkshopDraft) {
 	c.foldProgress, c.dragStatus = 0, fold.DragIdle
 	c.foldHint, c.foldAnimating, c.autoFold = false, false, false
 	c.clearAutoTimer()
+	// A fresh fold is a fresh session (TS enterFolding 402-404 parity): the
+	// opened link's score and quality stop shadowing the new program.
+	c.sharedFoldQuality = nil
 	c.trim = paper.TrimConfig{}
 	c.shared = false
 	c.abandonFlight()
@@ -226,6 +230,7 @@ func (c *controller) draw() {
 		})
 		if err == nil {
 			stream = built
+			c.drawDesignOverlays(&stream, sheet)
 		}
 	case "fold":
 		program, err := c.foldProgram()
@@ -279,7 +284,10 @@ func (c *controller) draw() {
 			Launch:  &render2d.Launch{Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind, Angle: launch.Angle},
 			Options: render2d.FlightOptions{HidePreview: hidePreview},
 			Lang:    c.lang,
-			Ghost:   c.flightGhost(), Charge: c.chargeState(), Celebrate: c.celebrate,
+			Ghost:   c.flightGhost(), Charge: c.chargeState(),
+			// E-5: the canvas confetti honors reduced motion exactly like
+			// the TS .celebrate class gate (main.ts:2408/2439).
+			Celebrate: c.celebrate && !reducedMotion(),
 		})
 		if err == nil {
 			stream = built
@@ -351,55 +359,165 @@ func elapsedOf(flight aero.Flight, elapsed float64) (aero.Flight, bool) {
 	return limited, false
 }
 
+// canvasSheetPoint maps a pointer event onto sheet coordinates through the
+// #fold canvas box, shared by the click commit path and the hover ring.
+func (c *controller) canvasSheetPoint(e, canvas js.Value) (float64, float64, bool) {
+	rect, ok := safe(func() js.Value { return canvas.Call("getBoundingClientRect") })
+	if !ok {
+		return 0, 0, false
+	}
+	width, height := rect.Get("width").Float(), rect.Get("height").Float()
+	if width <= 0 || height <= 0 {
+		return 0, 0, false
+	}
+	x := (e.Get("clientX").Float() - rect.Get("left").Float()) * 960 / width
+	y := (e.Get("clientY").Float() - rect.Get("top").Float()) * 600 / height
+	sheet := c.sheet()
+	scale, ox, oy := render2d.FoldViewport(render2d.Sheet{Width: sheet.Width, Height: sheet.Height})
+	if scale <= 0 {
+		return 0, 0, false
+	}
+	return (x - ox) / scale, (y - oy) / scale, true
+}
+
+// designHoverMark is the magnet-snapped hover point on the design canvas
+// (D-13): Go has no snapPoint engine, so the ring only covers the two
+// magnets the click path honors (center axis, grid).
+type designHoverMark struct {
+	X, Y float64 // sheet coordinates, snapped
+	Kind string  // "axis" or "grid"
+}
+
+// snapDesignPoint applies the click-path magnet (center axis + 0.01 grid),
+// returning the snapped point and which magnet won.
+func snapDesignPoint(sheet fold.Sheet, sx, sy float64) (float64, float64, string) {
+	scale, _, _ := render2d.FoldViewport(render2d.Sheet{Width: sheet.Width, Height: sheet.Height})
+	kind := "grid"
+	if scale > 0 {
+		radius := 14 / scale
+		if math.Abs(sx-sheet.Width/2) <= radius {
+			sx = sheet.Width / 2
+			kind = "axis"
+		}
+		if math.Abs(sy-sheet.Height/2) <= radius {
+			sy = sheet.Height / 2
+			kind = "axis"
+		}
+	}
+	return math.Round(sx/0.01) * 0.01, math.Round(sy/0.01) * 0.01, kind
+}
+
+// designSnapLabel names the winning magnet (TS snapLabels parity, reduced to
+// the two magnets Go honors).
+func (c *controller) designSnapLabel(kind string) string {
+	if kind == "axis" {
+		return c.text("吸附：对称轴", "Snapped: axis")
+	}
+	return c.text("吸附：网格", "Snapped: grid")
+}
+
+// designHoverMove tracks the hover magnet ring (TS designSnap parity); only
+// a changed mark redraws, and the update stays draw-only like the preview
+// scrub so no input loses focus.
+func (c *controller) designHoverMove(e js.Value) {
+	if c.stage != "design" || !c.designSnap {
+		if c.designHover != nil {
+			c.designHover = nil
+			c.draw()
+		}
+		return
+	}
+	target, good := safe(func() js.Value { return e.Get("target") })
+	if !good || !target.Truthy() {
+		return
+	}
+	hit, good := safe(func() js.Value { return target.Call("closest", "#fold") })
+	if !good || !hit.Truthy() {
+		if c.designHover != nil {
+			c.designHover = nil
+			c.draw()
+		}
+		return
+	}
+	node, good := safe(func() js.Value { return c.bridge.Document().Call("getElementById", "fold") })
+	if !good || !node.Truthy() {
+		return
+	}
+	sx, sy, ok := c.canvasSheetPoint(e, node)
+	sheet := c.sheet()
+	if !ok || sx < 0 || sy < 0 || sx > sheet.Width || sy > sheet.Height {
+		if c.designHover != nil {
+			c.designHover = nil
+			c.draw()
+		}
+		return
+	}
+	nx, ny, kind := snapDesignPoint(sheet, sx, sy)
+	if c.designHover != nil && c.designHover.X == nx && c.designHover.Y == ny {
+		return
+	}
+	c.designHover = &designHoverMark{X: nx, Y: ny, Kind: kind}
+	c.draw()
+}
+
+// drawDesignOverlays appends the pending-point marker and the hover magnet
+// ring (TS drawDesignCanvas 2139-2166 parity) after the base crease-pattern
+// view. Coordinates are sheet-space throughout; the stream stays in canvas
+// space like every other overlay.
+func (c *controller) drawDesignOverlays(stream *render2d.Stream, sheet fold.Sheet) {
+	if c.designFirst == nil && c.designHover == nil {
+		return
+	}
+	scale, ox, oy := render2d.FoldViewport(render2d.Sheet{Width: sheet.Width, Height: sheet.Height})
+	if scale <= 0 {
+		return
+	}
+	toCanvas := func(x, y float64) (float64, float64) { return ox + x*scale, oy + y*scale }
+	if c.designFirst != nil {
+		px, py := toCanvas((*c.designFirst)[0]*sheet.Width, (*c.designFirst)[1]*sheet.Height)
+		stream.Add(render2d.Circle(px, py, 9, "", theme.Gold, 2.5))
+		stream.Add(render2d.Circle(px, py, 3, theme.Gold, "", 0))
+	}
+	if h := c.designHover; h != nil {
+		hx, hy := toCanvas(h.X, h.Y)
+		stream.Add(render2d.Circle(hx, hy, 11, "", theme.Gold, 2.5))
+		stream.Add(render2d.Text(hx+14, hy-12, c.designSnapLabel(h.Kind), render2d.FontMono, 13, theme.Gold, "left"))
+	}
+}
+
 func (c *controller) onCanvasClick(e js.Value, canvas js.Value) {
 	if c.stage != "design" {
 		return
 	}
 	// Pointer contact unlocks the audio context (TS canvas parity).
 	c.sound.apply(c.sound.ctl.Activate())
-	rect, ok := safe(func() js.Value { return canvas.Call("getBoundingClientRect") })
+	sx, sy, ok := c.canvasSheetPoint(e, canvas)
 	if !ok {
 		return
 	}
-	clientX := e.Get("clientX").Float()
-	clientY := e.Get("clientY").Float()
-	width := rect.Get("width").Float()
-	height := rect.Get("height").Float()
-	if width <= 0 || height <= 0 {
-		return
-	}
-	x := (clientX - rect.Get("left").Float()) * 960 / width
-	y := (clientY - rect.Get("top").Float()) * 600 / height
 	sheet := c.sheet()
-	scale, ox, oy := render2d.FoldViewport(render2d.Sheet{Width: sheet.Width, Height: sheet.Height})
-	sx, sy := (x-ox)/scale, (y-oy)/scale
 	if sx < -1e-6 || sy < -1e-6 || sx > sheet.Width+1e-6 || sy > sheet.Height+1e-6 ||
 		math.IsNaN(sx) || math.IsNaN(sy) {
 		c.designNotice = c.text("折痕端点必须在纸面范围内", "Crease endpoints must lie on the sheet")
 		c.designFirst = nil
+		c.designHover = nil
 		c.render()
 		return
 	}
 	if c.designSnap {
-		radius := 14 / scale
-		if math.Abs(sx-sheet.Width/2) <= radius {
-			sx = sheet.Width / 2
-		}
-		if math.Abs(sy-sheet.Height/2) <= radius {
-			sy = sheet.Height / 2
-		}
-		sx = math.Round(sx/0.01) * 0.01
-		sy = math.Round(sy/0.01) * 0.01
+		sx, sy, _ = snapDesignPoint(sheet, sx, sy)
 	}
 	p := [2]float64{sx / sheet.Width, sy / sheet.Height}
 	if c.designFirst == nil {
 		first := p
 		c.designFirst = &first
+		c.designHover = nil
 		c.render()
 		return
 	}
 	a := *c.designFirst
 	c.designFirst = nil
+	c.designHover = nil
 	if math.Hypot((a[0]-p[0])*sheet.Width, (a[1]-p[1])*sheet.Height) < 1e-4 {
 		c.designNotice = c.t("折痕两端不能重合")
 		c.render()
@@ -490,6 +608,7 @@ func (c *controller) shareDesign() {
 		return js.Undefined()
 	})
 	c.render()
+	c.clipboardShareFeedback("#design-share")
 }
 
 // designUndo drops the last crease (TS design-undo parity); storage follows
@@ -500,6 +619,7 @@ func (c *controller) designUndo() {
 	}
 	c.design.Creases = c.design.Creases[:len(c.design.Creases)-1]
 	c.designFirst = nil
+	c.designHover = nil
 	c.designNotice = ""
 	c.saveDesign()
 	c.render()
@@ -509,6 +629,7 @@ func (c *controller) designUndo() {
 func (c *controller) designClear() {
 	c.design.Creases = []share.Crease{}
 	c.designFirst = nil
+	c.designHover = nil
 	c.designNotice = ""
 	c.saveDesign()
 	c.render()

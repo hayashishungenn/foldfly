@@ -127,6 +127,11 @@ type controller struct {
 
 	design      share.Design
 	designFirst *[2]float64
+	// designHover is the magnet-snapped hover point on the design canvas
+	// (D-13): TS drawDesignCanvas draws the gold snap ring from the hover
+	// snap state, while Go has no snapPoint engine, so the ring only covers
+	// the two magnets the click path honors (center axis, grid).
+	designHover *designHoverMark
 	// designKind/designLayer/designOpen mirror the TS freestyle workbench
 	// toggles (valley|mountain, all|top, unfold-after-fold). designOpen was
 	// previously declared but never wired; D-1 puts it to its TS use.
@@ -166,7 +171,12 @@ type controller struct {
 	sound audioPlayer
 	// sharedResult carries the score embedded in an opened #flight= link,
 	// compared against the local replay (TS sharedResult/MatchesSharedResult).
-	sharedResult *game.Result
+	// sharedFoldQuality is the link's fold quality, if any (TS
+	// sharedFoldQuality parity, main.ts:491): the simulator stays at the
+	// C-13 quality-1 baseline, but the value round-trips so re-sharing a
+	// received link never silently drops it.
+	sharedResult      *game.Result
+	sharedFoldQuality *float64
 
 	raf js.Func
 }
@@ -291,6 +301,9 @@ func (c *controller) applyShared(s *share.SharedFlight) {
 	// The free-challenge selector (TS `challenge`) has no Go counterpart yet
 	// (G11-A matrix item): the link challenge is validated but not applied.
 	c.sharedResult = s.Result
+	// The link's fold quality rides along for re-share fidelity; the
+	// simulator holds the C-13 quality-1 baseline either way.
+	c.sharedFoldQuality = s.FoldQuality
 	// TS main.ts:484-486 parity: a link's workshop tuning becomes the current
 	// tuning. Trim seeds the free-flight sliders; crease offsets ride the
 	// preset program through AdjustProgram. Fold quality has no simulation

@@ -149,7 +149,7 @@ func (c *controller) mount() {
 	b.WriteString(`<div class="records-wall"></div><div class="achievement-list"></div></section>`)
 
 	b.WriteString(`<aside id="hangar-panel" class="hangar-panel" hidden><div class="section-head"><h2>` + ui.EscapeHTML(c.t("个人机库")) + `</h2><p id="hangar-msg"></p></div>`)
-	b.WriteString(`<div class="hangar-list"></div><div class="hangar-quarantine" hidden></div>`)
+	b.WriteString(`<div class="hangar-list"></div><div class="hangar-detail"></div><div class="hangar-quarantine" hidden></div>`)
 	b.WriteString(`<input id="hangar-search" placeholder="` + ui.EscapeAttr(c.t("搜索机型")) + `">`)
 	b.WriteString(`<textarea id="hangar-json" rows="6"></textarea><div class="actions">`)
 	b.WriteString(`<button id="hangar-save" data-act="hangar-save">` + ui.EscapeHTML(c.t("保存到本地")) + `</button>`)
@@ -336,6 +336,7 @@ func (c *controller) bind() {
 		defer func() { _ = recover() }()
 		c.foldMove(e)
 		c.dragMove(e)
+		c.designHoverMove(e)
 	})
 	c.bridge.OnGlobal("pointerup", func(e js.Value) {
 		defer func() { _ = recover() }()
@@ -450,6 +451,7 @@ func (c *controller) action(id string, node js.Value) {
 		c.guideCrease("center")
 	case "snap":
 		c.designSnap = !c.designSnap
+		c.designHover = nil
 		c.render()
 	case "design-open":
 		c.stage = "design"
