@@ -72,7 +72,7 @@ func main() {
 			failures++
 			continue
 		}
-		flight, err := aero.Simulate(a, model.Throw{Angle: row.Settings.Angle, Speed: row.Settings.Speed, Wind: row.Settings.Wind})
+		flight, err := aero.Simulate(a, model.Throw{Angle: row.Settings.Angle, Speed: row.Settings.Speed, Wind: row.Settings.Wind}, aero.DefaultSimOptions())
 		if err != nil {
 			fmt.Printf("%-12s simulate error: %v\n", row.ID, err)
 			failures++

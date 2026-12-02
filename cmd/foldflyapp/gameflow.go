@@ -20,6 +20,7 @@ import (
 	"foldfly/internal/game/winds"
 	"foldfly/internal/i18n"
 	"foldfly/internal/model"
+	"foldfly/internal/paper"
 	"foldfly/internal/ui"
 )
 
@@ -48,13 +49,50 @@ func (c *controller) simulate(throw game.Throw) (aero.Flight, game.Flight, error
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
-	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind, Crosswind: throw.Crosswind})
+	a, err = c.simTrim(a)
+	if err != nil {
+		return aero.Flight{}, game.Flight{}, err
+	}
+	shapeKeep, err := c.simShapeKeep()
+	if err != nil {
+		return aero.Flight{}, game.Flight{}, err
+	}
+	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind, Crosswind: throw.Crosswind}, aero.SimOptions{ShapeKeep: shapeKeep})
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
 	// Drift is the physics-integrated lateral displacement (flight.Drift),
 	// never an app-layer estimate.
 	return flight, toGameFlight(flight), nil
+}
+
+// simShapeKeep maps the selected paper grade to the solver shapeKeep gate
+// (TS simOptions material channel parity). The grade source follows TS
+// activeGrade: official matches use the match grade, career challenges use
+// the challenge grade (already loaded into c.grade), free flight uses c.grade.
+// Unknown grades are an error, never a silent fallback (TS paperGrade throws).
+func (c *controller) simShapeKeep() (float64, error) {
+	grade := c.grade
+	if c.comp != nil && c.comp.Grade != nil {
+		grade = *c.comp.Grade
+	}
+	return paper.ShapeKeepForGrade(paper.GradeID(grade))
+}
+
+// simTrim applies the hangar plane's stored trim in free mode only
+// (TS parity: official matches and career challenges fly baseAero).
+func (c *controller) simTrim(a model.Aero) (model.Aero, error) {
+	if c.comp != nil || c.activeChallenge != "" || c.custom == nil {
+		return a, nil
+	}
+	v, ok := customVersion(*c.custom)
+	if !ok {
+		return a, nil
+	}
+	return paper.TrimAero(a, paper.TrimConfig{
+		DihedralLeft: v.Trim.DihedralLeft, DihedralRight: v.Trim.DihedralRight,
+		Winglet: v.Trim.Winglet, TrailingEdge: v.Trim.TrailingEdge,
+	})
 }
 
 func (c *controller) throw() {

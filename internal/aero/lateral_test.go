@@ -76,7 +76,7 @@ func lateralCases() []lateralCase {
 func TestSimulateCrosswindMatchesTS(t *testing.T) {
 	for _, tc := range lateralCases() {
 		a := goldenAero(t, tc.id, tc.gsm)
-		f, err := Simulate(a, model.Throw{Angle: tc.angle, Speed: tc.speed, Crosswind: tc.crosswind})
+		f, err := Simulate(a, model.Throw{Angle: tc.angle, Speed: tc.speed, Crosswind: tc.crosswind}, DefaultSimOptions())
 		if err != nil {
 			t.Fatalf("%s cw=%v: %v", tc.id, tc.crosswind, err)
 		}
@@ -125,12 +125,12 @@ func TestSimulateCrosswindMatchesTS(t *testing.T) {
 func TestSimulateCrosswindValidation(t *testing.T) {
 	a := goldenAero(t, "dart", 80)
 	for _, cw := range []float64{-4, -3, 0, 1, 4} {
-		if _, err := Simulate(a, model.Throw{Angle: 20, Speed: 8, Crosswind: cw}); err != nil {
+		if _, err := Simulate(a, model.Throw{Angle: 20, Speed: 8, Crosswind: cw}, DefaultSimOptions()); err != nil {
 			t.Errorf("crosswind %v must simulate, got %v", cw, err)
 		}
 	}
 	for _, cw := range []float64{-4.1, 4.0001, math.NaN(), math.Inf(1), math.Inf(-1)} {
-		if _, err := Simulate(a, model.Throw{Angle: 20, Speed: 8, Crosswind: cw}); err == nil {
+		if _, err := Simulate(a, model.Throw{Angle: 20, Speed: 8, Crosswind: cw}, DefaultSimOptions()); err == nil {
 			t.Errorf("crosswind %v must be rejected", cw)
 		}
 	}
@@ -138,11 +138,11 @@ func TestSimulateCrosswindValidation(t *testing.T) {
 
 func TestSimulateCrosswindSymmetric(t *testing.T) {
 	a := goldenAero(t, "suzanne", 100)
-	pos, err := Simulate(a, model.Throw{Angle: 0, Speed: 28, Crosswind: 3})
+	pos, err := Simulate(a, model.Throw{Angle: 0, Speed: 28, Crosswind: 3}, DefaultSimOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
-	neg, err := Simulate(a, model.Throw{Angle: 0, Speed: 28, Crosswind: -3})
+	neg, err := Simulate(a, model.Throw{Angle: 0, Speed: 28, Crosswind: -3}, DefaultSimOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,11 +172,11 @@ func TestSimulateCrosswindSymmetric(t *testing.T) {
 func TestSimulateCrosswindDeterministic(t *testing.T) {
 	a := goldenAero(t, "mach5", 100)
 	in := model.Throw{Angle: 40, Speed: 28, Wind: 1, Crosswind: -2}
-	f1, err := Simulate(a, in)
+	f1, err := Simulate(a, in, DefaultSimOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
-	f2, err := Simulate(a, in)
+	f2, err := Simulate(a, in, DefaultSimOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

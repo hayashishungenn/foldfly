@@ -80,7 +80,7 @@ func TestTrajectoriesMatchFrozenTolerance(t *testing.T) {
 			t.Fatalf("%s sample count %d != %d", tc.id, len(want.Projections), tc.n)
 		}
 		a := goldenAero(t, tc.id, tc.gsm)
-		flight, err := Simulate(a, model.Throw{Angle: want.Spec.Angle, Speed: want.Spec.Speed})
+		flight, err := Simulate(a, model.Throw{Angle: want.Spec.Angle, Speed: want.Spec.Speed}, DefaultSimOptions())
 		if err != nil {
 			t.Fatalf("%s simulate: %v", tc.id, err)
 		}
@@ -111,7 +111,7 @@ func TestTrajectoriesMatchFrozenTolerance(t *testing.T) {
 
 func TestPrepareSolverUsesGeometryOnly(t *testing.T) {
 	a := goldenAero(t, "suzanne", 100)
-	ctx := PrepareSolver(a, "empirical", false)
+	ctx := PrepareSolver(a, "empirical", false, DefaultSimOptions())
 	for _, gate := range []float64{ctx.Gates.Cambered, ctx.Gates.EnduranceMode, ctx.Gates.PenetratorMode, ctx.Gates.DistanceGliderMode, ctx.Gates.ShapeKeep} {
 		if math.IsNaN(gate) || gate < 0 || gate > 1 {
 			t.Fatalf("invalid gate %v", ctx.Gates)

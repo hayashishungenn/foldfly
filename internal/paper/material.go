@@ -275,3 +275,22 @@ func NewMaterialProfile(id GradeID, gsm float64) (MaterialProfile, error) {
 		CreaseCrispness:    crispness,
 	}, nil
 }
+
+// ShapeKeepForGrade maps a paper grade to the solver shapeKeep gate, exactly
+// like the TS simOptions material channel: min(1, crispness/crispness(copy)).
+// Unknown grades are an error (TS paperGrade throws); callers must surface it,
+// never silently fall back to copy.
+func ShapeKeepForGrade(id GradeID) (float64, error) {
+	crisp, err := CreaseCrispness(id)
+	if err != nil {
+		return 0, err
+	}
+	base, err := CreaseCrispness(GradeCopy)
+	if err != nil {
+		return 0, err
+	}
+	if base <= 0 {
+		return 0, fmt.Errorf("复印纸定形基准异常")
+	}
+	return math.Min(1, crisp/base), nil
+}

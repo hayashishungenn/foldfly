@@ -58,6 +58,29 @@ type Solution struct {
 	RollMoment  float64
 }
 
+// SimOptions carries the per-flight solver options. It mirrors the TS
+// SimulationOptions consumed by prepareSolver: only the material crispness
+// channel (shapeKeep) is modelled. Fold quality is inert in TS gameplay
+// (qualityForModel is always 1 outside the legacy comparison channel) and
+// stays out of the gameplay path.
+type SimOptions struct {
+	// ShapeKeep gates the empirical endurance/camber terms, exactly like the
+	// TS shapeKeep gate: min(1, crispNorm). Values <= 0 or NaN mean "unset"
+	// and fall back to 1 (TS parity: an omitted material implies crispNorm 1).
+	ShapeKeep float64
+}
+
+// DefaultSimOptions is the gameplay baseline: perfect crease retention,
+// identical to the previous hardcoded ShapeKeep: 1.
+func DefaultSimOptions() SimOptions { return SimOptions{ShapeKeep: 1} }
+
+func (o SimOptions) shapeKeep() float64 {
+	if math.IsNaN(o.ShapeKeep) || o.ShapeKeep <= 0 {
+		return 1
+	}
+	return math.Min(1, o.ShapeKeep)
+}
+
 // SolverContext is prepared once per flight from geometry and options.
 type SolverContext struct {
 	Aero         model.Aero
@@ -68,7 +91,7 @@ type SolverContext struct {
 }
 
 // PrepareSolver derives every gate from geometry; no plane ID or tuned coefficient is used.
-func PrepareSolver(a model.Aero, dragModel string, heightMoment bool) SolverContext {
+func PrepareSolver(a model.Aero, dragModel string, heightMoment bool, opts SimOptions) SolverContext {
 	fullness := a.WingArea / math.Max(1e-6, a.Span*a.Chord)
 	sm := (a.AerodynamicCenter.Y - a.CG.Y) / math.Max(1e-6, a.Chord)
 	ar := a.AspectRatio
@@ -93,7 +116,7 @@ func PrepareSolver(a model.Aero, dragModel string, heightMoment bool) SolverCont
 		Aero: a,
 		Gates: GateValues{
 			Cambered: cambered, EnduranceMode: enduranceMode, PenetratorMode: penetratorMode,
-			DistanceGliderMode: distanceGliderMode, ShapeKeep: 1, ClSlope: clSlope,
+			DistanceGliderMode: distanceGliderMode, ShapeKeep: opts.shapeKeep(), ClSlope: clSlope,
 			AR: ar, Slenderness: slenderness, BodyRatio: bodyRatio, ForceLift: 1, ForceDrag: 1,
 			CyBeta: cyBeta, CnBeta: cnBeta, CnrNorm: cnrNorm,
 			ClBeta:      -1.1 * (a.BodySideArea * math.Max(0, a.CGDepth)) / math.Max(1e-6, a.WingArea*span),

@@ -355,7 +355,19 @@ func (c *controller) designFly() {
 		c.render()
 		return
 	}
-	flight, err := aero.Simulate(a, model.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross})
+	a, err = c.simTrim(a)
+	if err != nil {
+		c.designNotice = c.t("纸张/克重/材质配置无效")
+		c.render()
+		return
+	}
+	shapeKeep, err := c.simShapeKeep()
+	if err != nil {
+		c.designNotice = c.t("纸张/克重/材质配置无效")
+		c.render()
+		return
+	}
+	flight, err := aero.Simulate(a, model.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, aero.SimOptions{ShapeKeep: shapeKeep})
 	if err != nil {
 		c.designNotice = c.t("无效的投掷参数")
 		c.render()

@@ -56,7 +56,7 @@ func CalibrationReport(programs map[string][]fold.FoldStep) ([]CalibrationRow, e
 		if err != nil {
 			return nil, err
 		}
-		flight, err := Simulate(aero, row.Settings)
+		flight, err := Simulate(aero, row.Settings, DefaultSimOptions())
 		if err != nil {
 			return nil, err
 		}

@@ -44,7 +44,9 @@ func makeSample(t, x, y, pitch, z, psi, phi, vx, vy, vz float64, ctx SolverConte
 // src/aero/integrator.ts): side force + weathervane/roll moments integrated
 // with the same midpoint scheme. With crosswind == 0 every lateral state stays
 // exactly zero and the scalar fast path runs bit-identically (calibration-safe).
-func Simulate(a model.Aero, input model.Throw) (Flight, error) {
+// opts carries the material shapeKeep gate (TS simOptions parity); the zero
+// value means the gameplay baseline (shapeKeep 1).
+func Simulate(a model.Aero, input model.Throw, opts SimOptions) (Flight, error) {
 	if math.IsNaN(input.Angle) || math.IsInf(input.Angle, 0) ||
 		math.IsNaN(input.Speed) || math.IsInf(input.Speed, 0) ||
 		math.IsNaN(input.Wind) || math.IsInf(input.Wind, 0) || input.Speed <= 0 {
@@ -55,7 +57,7 @@ func Simulate(a model.Aero, input model.Throw) (Flight, error) {
 	if math.IsNaN(input.Crosswind) || math.IsInf(input.Crosswind, 0) || math.Abs(input.Crosswind) > 4 {
 		return Flight{}, fmt.Errorf("侧风必须在 ±4 m/s 内")
 	}
-	ctx := PrepareSolver(a, "empirical", false)
+	ctx := PrepareSolver(a, "empirical", false, opts)
 	env := Environment{Wind: input.Wind, Crosswind: input.Crosswind, Density: AIR_DENSITY, KinematicViscosity: AIR_KINEMATIC_VISCOSITY}
 	dt := 1.0 / GAMEPLAY_STEPS_PER_SECOND
 	rad := (input.Angle * math.Pi) / 180
