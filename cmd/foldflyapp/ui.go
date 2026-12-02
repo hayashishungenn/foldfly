@@ -214,6 +214,11 @@ func (c *controller) bind() {
 				c.cross = v
 			}
 			c.saveConfig()
+			// Live dashed rehearsal: the flight canvas previews the current
+			// configuration (G11-B3), so sliders must re-render immediately.
+			if c.stage == "flight" {
+				c.render()
+			}
 		case "hangar-json":
 			c.hangarJSON = c.value("#hangar-json")
 		case "fold-preview":
@@ -463,6 +468,14 @@ func (c *controller) render() {
 	}
 	status := ""
 	if c.stage == "flight" {
+		// TS flightView locks parity: a slider the throw will override is
+		// locked instead of silently ignored (official wind, career-fixed
+		// angle/speed/wind/crosswind).
+		ch, careerActive := career.ByID(c.activeChallenge)
+		c.setDisabled("#angle", c.comp == nil && careerActive && ch.Angle != nil)
+		c.setDisabled("#speed", c.comp == nil && careerActive && ch.Speed != nil)
+		c.setDisabled("#wind", c.comp != nil || careerActive)
+		c.setDisabled("#crosswind", careerActive)
 		if c.done {
 			status = c.t("试飞完成 · 调整参数，再挑战一次")
 		} else if c.paused {
@@ -590,7 +603,20 @@ func (c *controller) renderComp() {
 	}
 	turn := competition.CurrentTurn(*c.comp)
 	c.visible(".comp-banner", true)
-	if turn != nil {
+	// TS C-03 "reviewing" parity: after a record is committed and before the
+	// next turn starts, the banner shows the recorded throw's snapshot (round,
+	// player, wind) — the trajectory on screen — not the already-advanced turn.
+	if rec, ok := competition.LastRecord(c.comp); ok && c.compRecorded && turn != nil {
+		name := rec.PlayerID
+		for _, p := range c.comp.Players {
+			if p.ID == rec.PlayerID {
+				name = p.Name
+				break
+			}
+		}
+		c.setText(".comp-banner", c.text(fmt.Sprintf("第 %d 轮 · %s · 侧风 %+.1f", rec.Round, name, rec.Launch.Crosswind),
+			fmt.Sprintf("Round %d · %s · crosswind %+.1f", rec.Round, name, rec.Launch.Crosswind)))
+	} else if turn != nil {
 		c.setText(".comp-banner", c.text(fmt.Sprintf("第 %d 轮 · %s · 侧风 %+.1f", turn.Round, turn.Player.Name, turn.Crosswind),
 			fmt.Sprintf("Round %d · %s · crosswind %+.1f", turn.Round, turn.Player.Name, turn.Crosswind)))
 	} else {

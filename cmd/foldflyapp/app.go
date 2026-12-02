@@ -47,6 +47,10 @@ type controller struct {
 	done          bool
 	shared        bool
 	notice        string
+	// preview is the dashed-rehearsal trajectory for the current
+	// configuration (G11-B3); previewCacheKey snapshots every input that feeds it.
+	preview         *aero.Flight
+	previewCacheKey string
 
 	design       share.Design
 	designFirst  *[2]float64
@@ -71,6 +75,10 @@ type controller struct {
 	compGrade   string
 	compSeed    uint32
 	compNames   []string
+	// compRecorded mirrors TS compThrowRecorded: a throw was committed and
+	// the next turn has not started yet, so the banner must show the recorded
+	// snapshot (TS C-03 "reviewing"), not the already-advanced turn.
+	compRecorded bool
 
 	ghosts       map[string]*game.Flight
 	achievements map[string]bool
@@ -273,6 +281,23 @@ func (c *controller) setHTML(selector, value string) {
 		}
 		return js.Undefined()
 	})
+}
+
+// setDisabled toggles the disabled attribute on every match, used for the
+// TS flightView locks parity: sliders the throw will override are locked
+// instead of silently ignored.
+func (c *controller) setDisabled(selector string, disabled bool) {
+	for _, node := range c.all(selector) {
+		n := node
+		safe(func() js.Value {
+			if disabled {
+				n.Call("setAttribute", "disabled", "true")
+			} else {
+				n.Call("removeAttribute", "disabled")
+			}
+			return js.Undefined()
+		})
+	}
 }
 
 func (c *controller) setAttr(selector, name, value string) {

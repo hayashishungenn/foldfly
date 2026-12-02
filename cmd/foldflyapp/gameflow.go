@@ -45,25 +45,85 @@ func (c *controller) simulate(throw game.Throw) (aero.Flight, game.Flight, error
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
-	a, err := aero.Extract(st, float64(c.gsm))
+	a, opts, err := c.buildSimInput(st)
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
-	a, err = c.simTrim(a)
-	if err != nil {
-		return aero.Flight{}, game.Flight{}, err
-	}
-	shapeKeep, err := c.simShapeKeep()
-	if err != nil {
-		return aero.Flight{}, game.Flight{}, err
-	}
-	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind, Crosswind: throw.Crosswind}, aero.SimOptions{ShapeKeep: shapeKeep})
+	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind, Crosswind: throw.Crosswind}, opts)
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
 	// Drift is the physics-integrated lateral displacement (flight.Drift),
 	// never an app-layer estimate.
 	return flight, toGameFlight(flight), nil
+}
+
+// buildSimInput folds the given state into the exact (aero, options)
+// snapshot every flight simulation consumes, preview or throw.
+// Callers keep their own error wording: the throw path reports invalid
+// launch parameters, the design path reports invalid material config.
+func (c *controller) buildSimInput(st fold.FoldState) (model.Aero, aero.SimOptions, error) {
+	a, err := aero.Extract(st, float64(c.gsm))
+	if err != nil {
+		return model.Aero{}, aero.SimOptions{}, err
+	}
+	a, err = c.simTrim(a)
+	if err != nil {
+		return model.Aero{}, aero.SimOptions{}, err
+	}
+	shapeKeep, err := c.simShapeKeep()
+	if err != nil {
+		return model.Aero{}, aero.SimOptions{}, err
+	}
+	return a, aero.SimOptions{ShapeKeep: shapeKeep}, nil
+}
+
+// previewKey snapshots every input that feeds a flight simulation, so the
+// dashed rehearsal always matches what throw() would fly right now.
+func (c *controller) previewKey() string {
+	custom := ""
+	if c.custom != nil {
+		custom = c.custom.ID + "/" + c.custom.CurrentVersionID
+	}
+	comp := ""
+	if c.comp != nil {
+		comp = fmt.Sprintf("%s/%d/%d/%s/%t", c.comp.ID, c.comp.CurrentPlayerIndex, c.comp.CurrentRound, c.comp.Status, c.compRecorded)
+	}
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%d|%v|%v|%v|%v|%s|%s",
+		c.plane, c.step, custom, c.paper, c.grade, c.gsm,
+		c.angle, c.speed, c.wind, c.cross, c.activeChallenge, comp)
+}
+
+// previewFlight returns the dashed-rehearsal trajectory for the current
+// configuration, computed with the exact snapshot throw() will use.
+// Official matches hide the rehearsal (TS hidePreview parity), so this
+// returns nil there. Errors yield nil, never a stale trajectory or a
+// blocking error: the throw itself reports invalid configuration.
+func (c *controller) previewFlight() *aero.Flight {
+	if c.comp != nil {
+		return nil
+	}
+	key := c.previewKey()
+	if c.preview != nil && c.previewCacheKey == key {
+		return c.preview
+	}
+	c.previewCacheKey = key
+	c.preview = nil
+	st, err := c.currentFoldState()
+	if err != nil {
+		return nil
+	}
+	a, opts, err := c.buildSimInput(st)
+	if err != nil {
+		return nil
+	}
+	launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
+	flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, opts)
+	if err != nil {
+		return nil
+	}
+	c.preview = &flight
+	return c.preview
 }
 
 // simShapeKeep maps the selected paper grade to the solver shapeKeep gate
@@ -96,13 +156,15 @@ func (c *controller) simTrim(a model.Aero) (model.Aero, error) {
 }
 
 func (c *controller) throw() {
-	throw := game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}
-	if c.comp != nil {
-		if turn := competition.CurrentTurn(*c.comp); turn != nil {
-			throw.Wind, throw.Crosswind = turn.Wind, turn.Crosswind
-			c.wind, c.cross = throw.Wind, throw.Crosswind
-		}
+	// TS parity (main.ts:1482): after a record is committed the arena keeps
+	// showing that throw until the next turn starts; re-throwing is blocked.
+	if c.comp != nil && c.compRecorded {
+		c.notice = c.text("请先进入下一位选手", "Advance to the next player first")
+		c.render()
+		return
 	}
+	throw := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
+	c.wind, c.cross = throw.Wind, throw.Crosswind
 	flight, _, err := c.simulate(throw)
 	if err != nil {
 		c.notice = c.text("无效的投掷参数", "Invalid throw parameters")
@@ -220,6 +282,7 @@ func (c *controller) recordCompetitionThrow(result game.Flight) {
 		return
 	}
 	c.comp = &next.Match
+	c.compRecorded = true
 	if next.Record.Score != nil {
 		c.updatePB(next.Record)
 	}
@@ -383,6 +446,7 @@ func (c *controller) startCompetition() {
 		return
 	}
 	c.comp = &match
+	c.compRecorded = false
 	c.activeChallenge = ""
 	c.stage = "flight"
 	c.applyTurn()
@@ -407,6 +471,7 @@ func (c *controller) nextTurn() {
 		c.render()
 		return
 	}
+	c.compRecorded = false
 	c.applyTurn()
 	c.render()
 }
@@ -416,6 +481,7 @@ func (c *controller) abortCompetition() {
 		return
 	}
 	c.comp = nil
+	c.compRecorded = false
 	c.stage = "comp-setup"
 	c.render()
 }

@@ -11,6 +11,7 @@ import (
 	"foldfly/internal/aero"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
+	"foldfly/internal/game/competition"
 	"foldfly/internal/game/share"
 	"foldfly/internal/model"
 	"foldfly/internal/paperdata"
@@ -185,15 +186,24 @@ func (c *controller) draw() {
 			elapsed = c.flight.Duration
 		}
 		path, finished := elapsedOf(c.flight, elapsed)
-		samples := make([]render2d.FlightSample, 0, len(path.Samples))
-		for _, s := range path.Samples {
-			samples = append(samples, render2d.FlightSample{T: s.T, X: s.X, Y: s.Y, Z: s.Z, Psi: s.Psi, Pitch: s.Pitch})
+		// Official matches hide the landing rehearsal (TS hidePreview parity).
+		hidePreview := c.comp != nil
+		preview := render2d.FlightPath{}
+		if !hidePreview {
+			if pf := c.previewFlight(); pf != nil {
+				preview = flightPathOf(*pf)
+			}
 		}
-		actual := &render2d.FlightPath{Samples: samples, Landed: finished, Distance: path.Distance}
+		actual := flightPathOf(path)
+		actual.Landed, actual.Distance = finished, path.Distance
+		// The launch readout shows the effective throw (turn winds in
+		// competition), never a slider value the throw will override.
+		launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
 		built, err := render2d.BuildFlightCommands(render2d.FlightInput{
-			Preview: render2d.FlightPath{}, Actual: actual, Elapsed: elapsed,
-			Launch: &render2d.Launch{Speed: c.speed, Wind: c.wind, Crosswind: c.cross, Angle: c.angle},
-			Lang:   c.lang,
+			Preview: preview, Actual: &actual, Elapsed: elapsed,
+			Launch:  &render2d.Launch{Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind, Angle: launch.Angle},
+			Options: render2d.FlightOptions{HidePreview: hidePreview},
+			Lang:    c.lang,
 		})
 		if err == nil {
 			stream = built
@@ -224,6 +234,14 @@ func (c *controller) present() {
 		ctx.Call("drawImage", src, 0, 0)
 		return js.Undefined()
 	})
+}
+
+func flightPathOf(flight aero.Flight) render2d.FlightPath {
+	samples := make([]render2d.FlightSample, 0, len(flight.Samples))
+	for _, s := range flight.Samples {
+		samples = append(samples, render2d.FlightSample{T: s.T, X: s.X, Y: s.Y, Z: s.Z, Psi: s.Psi, Pitch: s.Pitch})
+	}
+	return render2d.FlightPath{Samples: samples, Landed: flight.Landed, Distance: flight.Distance}
 }
 
 func elapsedOf(flight aero.Flight, elapsed float64) (aero.Flight, bool) {
@@ -349,25 +367,16 @@ func (c *controller) designFly() {
 		c.render()
 		return
 	}
-	a, err := aero.Extract(st, float64(c.gsm))
+	a, opts, err := c.buildSimInput(st)
 	if err != nil {
 		c.designNotice = c.t("纸张/克重/材质配置无效")
 		c.render()
 		return
 	}
-	a, err = c.simTrim(a)
-	if err != nil {
-		c.designNotice = c.t("纸张/克重/材质配置无效")
-		c.render()
-		return
-	}
-	shapeKeep, err := c.simShapeKeep()
-	if err != nil {
-		c.designNotice = c.t("纸张/克重/材质配置无效")
-		c.render()
-		return
-	}
-	flight, err := aero.Simulate(a, model.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, aero.SimOptions{ShapeKeep: shapeKeep})
+	// Design flights honor the effective launch too (TS parity: official turn
+	// winds apply even when test-flying a freestyle design mid-match).
+	launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
+	flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, opts)
 	if err != nil {
 		c.designNotice = c.t("无效的投掷参数")
 		c.render()
