@@ -227,7 +227,7 @@ func (c *controller) foldAnimFrames(program []fold.FoldStep, cursor fold.Cursor)
 // carries .interactive-fold (grab cursor + touch-action) exactly while a
 // manual drag can start, and .dragging while one is in flight.
 func (c *controller) syncFoldCanvasClass() {
-	node, ok := c.query("#fold")
+	node, ok := c.query("#fold-step")
 	if !ok || !node.Truthy() {
 		return
 	}

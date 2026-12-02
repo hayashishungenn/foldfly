@@ -76,13 +76,12 @@ func (c *controller) mount() {
 	b.WriteString(`<button id="design-guide-center" data-act="guide-center">` + ui.EscapeHTML(c.text("中线", "Centerline")) + `</button>`)
 	b.WriteString(`<button id="design-kind" data-act="design-kind"></button>`)
 	b.WriteString(`<button id="design-layer" data-act="design-layer"></button>`)
-	b.WriteString(`<button id="design-unfold" data-act="design-unfold"></button>`)
+	b.WriteString(`<button id="design-open" data-act="design-open"></button>`)
 	b.WriteString(`<button id="design-snap" data-act="snap"></button>`)
 	b.WriteString(`<button id="design-undo" data-act="design-undo">` + ui.EscapeHTML(c.t("撤销上一道")) + `</button>`)
 	b.WriteString(`<button id="design-clear" data-act="design-clear">` + ui.EscapeHTML(c.t("清空重折")) + `</button>`)
 	b.WriteString(`<button id="design-save" data-act="design-save">` + ui.EscapeHTML(c.t("保存到本地")) + `</button>`)
 	b.WriteString(`<button id="design-load" data-act="design-load">` + ui.EscapeHTML(c.t("载入本地")) + `</button>`)
-	b.WriteString(`<button id="design-open" data-act="design-open">` + ui.EscapeHTML(c.text("返回设计", "Back to design")) + `</button>`)
 	b.WriteString(`<button id="design-hangar" data-act="hangar-open">` + ui.EscapeHTML(c.t("个人机库")) + `</button>`)
 	b.WriteString(`<button id="design-share" data-act="design-share">` + ui.EscapeHTML(c.t("分享这次配置")) + `</button>`)
 	b.WriteString(`<button id="design-fly" data-act="design-fly">` + ui.EscapeHTML(c.t("上场投掷")+" →") + `</button>`)
@@ -93,7 +92,7 @@ func (c *controller) mount() {
 	b.WriteString(`<div class="fold-head-tools"><button id="fold-workshop" data-act="fold-workshop">` + ui.EscapeHTML(c.t("返回工坊")) + `</button>`)
 	b.WriteString(`<button id="toggle-fold-mode" data-act="toggle-fold-mode"></button>`)
 	b.WriteString(`<span class="step-count mono" id="fold-count"></span></div></div>`)
-	b.WriteString(`<div class="canvas-wrap fold-canvas"><canvas id="fold" width="960" height="600" aria-label="` + ui.EscapeAttr(c.t("折纸工作台")) + `"></canvas></div>`)
+	b.WriteString(`<div class="canvas-wrap fold-canvas"><canvas id="fold-step" width="960" height="600" aria-label="` + ui.EscapeAttr(c.t("折纸工作台")) + `"></canvas></div>`)
 	b.WriteString(`<div class="fold-preview"><label for="fold-preview">` + ui.EscapeHTML(c.t("折纸预览")) + `</label>`)
 	b.WriteString(` <input id="fold-preview" type="range" min="0" max="100" step="1" value="0" aria-valuetext="0%">`)
 	b.WriteString(` <output class="mono" id="fold-preview-value" for="fold-preview" aria-live="off">0%</output></div>`)
@@ -430,7 +429,7 @@ func (c *controller) action(id string, node js.Value) {
 			c.designLayer = "top"
 		}
 		c.render()
-	case "design-unfold":
+	case "design-open":
 		c.designOpen = !c.designOpen
 		c.render()
 	case "design-undo":
@@ -452,9 +451,6 @@ func (c *controller) action(id string, node js.Value) {
 	case "snap":
 		c.designSnap = !c.designSnap
 		c.designHover = nil
-		c.render()
-	case "design-open":
-		c.stage = "design"
 		c.render()
 	case "design-share":
 		c.shareDesign()
@@ -740,7 +736,7 @@ func (c *controller) render() {
 		{"#standings", c.stage == "standings"},
 		{"#career", c.stage == "career"},
 		{"#archive", c.stage == "archive"},
-		{"#canvas-wrap", c.stage == "design" || c.stage == "fold" || c.stage == "flight" || c.stage == "ready" || c.stage == "standings"},
+		{"#canvas-wrap", c.stage == "design" || c.stage == "flight" || c.stage == "ready" || c.stage == "standings"},
 		{"#hangar-panel", c.hangarOpen},
 	} {
 		c.visible(item.id, item.show)
@@ -793,7 +789,7 @@ func (c *controller) render() {
 	}
 	c.setText("#design-kind", kindLabel)
 	c.setText("#design-layer", layerLabel)
-	c.setText("#design-unfold", unfoldLabel)
+	c.setText("#design-open", unfoldLabel)
 	c.setText("#design-snap", snapLabel)
 	favLabel := c.t("收藏")
 	if sel := c.selectedHangar(); sel != nil && sel.Favorite {
@@ -989,7 +985,7 @@ func (c *controller) renderFoldStage() {
 	} else {
 		head := i18n.Translate(c.lang, "第 {step} 步", i18n.Vars{"step": strconv.Itoa(step + 1)})
 		if title := program[step].Title; title != "" {
-			head += " · " + title
+			head += " · " + c.t(title)
 		}
 		if target, err := fold.ResolveInteractiveTarget(c.sheet(), program, cursor); err == nil && target != nil && target.SubOpCount > 1 {
 			head += " · " + i18n.Translate(c.lang, "第 {current}/{total} 侧", i18n.Vars{
@@ -997,7 +993,7 @@ func (c *controller) renderFoldStage() {
 			})
 		}
 		c.setText("#fold-heading", head)
-		c.setText("#fold-sub", program[step].Description)
+		c.setText("#fold-sub", c.t(program[step].Description))
 	}
 	c.setText("#fold-count", i18n.Translate(c.lang, "{step} / {total} 步", i18n.Vars{
 		"step": strconv.Itoa(step), "total": strconv.Itoa(n),

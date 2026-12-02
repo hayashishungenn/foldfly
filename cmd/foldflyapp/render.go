@@ -85,6 +85,14 @@ func (c *controller) currentFoldState() (fold.FoldState, error) {
 	if err != nil {
 		return fold.FoldState{}, err
 	}
+	// TS usesWorkshopFolds parity (main.ts:1349): official matches and career
+	// challenges always fly the full preset program. A #flight= link likewise
+	// replays the full linked program (TS main.ts:492: step = steps.length),
+	// not the fresh workbench cursor. In free flight the committed cursor
+	// offsets enter the true geometry through AdjustProgram.
+	if c.comp != nil || c.activeChallenge != "" || c.flightDesign || c.shared {
+		return fold.Replay(c.sheet(), len(program), program)
+	}
 	return fold.StateAtCursor(c.sheet(), program, c.foldCursor(len(program)))
 }
 
@@ -315,13 +323,23 @@ func (c *controller) draw() {
 	c.present()
 }
 
-// present mirrors the hidden render canvas onto the visible #fold canvas, so
+// stageCanvasID resolves which visible canvas receives the frame: the fold
+// stage owns #fold-step while design/flight share the bottom #fold canvas
+// (TS parity: one canvas id per stage, never duplicated in the DOM).
+func (c *controller) stageCanvasID() string {
+	if c.stage == "fold" {
+		return "fold-step"
+	}
+	return "fold"
+}
+
+// present mirrors the hidden render canvas onto the visible stage canvas, so
 // the fold/flight canvas is available to e2e and to pointer hit-testing.
 func (c *controller) present() {
 	safe(func() js.Value {
 		doc := c.bridge.Document()
 		src := doc.Call("getElementById", "frame")
-		dst := doc.Call("getElementById", "fold")
+		dst := doc.Call("getElementById", c.stageCanvasID())
 		if !src.Truthy() || !dst.Truthy() {
 			return js.Undefined()
 		}
@@ -556,7 +574,15 @@ func (c *controller) guideCrease(kind string) {
 	case "horizontal":
 		a, b = [2]float64{0, 0.5}, [2]float64{1, 0.5}
 	case "vertical":
-		a, b = [2]float64{0.5, 0}, [2]float64{0.5, 1}
+		// TS guidedCrease parity: the vertical guide sits at sheet height/2
+		// in sheet units (x = h/2), i.e. normalized x = h/2/w, not the
+		// centerline (only square sheets coincide).
+		sheet := c.sheet()
+		nx := 0.5
+		if sheet.Width > 0 {
+			nx = sheet.Height / 2 / sheet.Width
+		}
+		a, b = [2]float64{nx, 0}, [2]float64{nx, 1}
 	default:
 		a, b = [2]float64{0.5, 0}, [2]float64{0.5, 1}
 	}

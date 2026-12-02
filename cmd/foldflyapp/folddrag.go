@@ -45,11 +45,11 @@ func (c *controller) foldPointerSheet(e js.Value) (fold.Point, bool) {
 	if !good || !target.Truthy() {
 		return fold.Point{}, false
 	}
-	hit, good := safe(func() js.Value { return target.Call("closest", "#fold") })
+	hit, good := safe(func() js.Value { return target.Call("closest", "#fold-step") })
 	if !good || !hit.Truthy() {
 		return fold.Point{}, false
 	}
-	node, good := safe(func() js.Value { return c.bridge.Document().Call("getElementById", "fold") })
+	node, good := safe(func() js.Value { return c.bridge.Document().Call("getElementById", "fold-step") })
 	if !good || !node.Truthy() {
 		return fold.Point{}, false
 	}
@@ -140,7 +140,7 @@ func (c *controller) foldDown(e js.Value) {
 	c.setDisabled("#fold-preview", true)
 	c.dragStatus, c.foldProgress = fold.DragDragging, 0
 	safe(func() js.Value {
-		if node, ok := c.query("#fold"); ok && node.Truthy() {
+		if node, ok := c.query("#fold-step"); ok && node.Truthy() {
 			node.Call("setPointerCapture", id)
 		}
 		return js.Undefined()

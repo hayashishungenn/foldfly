@@ -60,9 +60,9 @@ func (c *controller) loadHangar() {
 	loaded := hangar.Load(func(key string) string { return c.storageGet(key) })
 	c.hangar = loaded.Result.Planes
 	c.quarantine = append([]string{}, loaded.Result.Rejected...)
-	if c.hangarPick == "" && len(c.hangar) > 0 {
-		c.hangarPick = c.hangar[0].ID
-	}
+	// TS parity (main.ts:1954): the selection stays null until the user picks
+	// a card. Auto-selecting the first plane would turn another tab's freshly
+	// merged plane into a revision target instead of creating a new plane.
 }
 
 // mergeHangarFromStorage folds planes written by another tab into this tab

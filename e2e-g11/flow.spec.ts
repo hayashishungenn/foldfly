@@ -1,6 +1,11 @@
 import {test, expect, type Page} from '@playwright/test';
+import {ghostStorageKey} from '../src/game/ghost';
 
 const BASE = 'http://localhost:4175/';
+
+// Go 权威幽灵键：TS helper 提供 catalog signature，世代后缀按 G11 切换
+// 参数化为 -f6-a7（硬编码 -f5-a6 会命中已退役世代，断言空转）。
+const dartGhostKey = ghostStorageKey('dart', 'distance').replace(/-f\d+-a\d+$/, '-f6-a7');
 
 async function openApp(page: Page, hash = '') {
   await page.addInitScript(() => sessionStorage.setItem('fly-rate', '10'));
@@ -43,13 +48,20 @@ test.describe('G11 wasm 扩展路径', () => {
     await openApp(page);
     await page.locator('#design-start').click();
     await page.locator('#design-guide-center').click();
+    // TS 路径15 parity：单中线折痕无展翼投影、惯量不可算而被试飞检查拦截；
+    // 开启折后展翼并加第二道 40% 竖线后 caution 放行。
+    await page.locator('#design-open').click();
+    await page.locator('#design-snap').click();
+    await clickCanvas(page, 449, 71);
+    await clickCanvas(page, 449, 492);
+    await expect(page.locator('.section-head p').nth(1)).toContainText('2 道折痕');
     await page.locator('#design-share').click();
     const hash = await page.evaluate(() => location.hash);
     expect(hash.startsWith('#design=')).toBe(true);
     await page.goto(BASE + hash, {waitUntil: 'domcontentloaded'});
     await page.reload({waitUntil: 'domcontentloaded'});
     await page.waitForFunction(() => (window as unknown as {__foldflyApp?: {stage: string}}).__foldflyApp?.stage === 'design');
-    await expect(page.locator('.section-head p').nth(1)).toContainText('1 道折痕');
+    await expect(page.locator('.section-head p').nth(1)).toContainText('2 道折痕');
     await page.locator('#design-fly').click();
     await expect(page.locator('#throw')).toBeVisible();
   });
@@ -58,6 +70,12 @@ test.describe('G11 wasm 扩展路径', () => {
     await openApp(page);
     await page.locator('#design-start').click();
     await page.locator('#design-guide-center').click();
+    // 同上：可试飞的设计需要展翼开 + 第二道折痕（TS 路径15）。
+    await page.locator('#design-open').click();
+    await page.locator('#design-snap').click();
+    await clickCanvas(page, 449, 71);
+    await clickCanvas(page, 449, 492);
+    await expect(page.locator('.section-head p').nth(1)).toContainText('2 道折痕');
     await page.locator('#design-hangar').click();
     await expect(page.locator('.hangar-panel')).toBeVisible();
     await page.locator('#hangar-save').click();
@@ -69,7 +87,7 @@ test.describe('G11 wasm 扩展路径', () => {
     await expect(page.locator('.hangar-card')).toHaveCount(1);
     await page.locator('.hangar-card').click();
     await page.locator('#hangar-load').click();
-    await expect(page.locator('.section-head p').nth(1)).toContainText('1 道折痕');
+    await expect(page.locator('.section-head p').nth(1)).toContainText('2 道折痕');
     await page.locator('#design-hangar').click();
     await page.locator('#hangar-export').click();
     const exported = await page.locator('#hangar-json').inputValue();
@@ -154,7 +172,7 @@ test.describe('G11 wasm 扩展路径', () => {
 
   test('生涯：挑战投掷写入进度且不写自由幽灵', async ({page}) => {
     await openApp(page);
-    const key = 'foldfly-ghost-v4-dart-distance-f5-a6';
+    const key = dartGhostKey;
     expect(await page.evaluate(k => localStorage.getItem(k), key)).toBeNull();
     await page.locator('#career-start').click();
     await page.locator('[data-career-play="dart-basics"]').click();
