@@ -58,12 +58,36 @@ func (c *controller) simulate(throw game.Throw) (aero.Flight, game.Flight, error
 	return flight, toGameFlight(flight), nil
 }
 
+// activePaperID/activeGsm resolve the sheet and grammage the next simulation
+// must use (TS activeSheet/activeGsm parity): official matches and career
+// challenges fly their fixed configuration, free flight uses the selection.
+// Mid-flight edits to the selectors therefore cannot change what is settled.
+func (c *controller) activePaperID() string {
+	if c.comp != nil {
+		return c.comp.Paper
+	}
+	if ch, ok := career.ByID(c.activeChallenge); ok {
+		return ch.Paper
+	}
+	return c.paper
+}
+
+func (c *controller) activeGsm() float64 {
+	if c.comp != nil {
+		return c.comp.Gsm
+	}
+	if ch, ok := career.ByID(c.activeChallenge); ok {
+		return float64(ch.Gsm)
+	}
+	return float64(c.gsm)
+}
+
 // buildSimInput folds the given state into the exact (aero, options)
 // snapshot every flight simulation consumes, preview or throw.
 // Callers keep their own error wording: the throw path reports invalid
 // launch parameters, the design path reports invalid material config.
 func (c *controller) buildSimInput(st fold.FoldState) (model.Aero, aero.SimOptions, error) {
-	a, err := aero.Extract(st, float64(c.gsm))
+	a, err := aero.Extract(st, c.activeGsm())
 	if err != nil {
 		return model.Aero{}, aero.SimOptions{}, err
 	}
@@ -174,6 +198,9 @@ func (c *controller) throw() {
 	c.flight = flight
 	c.flightElapsed, c.last = 0, 0
 	c.done, c.paused = false, false
+	// Settlement snapshot (G11-B4): record what flew, with turn winds already
+	// resolved. onLanding and everything downstream reads this, never c.*.
+	c.lastLaunch, c.lastPlane = throw, c.plane
 	c.stage = "flight"
 	c.render()
 }
@@ -183,13 +210,13 @@ func (c *controller) onLanding() {
 	cat, err := game.LoadCatalog()
 	if err == nil && c.comp == nil && c.activeChallenge == "" {
 		signature := ""
-		if p, ok := cat.Plane(c.plane); ok {
+		if p, ok := cat.Plane(c.lastPlane); ok {
 			signature = p.Signature
 		}
 		if signature != "" {
 			for _, mode := range []ghost.Mode{ghost.ModeDistance, ghost.ModeDuration} {
-				key := ghost.CurrentKey(c.plane, mode, signature)
-				_, raw, _, found := ghost.Lookup(c.storageGet, c.plane, mode, signature)
+				key := ghost.CurrentKey(c.lastPlane, mode, signature)
+				_, raw, _, found := ghost.Lookup(c.storageGet, c.lastPlane, mode, signature)
 				var current *game.Flight
 				if found {
 					current, _ = ghost.DecodeGhost(raw, mode)
@@ -274,9 +301,9 @@ func sqrt(v float64) float64 {
 }
 
 func (c *controller) recordCompetitionThrow(result game.Flight) {
-	next := competition.RecordThrow(*c.comp, game.Throw{
-		Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross,
-	}, result)
+	// Settlement reads the throw-time snapshot (G11-B4), never the mutable UI
+	// state: mid-flight slider edits cannot rewrite what was settled.
+	next := competition.RecordThrow(*c.comp, c.lastLaunch, result)
 	if next.Reason != nil {
 		c.notice = c.meta(next.Reason, "")
 		return
@@ -421,6 +448,7 @@ func (c *controller) startChallenge(id string) {
 	c.wind, c.cross = ch.Wind, ch.Crosswind
 	c.challengeResult = ""
 	c.saveConfig()
+	c.abandonFlight()
 	c.gotoFold()
 	c.stage = "flight"
 	c.render()
@@ -437,7 +465,7 @@ func (c *controller) startCompetition() {
 	}
 	grade := c.compGrade
 	match, reason := competition.CreateMatch(competition.Config{
-		Event: c.compEvent, Paper: "a4", Gsm: float64(c.gsm), Grade: &grade,
+		Event: c.compEvent, Paper: c.paper, Gsm: float64(c.gsm), Grade: &grade,
 		Seed: c.compSeed, Players: players, Rounds: 3,
 	})
 	if reason != nil {
@@ -447,6 +475,7 @@ func (c *controller) startCompetition() {
 	}
 	c.comp = &match
 	c.compRecorded = false
+	c.abandonFlight()
 	c.activeChallenge = ""
 	c.stage = "flight"
 	c.applyTurn()
@@ -462,6 +491,16 @@ func (c *controller) applyTurn() {
 	}
 }
 
+// abandonFlight discards any in-progress or finished flight and its
+// settlement snapshot (TS clearFlightSession flight = null parity).
+// Callers start a new session (competition start/abort, next turn,
+// career challenge) where the old trajectory must settle nothing.
+func (c *controller) abandonFlight() {
+	c.flight = aero.Flight{}
+	c.flightElapsed, c.last, c.done, c.paused = 0, 0, false, false
+	c.lastLaunch, c.lastPlane = game.Throw{}, ""
+}
+
 func (c *controller) nextTurn() {
 	if c.comp == nil {
 		return
@@ -472,6 +511,10 @@ func (c *controller) nextTurn() {
 		return
 	}
 	c.compRecorded = false
+	// Advancing abandons any unrecorded in-flight throw (TS nextTurnHandler
+	// sets flight = null): a landing after this point belongs to no turn, so
+	// there is nothing to settle and nothing stale to display.
+	c.abandonFlight()
 	c.applyTurn()
 	c.render()
 }
@@ -482,6 +525,7 @@ func (c *controller) abortCompetition() {
 	}
 	c.comp = nil
 	c.compRecorded = false
+	c.abandonFlight()
 	c.stage = "comp-setup"
 	c.render()
 }

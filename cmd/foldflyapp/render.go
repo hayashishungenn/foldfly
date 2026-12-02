@@ -27,7 +27,9 @@ func (c *controller) paperWidthMeters() float64 {
 }
 
 func (c *controller) sheet() fold.Sheet {
-	p, ok := paperdata.PaperByID(c.paper)
+	// Match and career challenges fix the sheet (TS activeSheet parity);
+	// free flight uses the selection. See activePaperID.
+	p, ok := paperdata.PaperByID(c.activePaperID())
 	if !ok {
 		p = paperdata.Papers[0]
 	}
@@ -384,6 +386,8 @@ func (c *controller) designFly() {
 	}
 	c.flight, c.flightElapsed, c.last = flight, 0, 0
 	c.done, c.paused = false, false
+	// Settlement snapshot (G11-B4), same as throw().
+	c.lastLaunch, c.lastPlane = launch, c.plane
 	c.stage = "flight"
 	c.designNotice = ""
 	c.render()

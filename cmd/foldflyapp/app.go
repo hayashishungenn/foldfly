@@ -51,6 +51,11 @@ type controller struct {
 	// configuration (G11-B3); previewCacheKey snapshots every input that feeds it.
 	preview         *aero.Flight
 	previewCacheKey string
+	// lastLaunch/lastPlane snapshot what actually flew (throw-time values).
+	// Settlement (G11-B4) reads only this snapshot, never the mutable UI
+	// state, so mid-flight slider/paper edits cannot rewrite history.
+	lastLaunch game.Throw
+	lastPlane  string
 
 	design       share.Design
 	designFirst  *[2]float64
