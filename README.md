@@ -80,3 +80,23 @@ npx playwright test   # 浏览器端到端(需系统 Chrome)
    - **三维视图（`src/render/flight3d.ts`，Phase 05，可选）**：Three.js WebGL 展示折叠完成态纸面网格、3D 弹道与姿态（拖拽轨道 + 滚轮缩放）；按需动态加载代码分包，WebGL 不可用自动回退 Canvas 2D；渲染层只消费纯数据，不反哺物理。
    - 遵循 `docs/DESIGN.md`「作业本 × 航空图鉴」视觉规范；
    - 支持距离挑战（88 m）与滞空挑战（29.2 s）、本机最佳幽灵机同屏重放、破纪录纸屑雨动效、URL `#flight=` 确定性配置分享及 Web Audio 程序化折纸/风声/落地音效。
+
+---
+
+## English
+
+FoldFly is a browser-based paper-airplane workshop with a geometry-driven aerodynamic simulation. The current working tree is the TypeScript/v6 baseline; a full Go 1.27 + WebAssembly rewrite is in progress (`docs/GO-REWRITE-PLAN.md`).
+
+Highlights:
+
+- Paper library: 7 sizes (A4, A3, A5, A6, B5, Letter, square) plus custom rectangles, 3 weights and 8 material profiles.
+- Fold topology: valley/mountain folds, region folds, top-layer folds, tuck-under, flip, explicit wing roots and 3D facet output.
+- Aerodynamics: one solver drives integration, polar curves and telemetry; 240 Hz RK2 longitudinal flight plus lateral wind/yaw/roll channels.
+- Seven interactive classic models, a free-form design bench, and Chinese/English UI.
+
+```bash
+npm install
+npm run dev
+npm test
+npm run build
+```
