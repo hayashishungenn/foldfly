@@ -138,6 +138,12 @@ func (c *controller) mount() {
 	b.WriteString(`<label>` + ui.EscapeHTML(c.t("侧风（右为正）")) + ` <input id="crosswind" type="range" min="-4" max="4" value="` + fmt.Sprintf("%.0f", c.cross) + `"></label></div>`)
 	b.WriteString(`<div class="actions"><button id="view3d-toggle" data-act="view3d-toggle" aria-pressed="false">` + ui.EscapeHTML(c.text("三维视图", "3D view")) + `</button>`)
 	b.WriteString(`<span id="view3d-status" class="mono"></span></div>`)
+	b.WriteString(`<div class="actions" role="group" aria-label="` + ui.EscapeAttr(c.t("镜头")) + `">`)
+	b.WriteString(`<button data-act="cam-side" data-cam="side">` + ui.EscapeHTML(c.t("侧视")) + `</button>`)
+	b.WriteString(`<button data-act="cam-follow" data-cam="follow">` + ui.EscapeHTML(c.t("跟随")) + `</button>`)
+	b.WriteString(`<button data-act="cam-top" data-cam="top">` + ui.EscapeHTML(c.t("俯视")) + `</button>`)
+	b.WriteString(`<button data-act="cam-pano" data-cam="pano">` + ui.EscapeHTML(c.t("全景")) + `</button></div>`)
+	b.WriteString(`<div class="actions"><button id="daily-start" data-act="daily-start">` + ui.EscapeHTML(c.text("每日挑战", "Daily challenge")) + `</button><span id="daily-info" class="mono"></span></div>`)
 	b.WriteString(`<div class="actions"><button id="throw" data-act="throw">` + ui.EscapeHTML(c.throwLabel()) + `</button>`)
 	b.WriteString(`<button id="pause-flight" data-act="pause"></button>`)
 	b.WriteString(`<button id="share" data-act="share">` + ui.EscapeHTML(c.t("分享这次配置")) + `</button>`)
@@ -719,6 +725,11 @@ func (c *controller) action(id string, node js.Value) {
 		c.paused = !c.paused
 		c.pausedByVisibility = false
 		c.render()
+	case "cam-side", "cam-follow", "cam-top", "cam-pano":
+		c.camMode = strings.TrimPrefix(id, "cam-")
+		c.render()
+	case "daily-start":
+		c.startDaily()
 	case "view3d-toggle":
 		c.view3d = !c.view3d
 		if c.view3d {

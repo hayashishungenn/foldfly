@@ -188,6 +188,12 @@ type controller struct {
 	bridge3d      js.Value
 	bridge3dOK    bool
 	bridge3dTried bool
+	// camMode is the 2D camera presentation (D03): side|follow|top|pano.
+	// It only changes render2d options; physics and scores are untouched.
+	camMode string
+	// dailyActive marks a free-flight session flown under today's frozen
+	// daily conditions (E04); local best lives under its own key.
+	dailyActive bool
 	// sound owns the Web Audio bridge state (E-1). The event sequences come
 	// from internal/audio; this field only carries the context across frames.
 	sound audioPlayer

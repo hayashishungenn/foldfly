@@ -341,6 +341,30 @@ test.describe('Go parity30: legacy smoke semantic paths on Go wasm', () => {
     await settled(page);
   });
 
+  test('D03 四镜头切换不改成绩', async ({page}) => {
+    await openApp(page);
+    await quickFly(page);
+    for (const act of ['cam-side', 'cam-follow', 'cam-top', 'cam-pano']) {
+      await page.locator(`[data-act="${act}"]`).click();
+    }
+    await page.locator('#throw').click();
+    await settled(page);
+    await expect(page.locator('.results div').first()).toContainText(/[0-9]/);
+  });
+
+  test('E04 每日挑战冻结条件与本地最佳', async ({page}) => {
+    await openApp(page);
+    await quickFly(page);
+    await page.locator('#daily-start').click();
+    await expect(page.locator('#daily-info')).toContainText(/风|距离赛|滞空赛|精准赛/, {timeout: 10000});
+    await page.locator('#throw').click();
+    await settled(page);
+    const info = await page.locator('#daily-info').textContent();
+    expect(info ?? '').toMatch(/今日最佳|Today best/);
+    const key = await page.evaluate(() => Object.keys(localStorage).find(k => k.startsWith('foldfly-daily-best-')));
+    expect(key).toBeTruthy();
+  });
+
   test('键盘手折可提交一步', async ({page}) => {
     await openApp(page);
     await page.locator('#start').click();

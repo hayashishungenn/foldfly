@@ -15,6 +15,7 @@ import (
 	"foldfly/internal/game/achievements"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
+	"foldfly/internal/game/daily"
 	"foldfly/internal/game/draft"
 	"foldfly/internal/game/ghost"
 	"foldfly/internal/game/share"
@@ -288,6 +289,22 @@ func (c *controller) onLanding() {
 	}
 	if c.activeChallenge != "" {
 		c.completeChallenge(result)
+	}
+	if c.dailyActive {
+		ch := daily.TodayUTC()
+		score := result.Distance
+		unit := " m"
+		switch ch.Event {
+		case "duration":
+			score, unit = result.Duration, " s"
+		case "accuracy":
+			score, unit = accuracyMiss(result, ch.TargetLine), " m"
+		}
+		if result.Landed {
+			c.recordDailyBest(score, ch.Date)
+			c.setText("#daily-info", c.dailyLabel(ch)+fmt.Sprintf(" · %s %.2f%s",
+				c.text("今日最佳", "Today best"), score, unit))
+		}
 	}
 	// TS main.ts:2390 parity (!compThrowRecorded): a turn already settled —
 	// e.g. by a design test-flight at designFly time — is never recorded twice.

@@ -52,14 +52,14 @@
 ## 6. Phase D（赛场手感）
 
 - D01 throw-control 纯映射已与 TS 直译一致，本轮补 finished 门、画布外释放、正式赛不预演（既有）。键盘路径由滑块+投掷按钮等价覆盖。
-- D03 镜头模式（侧视/跟随/全景/俯视切换控件）在 Go 飞行界面仍无独立控件（2D 由 render2d 命令决定），记为残差，不在本切片扩围。
+- D03 镜头模式：飞行区新增四镜头控件（侧视/跟随/俯视/全景），映射到 render2d 已有 FollowCamera/TopView 选项（全景走默认全幅侧视）；仅改呈现，不碰物理与成绩，E2E 覆盖切换后仍结算。
 
 ## 7. Phase E/F
 
 - E05 机库：新增显式重命名（`hangar.Rename` 接线 + 名称输入/按钮）与复制（新 ID、derived 来源、副本名）到应用层；保存/载入/导出/导入/收藏/删除/隔离/双标签合并此前已接线，损坏整档不覆盖由既有 Save 守卫 + E2E 覆盖。
 - F02/F04 静态交付：build-app 产物含 main.wasm + wasm_exec.js（同工具链）+ three vendor + three-bridge.js，相对路径支持子路径部署；wasm 产物仍 gitignore（CI 重建）。
-- F05 门禁：本地 `make gate` 全绿（见第 2 节）。连续两次 CI 全绿、NEED 授权的 G12 原子切换（F06）与回滚重建不在本轮执行（任务书明示须独立审阅授权后才切）。
-- E04 每日挑战：未新增（任务书列为可选，后置于核心 parity）。
+- F05 门禁：本地 `make gate` 全绿（见第 2 节）。预检完整采集本机已跑：legacy30 30/30 + Go 双套件证据齐备，仅因本机 Go 1.27.5 与仓库钉版 1.27.4 的 toolchain 字段不一致被拦截（门禁预期行为，CI 钉版环境可过）。连续两次 CI 全绿、独立审阅授权的 G12 原子切换（F06）不在本轮执行（任务书明示须授权后才切）。
+- E04 每日挑战：新增纯包 `internal/game/daily`（UTC 日期 + RulesVersion 冻结 seed/项目/风/靶线，FNV-1a 确定性），应用层 `daily-start` 进入自由飞行锁定风，落地写 `foldfly-daily-best-<date>` 本地最佳（不进 PB/幽灵/生涯）。E2E 覆盖冻结条件展示与最佳键。
 
 ## 8. 未验证与残差
 
@@ -67,7 +67,7 @@
 - 真实手机触屏：以 Playwright 390px + pointer 事件仿真覆盖，未在实体设备验证。
 - Safari/Firefox/Edge：未实测（开发侧 Chrome）。
 - 无 WebGL 环境：桥工厂失败路径有 E2E 覆盖（等待后断言 2D 仍结算），未单独构造上下文丢失注入测试。
-- 性能阈值冻结（F01）：未重测真实应用帧率/包体并冻结新阈值；沿用既有相对回归口径，不把 G2 尖刀数值冒充实测。
+- 性能阈值冻结（F01）：已在真实 foldflyapp 产物上重测包体（wasm 7969688B / gzip 2144634B，2026-12-11）并冻结候选回归线（+20% 上浮），记入 `docs/PERF-BASELINE-go.json` real_app 节；headless 帧率未冒充桌面帧率，升硬门禁仍须 F06 的两次 CI 全绿。
 
 ## 9. 验收表
 
@@ -77,5 +77,5 @@
 | Go 单测 | `make test-go` | 全包通过 |
 | 校准 | `make calibrate-go` | 6/6 OK |
 | 3D 验证 | `make flight3d-validation` | 14/14 PASS |
-| Go E2E | `make gate` 内 e2e-g11 | 49/49，0 skip/flaky |
-| 预检证据升级 | `scripts/preflight-cutover.cjs` schema v2 | 代码完成，未跑完整 --collect（需 CI 环境双套件） |
+| Go E2E | `make gate` 内 e2e-g11 | 51/51，0 skip/flaky |
+| 预检证据升级 | `scripts/preflight-cutover.cjs` schema v2 | 本机完整 --collect 已跑：legacy30 30/30 + Go 49/49（后增至 51），仅 toolchain 钉版差异拦截（预期） |

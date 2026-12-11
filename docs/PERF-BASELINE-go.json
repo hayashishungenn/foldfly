@@ -1,11 +1,25 @@
 {
-  "status": "g2_spike_measured",
-  "note": "G0a 冻结 TS/v6 基线；G2 已实测 wasm 尖刀冷启动/帧预算/包体与跨语言超越函数差异。native 引擎性能仍待 G8；本文件中的相对阈值是草案，正式门禁在 G11/G12 前复核。",
+  "status": "real_app_measured_2026-12-11",
+  "note": "G0a 冻结 TS/v6 基线；G2 尖刀数值保留为历史。2026-12-11 按任务书 F01 在真实 foldflyapp 产物上重测包体并冻结候选阈值（见 real_app 节）；native 引擎绝对值仍仅作趋势，正式硬门禁须连续两次 CI 全绿后另行冻结（F06）。",
   "toolchain": {
-    "go": "go1.27.4 windows/amd64",
-    "node": "v26.13.1",
-    "npm": "11.20.0",
+    "go": "go1.27.5 windows/amd64 (local measured; CI pins 1.27.4)",
+    "node": "v26.15.0 (local measured; CI pins 26.13.1)",
+    "npm": "11.21.3",
     "chrome": "system channel (Playwright)"
+  },
+  "real_app": {
+    "measuredAt": "2026-12-11",
+    "measuredBy": "make gate in Git Bash (Windows 11 Pro 10.0.26300, Playwright Chrome headless)",
+    "foldflyappWasmBytes": 7969688,
+    "foldflyappWasmGzipBytes": 2144634,
+    "foldflyWasmBytes": 5315175,
+    "foldflyWasmGzipBytes": 1448354,
+    "threeModuleBytes": 658900,
+    "e2eG11": "49/49 passed (app4+flow11+flow2 9+debug1+parity30 24), 0 fail/skip/flaky",
+    "e2eG2": "3/3 passed",
+    "calibrate": "6/6 anchors OK",
+    "flight3dValidation": "14/14 PASS, maxAbs 6.96e-13",
+    "note": "包体为 -trimpath -ldflags=-s -w 的 build-app/build-wasm 实测字节；帧率以 headless Chrome 吞吐为准，不把 G2 300fps 尖刀当作真实游戏帧率。桌面 60fps/移动>=30fps 为建议目标（待实体设备复测），不自动变为硬门禁。"
   },
   "legacy_node_baseline": {
     "source": "docs/PERF-BASELINE.json",
@@ -55,13 +69,20 @@
     "note": "Go wasm probe runs via go_js_wasm_exec under env -i PATH to avoid Windows env-size limit"
   },
   "thresholds": {
-    "policy": "以 G2 spike 实测为基准写相对回归门禁；native 性能仅作趋势提示，不设未经实测的绝对包体上限",
+    "policy": "相对回归门禁：以真实应用实测为基准，超过候选阈值须说明原因；未经连续两次 CI 全绿（F06）不升为硬失败判据，不设未经实测的绝对上限",
+    "candidateGateRealApp": {
+      "status": "candidate_frozen_2026-12-11_not_hard_gate",
+      "foldflyappWasmBytes": 9600000,
+      "foldflyappWasmGzipBytes": 2600000,
+      "frameBudgetMs": 16.7,
+      "rationale": "实测 7969688/2144634 字节上浮 ~20% 作为候选回归线；帧预算按 60fps 建议目标记录，headless 实测吞吐不冒充桌面帧率"
+    },
     "draftGateGoWasm": {
-      "status": "draft_g2_not_frozen",
+      "status": "superseded_by_real_app_measurement",
       "frameBudgetMs": 8.0,
       "coldStartMs": 250,
       "wasmBytes": 4000000,
-      "rationale": "约为 G2 实测的 2x/3x/2x，留给后续 UI/物理迁移；冻结前不得作为失败判据"
+      "rationale": "G2 尖刀草案，已由 real_app 实测取代；保留仅作历史追溯"
     }
   }
 }

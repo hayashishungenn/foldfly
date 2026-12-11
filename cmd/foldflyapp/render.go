@@ -294,10 +294,14 @@ func (c *controller) draw() {
 		launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
 		built, err := render2d.BuildFlightCommands(render2d.FlightInput{
 			Preview: preview, Actual: &actual, Elapsed: elapsed,
-			Launch:  &render2d.Launch{Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind, Angle: launch.Angle},
-			Options: render2d.FlightOptions{HidePreview: hidePreview},
-			Lang:    c.lang,
-			Ghost:   c.flightGhost(), Charge: c.chargeState(),
+			Launch: &render2d.Launch{Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind, Angle: launch.Angle},
+			Options: render2d.FlightOptions{
+				HidePreview:  hidePreview,
+				FollowCamera: c.camMode == "follow",
+				TopView:      c.camMode == "top",
+			},
+			Lang:  c.lang,
+			Ghost: c.flightGhost(), Charge: c.chargeState(),
 			// E-5: the canvas confetti honors reduced motion exactly like
 			// the TS .celebrate class gate (main.ts:2408/2439).
 			Celebrate: c.celebrate && !reducedMotion(),
