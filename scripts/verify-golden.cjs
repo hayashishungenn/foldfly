@@ -25,8 +25,11 @@ function snapshot() {
     const buf = fs.readFileSync(file);
     if (buf.length !== entry.bytes) fail(`byte count mismatch ${entry.path}`);
     if (sha(buf) !== entry.sha256) fail(`sha256 mismatch ${entry.path}`);
-    const mode = fs.statSync(file).mode;
-    if (mode & 0o222) fail(`not read-only ${entry.path}`);
+    // Git does not preserve the exporter's 0o444 bit on Windows checkouts,
+    // and Node reports the Windows readonly attribute through mode bits that
+    // do not round-trip chmod(0o444) on runner images. Byte/hash identity is
+    // the integrity gate on win32; the POSIX write-bit check stays strict.
+    if (process.platform !== 'win32' && (fs.statSync(file).mode & 0o222)) fail(`not read-only ${entry.path}`);
   }
   return {manifest, parsed};
 }

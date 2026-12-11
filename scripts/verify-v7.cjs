@@ -24,7 +24,7 @@ function snapshot() {
     const buf = fs.readFileSync(file);
     if (buf.length !== entry.bytes) fail(`byte count mismatch ${entry.path}`);
     if (sha(buf) !== entry.sha256) fail(`sha256 mismatch ${entry.path}`);
-    if (fs.statSync(file).mode & 0o222) fail(`not read-only ${entry.path}`);
+    if (process.platform !== 'win32' && (fs.statSync(file).mode & 0o222)) fail(`not read-only ${entry.path}`);
   }
   return {manifest, parsed};
 }
