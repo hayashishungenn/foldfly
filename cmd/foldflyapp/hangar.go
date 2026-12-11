@@ -230,6 +230,37 @@ func (c *controller) hangarSave() {
 	c.render()
 }
 
+// hangarCopy duplicates the selected plane as a new derived record with a
+// fresh ID (E05): geometry versions are copied verbatim, the display name
+// gains a copy suffix, and the engine generation stays untouched.
+func (c *controller) hangarCopy() {
+	sel := c.selectedHangar()
+	if sel == nil {
+		c.hangarNotice = c.t("没有可复制的机型")
+		c.render()
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	cp := *sel
+	cp.ID = customplane.NewID("cp")
+	cp.Name = sel.Name + " " + c.text("副本", "copy")
+	cp.Origin = "derived"
+	src := sel.ID
+	cp.DerivedFrom = &src
+	cp.CreatedAt, cp.ModifiedAt = now, now
+	cp.Versions = append([]customplane.Version{}, sel.Versions...)
+	if !customplane.Validate(cp) {
+		c.hangarNotice = c.t("复制失败")
+		c.render()
+		return
+	}
+	c.hangar = append(c.hangar, cp)
+	c.hangarPick = cp.ID
+	c.persistHangar()
+	c.hangarNotice = i18n.Translate(c.lang, "已复制机型：{name}", i18n.Vars{"name": cp.Name})
+	c.render()
+}
+
 func (c *controller) hangarLoad() {
 	for _, p := range c.hangar {
 		if p.ID != c.hangarPick {
@@ -254,7 +285,7 @@ func (c *controller) hangarLoad() {
 			}
 		}
 		c.hangarOpen = false
-		c.stage = "design"
+		c.setStage("design")
 		c.saveConfig()
 		c.render()
 		return

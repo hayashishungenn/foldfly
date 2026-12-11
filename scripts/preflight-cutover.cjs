@@ -34,6 +34,7 @@ const ANCHOR_SHAPE = [
 const FILES = {
   baseline: 'v6-baseline.json',
   e2e: 'e2e-30.json',
+  goE2e: 'go-e2e.json',
   v6Anchors: 'v6-calibrate.txt',
   v7Anchors: 'v7-calibrate.txt',
   manifest: 'evidence-manifest.json',
@@ -158,13 +159,37 @@ function collect(opts) {
     fs.writeFileSync(path.join(opts.evidenceDir, 'e2e-30.log'), `${e2e.stdout}${e2e.stderr}`);
   }
 
-  const files = [FILES.baseline, FILES.v6Anchors, FILES.v7Anchors, FILES.e2e];
+  // Go business-path evidence (taskbook A07/A08): the Go wasm suite is
+  // collected into its own file so legacy30 and Go30 can never substitute
+  // for each other. The app must be built first (make build-app) so the
+  // evidence pins a real ./cmd/foldflyapp artifact.
+  const goBuild = run('go', ['build', '-trimpath', '-ldflags=-s -w', '-o', 'cmd/foldflyapp/web/main.wasm', './cmd/foldflyapp'], {
+    env: {...process.env, GOOS: 'js', GOARCH: 'wasm'},
+  });
+  if (goBuild.status !== 0) fail(`Go wasm build failed (exit ${goBuild.status}): ${goBuild.stderr.trim()}`);
+  const goE2ePath = path.join(opts.evidenceDir, FILES.goE2e);
+  const goE2e = run(process.execPath, [path.join(root, 'node_modules', '@playwright', 'test', 'cli.js'),
+    'test', '--config=playwright.g11.config.ts', '--reporter=json'], {
+    env: {...process.env, PLAYWRIGHT_JSON_OUTPUT_FILE: goE2ePath},
+  });
+  if (goE2e.status !== 0) fail(`Go e2e suite failed (exit ${goE2e.status}): ${goE2e.stderr.trim()}`);
+  if (goE2e.stdout || goE2e.stderr) {
+    fs.writeFileSync(path.join(opts.evidenceDir, 'go-e2e.log'), `${goE2e.stdout}${goE2e.stderr}`);
+  }
+  let wasmSha256 = '';
+  try { wasmSha256 = sha(fs.readFileSync(path.join(root, 'cmd', 'foldflyapp', 'web', 'main.wasm'))); }
+  catch (err) { fail(`cannot hash Go wasm artifact: ${err.message}`); }
+
+  const files = [FILES.baseline, FILES.v6Anchors, FILES.v7Anchors, FILES.e2e, FILES.goE2e];
   const manifest = {
-    schema: 'foldfly-cutover-evidence/1',
+    schema: 'foldfly-cutover-evidence/2',
     collectedAt: new Date().toISOString(),
     tag: opts.tag,
     commit,
+    candidateSha: commit,
+    wasmSha256,
     toolchain: {go: run('go', ['version']).stdout.trim(), node: process.version},
+    suites: {legacy30: FILES.e2e, go: FILES.goE2e},
     files: files.map((rel) => {
       const buf = fs.readFileSync(path.join(opts.evidenceDir, rel));
       return {path: rel, bytes: buf.length, sha256: sha(buf)};
@@ -237,6 +262,33 @@ function flattenTests(node, out = []) {
   for (const spec of node.specs || []) for (const test of spec.tests || []) out.push(test);
   for (const suite of node.suites || []) flattenTests(suite, out);
   return out;
+}
+
+function validateGoE2e(report) {
+  const stats = report.stats || {};
+  const tests = flattenTests(report);
+  const total = tests.length;
+  const passed = stats.expected ?? 0;
+  const failed = stats.unexpected ?? 0;
+  const skipped = stats.skipped ?? 0;
+  const flaky = stats.flaky ?? 0;
+  // The Go suite must cover at least the 30 legacy semantic paths; extra
+  // paths (app/flow/flow2/parity30) are welcome but never required to be
+  // exactly 30. Zero skip/flake/fail is the hard gate (taskbook A07).
+  if (total < 30 || passed !== total || failed !== 0 || skipped !== 0 || flaky !== 0) {
+    fail(`Go e2e evidence is not clean: total=${total} passed=${passed} failed=${failed} skipped=${skipped} flaky=${flaky} (need >=30 paths, 0 fail/skip/flaky)`);
+  }
+  for (const test of tests) {
+    if (test.status && test.status !== 'expected') fail(`Go e2e test not passed: ${test.title || '(untitled)'} (${test.status})`);
+  }
+  const testDir = report.config && report.config.projects && report.config.projects[0]
+    ? report.config.projects[0].testDir : '';
+  if (!/(^|\/)e2e-g11$/.test(String(testDir).replace(/\\/g, '/'))) {
+    fail(`Go e2e evidence is not the Go wasm suite (testDir=${testDir || 'unknown'})`);
+  }
+  if (total >= 30 && failed === 0 && skipped === 0 && flaky === 0) {
+    ok(`Go e2e evidence: ${total}/${total} passed (>=30 paths)`);
+  }
 }
 
 function validateE2e(report) {
@@ -371,7 +423,7 @@ function validate(opts) {
   if (!fs.existsSync(manifestFile)) { fail(`missing evidence manifest ${manifestFile}`); return; }
   const manifest = readJson(manifestFile);
   if (!manifest) return;
-  if (manifest.schema !== 'foldfly-cutover-evidence/1') fail('unexpected evidence manifest schema');
+  if (manifest.schema !== 'foldfly-cutover-evidence/1' && manifest.schema !== 'foldfly-cutover-evidence/2') fail('unexpected evidence manifest schema');
   if (manifest.tag !== opts.tag) fail(`evidence tag ${manifest.tag} != ${opts.tag}`);
   const listed = new Set();
   for (const entry of manifest.files || []) {
@@ -383,6 +435,12 @@ function validate(opts) {
   }
   for (const rel of [FILES.baseline, FILES.e2e, FILES.v6Anchors, FILES.v7Anchors]) {
     if (!listed.has(rel)) fail(`evidence manifest missing entry: ${rel}`);
+  }
+  if (manifest.schema === 'foldfly-cutover-evidence/2') {
+    if (!listed.has(FILES.goE2e)) fail(`evidence manifest missing entry: ${FILES.goE2e}`);
+    if (!/^[0-9a-f]{64}$/.test(String(manifest.wasmSha256 || ''))) fail('evidence wasmSha256 missing or malformed');
+    if (!manifest.candidateSha) fail('evidence candidateSha missing');
+    else if (manifest.candidateSha !== manifest.commit) fail('evidence candidateSha != tag commit');
   }
   const tc = manifest.toolchain || {};
   if (!/go1\.27\.4/.test(String(tc.go || ''))) fail(`evidence toolchain go mismatch: ${tc.go}`);
@@ -411,6 +469,17 @@ function validate(opts) {
     if (report) validateE2e(report);
   }
 
+  const goE2eFile = path.join(opts.evidenceDir, FILES.goE2e);
+  if (manifest.schema === 'foldfly-cutover-evidence/2') {
+    // Schema v2 separates legacy30 from the Go suite: a v2 manifest
+    // without Go evidence must fail, never fall back to the legacy file.
+    if (!fs.existsSync(goE2eFile)) fail(`missing ${FILES.goE2e} (schema v2 requires separate Go evidence)`);
+    else {
+      const report = readJson(goE2eFile);
+      if (report) validateGoE2e(report);
+    }
+  }
+
   const rows = goldenAnchors();
   if (!fs.existsSync(path.join(opts.evidenceDir, FILES.v6Anchors))) fail(`missing ${FILES.v6Anchors}`);
   else if (!fs.existsSync(path.join(opts.evidenceDir, FILES.v7Anchors))) fail(`missing ${FILES.v7Anchors}`);
@@ -431,7 +500,7 @@ function main() {
     console.error(`preflight-cutover: FAIL (${failures} check(s), ${warnings} warning(s)); go-cutover blocked`);
     process.exit(1);
   }
-  console.log(`preflight-cutover: OK (${warnings} warning(s)): v6 tag/rollback notes, 30/30 e2e, six anchors, v7 signature/FNV parity`);
+  console.log(`preflight-cutover: OK (${warnings} warning(s)): v6 tag/rollback notes, legacy30 + Go>=30 e2e, six anchors, v7 signature/FNV parity`);
 }
 
 main();

@@ -45,8 +45,10 @@ func (c *controller) dragHitCanvas(e js.Value) (canvas js.Value, x, y float64, o
 	return node, (cx - rect.Get("left").Float()) * 960 / width, (cy - rect.Get("top").Float()) * 600 / height, true
 }
 
-// dragAllowed mirrors the TS canvas gate: no drag with a locked career
-// launch, and no drag mid-turn in an official match.
+// dragAllowed mirrors the TS canvas gate (main.ts:1517-1519): no drag with a
+// locked career launch, no drag mid-turn in an official match, and no drag
+// while a flight is still playing (finished = no flight, reduced motion, or
+// elapsed >= duration).
 func (c *controller) dragAllowed() bool {
 	if c.stage != "flight" {
 		return false
@@ -55,6 +57,9 @@ func (c *controller) dragAllowed() bool {
 		return false
 	}
 	if c.comp != nil && (c.flight.Duration > 0 || c.compRecorded) {
+		return false
+	}
+	if c.flight.Duration > 0 && !reducedMotion() && c.flightElapsed < c.flight.Duration && !c.done {
 		return false
 	}
 	return true
@@ -115,9 +120,14 @@ func (c *controller) dragUp(e js.Value, cancelled bool) {
 	if !c.charging || !c.chargeHasID || e.Get("pointerId").Int() != c.chargePointerID {
 		return
 	}
-	// A release outside the canvas cancels the aim (TS binds pointerup on
-	// the canvas itself, so an off-canvas release never throws).
+	// A release outside the canvas rect cancels the aim. Pointer capture
+	// keeps the canvas as target, so hit-testing the client coordinates
+	// against the rect is what decides (the TS canvas-bound pointerup has
+	// the same observable effect).
 	_, x, y, ok := c.dragHitCanvas(e)
+	if ok && (x < 0 || y < 0 || x > 960 || y > 600) {
+		ok = false
+	}
 	if !ok {
 		c.clearCharge()
 		c.draw()

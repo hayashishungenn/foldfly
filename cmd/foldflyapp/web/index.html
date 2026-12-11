@@ -46,6 +46,10 @@
     input, select, textarea { font: inherit; max-width: 100%; }
     textarea { width: 100%; background: var(--paper); color: var(--ink); border: 1px solid var(--grid-line); }
     canvas { display: block; width: 100%; max-width: 960px; height: auto; margin: 0 auto; border: 1px solid var(--grid-line); background: var(--paper); }
+    #fold, #fold-step, #flight3d { touch-action: none; }
+    canvas.interactive-fold { cursor: grab; }
+    canvas.interactive-fold.dragging { cursor: grabbing; }
+    #flight3d { aspect-ratio: 8/5; }
     #canvas-wrap { max-width: 960px; margin: 0 auto; }
     .progress-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
     .progress-nav span[aria-current] { color: var(--mark-red); }

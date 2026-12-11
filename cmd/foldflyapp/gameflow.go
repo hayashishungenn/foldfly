@@ -239,7 +239,7 @@ func (c *controller) throw() {
 	// Settlement snapshot (G11-B4): record what flew, with turn winds already
 	// resolved. onLanding and everything downstream reads this, never c.*.
 	c.lastLaunch, c.lastPlane = throw, c.plane
-	c.stage = "flight"
+	c.setStage("flight")
 	c.render()
 }
 
@@ -539,7 +539,7 @@ func (c *controller) startChallenge(id string) {
 	c.compRecorded = false
 	c.abandonFlight()
 	c.gotoFold()
-	c.stage = "flight"
+	c.setStage("flight")
 	c.render()
 }
 
@@ -573,7 +573,7 @@ func (c *controller) startCompetition() {
 	c.compRecorded = false
 	c.abandonFlight()
 	c.activeChallenge = ""
-	c.stage = "flight"
+	c.setStage("flight")
 	c.applyTurn()
 	c.render()
 }
@@ -608,7 +608,7 @@ func (c *controller) nextTurn() {
 		return
 	}
 	if c.comp.Status == competition.StatusFinished {
-		c.stage = "standings"
+		c.setStage("standings")
 		c.render()
 		return
 	}
@@ -628,7 +628,7 @@ func (c *controller) abortCompetition() {
 	c.comp = nil
 	c.compRecorded = false
 	c.abandonFlight()
-	c.stage = "comp-setup"
+	c.setStage("comp-setup")
 	c.render()
 }
 

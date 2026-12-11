@@ -9,6 +9,7 @@ import (
 	"syscall/js"
 	"time"
 
+	"foldfly/internal/app"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
 	"foldfly/internal/game/achievements"
@@ -22,6 +23,25 @@ import (
 	"foldfly/internal/paperdata"
 	"foldfly/internal/ui"
 )
+
+// setStage is the single doorway for c.stage writes (taskbook A04): every
+// transition validates against internal/app's legal table, and an illegal
+// jump is refused with a published marker instead of silently landing.
+// Session cleanup stays with callers (abandonFlight etc.); this only owns
+// legality so scattered assignments cannot bypass the machine.
+func (c *controller) setStage(next string) bool {
+	if c.stage == next {
+		return true
+	}
+	if !app.IsLegal(app.Stage(c.stage), app.Stage(next)) {
+		c.bridge.Publish("__foldflyIllegalStage", map[string]any{
+			"from": c.stage, "to": next,
+		})
+		return false
+	}
+	c.stage = next
+	return true
+}
 
 func (c *controller) mount() {
 	var b strings.Builder
@@ -79,6 +99,8 @@ func (c *controller) mount() {
 	b.WriteString(`<button id="design-open" data-act="design-open"></button>`)
 	b.WriteString(`<button id="design-snap" data-act="snap"></button>`)
 	b.WriteString(`<button id="design-undo" data-act="design-undo">` + ui.EscapeHTML(c.t("撤销上一道")) + `</button>`)
+	b.WriteString(`<button id="design-redo" data-act="design-redo">` + ui.EscapeHTML(c.t("重做一道")) + `</button>`)
+	b.WriteString(`<button id="design-guide-diag" data-act="guide-diag">` + ui.EscapeHTML(c.text("对角辅助线", "Diagonal guide")) + `</button>`)
 	b.WriteString(`<button id="design-clear" data-act="design-clear">` + ui.EscapeHTML(c.t("清空重折")) + `</button>`)
 	b.WriteString(`<button id="design-save" data-act="design-save">` + ui.EscapeHTML(c.t("保存到本地")) + `</button>`)
 	b.WriteString(`<button id="design-load" data-act="design-load">` + ui.EscapeHTML(c.t("载入本地")) + `</button>`)
@@ -92,7 +114,7 @@ func (c *controller) mount() {
 	b.WriteString(`<div class="fold-head-tools"><button id="fold-workshop" data-act="fold-workshop">` + ui.EscapeHTML(c.t("返回工坊")) + `</button>`)
 	b.WriteString(`<button id="toggle-fold-mode" data-act="toggle-fold-mode"></button>`)
 	b.WriteString(`<span class="step-count mono" id="fold-count"></span></div></div>`)
-	b.WriteString(`<div class="canvas-wrap fold-canvas"><canvas id="fold-step" width="960" height="600" aria-label="` + ui.EscapeAttr(c.t("折纸工作台")) + `"></canvas></div>`)
+	b.WriteString(`<div class="canvas-wrap fold-canvas"><canvas id="fold-step" width="960" height="600" tabindex="0" aria-label="` + ui.EscapeAttr(c.t("折纸工作台")) + `"></canvas></div>`)
 	b.WriteString(`<div class="fold-preview"><label for="fold-preview">` + ui.EscapeHTML(c.t("折纸预览")) + `</label>`)
 	b.WriteString(` <input id="fold-preview" type="range" min="0" max="100" step="1" value="0" aria-valuetext="0%">`)
 	b.WriteString(` <output class="mono" id="fold-preview-value" for="fold-preview" aria-live="off">0%</output></div>`)
@@ -114,6 +136,8 @@ func (c *controller) mount() {
 	b.WriteString(`<label>` + ui.EscapeHTML(c.t("投掷力度")) + ` <input id="speed" type="range" min="6" max="28" value="` + fmt.Sprintf("%.0f", c.speed) + `"></label>`)
 	b.WriteString(`<label>` + ui.EscapeHTML(c.t("风")) + ` <input id="wind" type="range" min="-4" max="4" value="` + fmt.Sprintf("%.0f", c.wind) + `"></label>`)
 	b.WriteString(`<label>` + ui.EscapeHTML(c.t("侧风（右为正）")) + ` <input id="crosswind" type="range" min="-4" max="4" value="` + fmt.Sprintf("%.0f", c.cross) + `"></label></div>`)
+	b.WriteString(`<div class="actions"><button id="view3d-toggle" data-act="view3d-toggle" aria-pressed="false">` + ui.EscapeHTML(c.text("三维视图", "3D view")) + `</button>`)
+	b.WriteString(`<span id="view3d-status" class="mono"></span></div>`)
 	b.WriteString(`<div class="actions"><button id="throw" data-act="throw">` + ui.EscapeHTML(c.throwLabel()) + `</button>`)
 	b.WriteString(`<button id="pause-flight" data-act="pause"></button>`)
 	b.WriteString(`<button id="share" data-act="share">` + ui.EscapeHTML(c.t("分享这次配置")) + `</button>`)
@@ -153,6 +177,9 @@ func (c *controller) mount() {
 	b.WriteString(`<textarea id="hangar-json" rows="6"></textarea><div class="actions">`)
 	b.WriteString(`<button id="hangar-save" data-act="hangar-save">` + ui.EscapeHTML(c.t("保存到本地")) + `</button>`)
 	b.WriteString(`<button id="hangar-load" data-act="hangar-load">` + ui.EscapeHTML(c.t("载入本地")) + `</button>`)
+	b.WriteString(`<input id="hangar-name" placeholder="` + ui.EscapeAttr(c.t("机型名称")) + `">`)
+	b.WriteString(`<button id="hangar-rename" data-act="hangar-rename">` + ui.EscapeHTML(c.t("重命名")) + `</button>`)
+	b.WriteString(`<button id="hangar-copy" data-act="hangar-copy">` + ui.EscapeHTML(c.t("复制")) + `</button>`)
 	b.WriteString(`<button id="hangar-favorite" data-act="hangar-favorite">` + ui.EscapeHTML(c.t("收藏")) + `</button>`)
 	b.WriteString(`<button id="hangar-delete" data-act="hangar-delete">` + ui.EscapeHTML(c.t("删除")) + `</button>`)
 	b.WriteString(`<button id="hangar-export" data-act="hangar-export">` + ui.EscapeHTML(c.t("导出 JSON")) + `</button>`)
@@ -161,7 +188,8 @@ func (c *controller) mount() {
 	b.WriteString(`<button id="hangar-qdrop" data-act="hangar-qdrop">` + ui.EscapeHTML(c.t("丢弃隔离存档")) + `</button>`)
 	b.WriteString(`<button id="hangar-close" data-act="hangar-close">` + ui.EscapeHTML(c.t("关闭机库")) + `</button></div></aside>`)
 
-	b.WriteString(`<div id="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="折纸与飞行画布"></canvas></div>`)
+	b.WriteString(`<div id="canvas-wrap"><canvas id="fold" width="960" height="600" aria-label="折纸与飞行画布"></canvas><canvas id="flight3d" width="960" height="600" hidden aria-label="` + ui.EscapeAttr(c.t("三维飞行视图")) + `"></canvas></div>`)
+	b.WriteString(`<script type="module">import('./three-bridge.js').then(m => { window.__foldflyBridgeModule = m; }).catch(() => { window.__foldflyBridgeModule = null; });</script>`)
 	c.bridge.SetHTML("app", b.String())
 }
 
@@ -347,6 +375,47 @@ func (c *controller) bind() {
 		c.foldUp(e, true)
 		c.dragUp(e, true)
 	})
+	// Capture loss (element removed / browser reclaim) must not leave a
+	// gesture hanging: treat it exactly like a cancel.
+	c.bridge.OnGlobal("lostpointercapture", func(e js.Value) {
+		defer func() { _ = recover() }()
+		c.foldUp(e, true)
+		c.dragUp(e, true)
+	})
+	// visibilitychange auto-pause (taskbook A04): hide mid-flight pauses the
+	// playback clock and silences the wind bed; show resumes without
+	// re-settling. Manual pause is never auto-resumed.
+	c.bridge.OnGlobal("visibilitychange", func(e js.Value) {
+		defer func() { _ = recover() }()
+		hidden, good := safe(func() js.Value { return c.bridge.Document().Get("hidden") })
+		if !good {
+			return
+		}
+		if hidden.Truthy() {
+			if c.stage == "flight" && !c.done && c.flight.Duration > 0 && !c.paused {
+				c.paused = true
+				c.pausedByVisibility = true
+				c.sound.apply(c.sound.ctl.Wind(0))
+				c.draw()
+			}
+			return
+		}
+		if c.stage == "flight" && c.paused && c.pausedByVisibility {
+			c.paused = false
+			c.pausedByVisibility = false
+			c.last = 0
+			c.draw()
+		}
+	})
+	// Keyboard scored folding (taskbook C01): arrows move the virtual grab
+	// point from the resolved handle toward the target, Enter commits through
+	// the same commitFoldDrag path as a pointer release, Esc reverts. The
+	// canvas carries tabindex=0 (ui.go fold canvas) and the handler only acts
+	// while the fold canvas holds focus or a keyboard drag is active.
+	c.bridge.OnGlobal("keydown", func(e js.Value) {
+		defer func() { _ = recover() }()
+		c.foldKeyDown(e)
+	})
 }
 
 func (c *controller) act(node js.Value) {
@@ -376,7 +445,7 @@ func (c *controller) act(node js.Value) {
 		return
 	}
 	if stage := c.dataset(node, "stageLink"); stage != "" {
-		c.stage = stage
+		c.setStage(stage)
 		c.render()
 	}
 }
@@ -407,13 +476,13 @@ func (c *controller) action(id string, node js.Value) {
 		// TS parity (main.ts:628-635): entering from paper selection starts
 		// a fresh workbench on the current sheet.
 		c.design = share.Design{Version: 1, Sheet: c.paper, Name: c.text("我的纸飞机", "My plane"), Creases: []share.Crease{}}
-		c.stage = "design"
+		c.setStage("design")
 		c.designNotice = ""
 		c.designKind, c.designLayer, c.designOpen = "valley", "all", false
 		c.designFirst = nil
 		c.render()
 	case "design-back":
-		c.stage = "paper"
+		c.setStage("paper")
 		c.render()
 	case "design-kind":
 		if c.designKind == "mountain" {
@@ -434,6 +503,10 @@ func (c *controller) action(id string, node js.Value) {
 		c.render()
 	case "design-undo":
 		c.designUndo()
+	case "design-redo":
+		c.designRedoAction()
+	case "guide-diag":
+		c.guideCrease("diagonal")
 	case "design-clear":
 		c.designClear()
 	case "design-save":
@@ -473,6 +546,32 @@ func (c *controller) action(id string, node js.Value) {
 		}
 		c.persistHangar()
 		c.render()
+	case "hangar-rename":
+		name := strings.TrimSpace(c.value("#hangar-name"))
+		if name == "" {
+			c.hangarNotice = c.t("机型名称不能为空")
+			c.render()
+			break
+		}
+		renamed := false
+		for i := range c.hangar {
+			if c.hangar[i].ID == c.hangarPick {
+				now := time.Now().UTC().Format(time.RFC3339)
+				if next, err := hangar.Rename(c.hangar[i], name, now); err == nil {
+					c.hangar[i] = next
+					renamed = true
+				}
+			}
+		}
+		if renamed {
+			c.hangarNotice = c.t("机型已重命名")
+		} else {
+			c.hangarNotice = c.t("重命名失败")
+		}
+		c.persistHangar()
+		c.render()
+	case "hangar-copy":
+		c.hangarCopy()
 	case "hangar-favorite":
 		for i := range c.hangar {
 			if c.hangar[i].ID == c.hangarPick {
@@ -529,21 +628,21 @@ func (c *controller) action(id string, node js.Value) {
 	case "hangar-import":
 		c.hangarImport()
 	case "career-start":
-		c.stage = "career"
+		c.setStage("career")
 		c.render()
 	case "career-back":
-		c.stage = "paper"
+		c.setStage("paper")
 		c.render()
 	case "career-play":
 		c.startChallenge(c.dataset(node, "careerPlay"))
 	case "archive-open":
-		c.stage = "archive"
+		c.setStage("archive")
 		c.render()
 	case "archive-back":
-		c.stage = "paper"
+		c.setStage("paper")
 		c.render()
 	case "comp-mode":
-		c.stage = "comp-setup"
+		c.setStage("comp-setup")
 		c.render()
 	case "comp-event":
 		c.compEvent = competition.Event(c.dataset(node, "event"))
@@ -572,7 +671,7 @@ func (c *controller) action(id string, node js.Value) {
 		c.nextTurn()
 	case "comp-rematch":
 		c.comp = nil
-		c.stage = "comp-setup"
+		c.setStage("comp-setup")
 		c.render()
 	case "finish-fold":
 		// TS finish-fold parity (main.ts:1081): skipping the tutorial
@@ -586,7 +685,7 @@ func (c *controller) action(id string, node js.Value) {
 			c.commitWorkshopFold(draft.Snapshot{Step: len(program)}, nil)
 		}
 		c.foldProgress, c.foldHint, c.dragStatus = 0, false, fold.DragIdle
-		c.stage = "ready"
+		c.setStage("ready")
 		c.render()
 	case "fold-next":
 		// TS #next parity (main.ts:1093): at completion the stage hands off
@@ -602,22 +701,31 @@ func (c *controller) action(id string, node js.Value) {
 		}
 		if c.foldCursor(len(program)).Step >= len(program) {
 			c.stopAutoFold()
-			c.stage = "ready"
+			c.setStage("ready")
 			c.render()
 			break
 		}
 		c.advanceFold()
 	case "next":
-		c.stage = "flight"
+		c.setStage("flight")
 		c.render()
 	case "change":
 		c.activeChallenge = ""
-		c.stage = "paper"
+		c.setStage("paper")
 		c.render()
 	case "throw":
 		c.throw()
 	case "pause":
 		c.paused = !c.paused
+		c.pausedByVisibility = false
+		c.render()
+	case "view3d-toggle":
+		c.view3d = !c.view3d
+		if c.view3d {
+			c.ensureBridge3D()
+		} else {
+			c.hideBridge3D()
+		}
 		c.render()
 	case "share":
 		c.shareFlight()
@@ -717,7 +825,7 @@ func (c *controller) action(id string, node js.Value) {
 		// TS fold-workshop parity (main.ts:913): the workshop is the paper
 		// stage, not the design stage. Leaving the stage stops the loop.
 		c.stopAutoFold()
-		c.stage = "paper"
+		c.setStage("paper")
 		c.render()
 	}
 }

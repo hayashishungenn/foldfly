@@ -167,20 +167,20 @@ func (c *controller) enterFold(d *draft.WorkshopDraft) {
 		programs, err := fold.AllPlaneSteps()
 		if err != nil || len(programs[plane]) == 0 {
 			c.notice = c.text("未知的参赛机型", "Unknown plane")
-			c.stage = "paper"
+			c.setStage("paper")
 			c.render()
 			return
 		}
 		inst, err := paper.MakeInstance(paper.PaperSizeID(paperID), paper.GradeID(grade), float64(gsm))
 		if err != nil {
 			c.notice = err.Error()
-			c.stage = "paper"
+			c.setStage("paper")
 			c.render()
 			return
 		}
 		if ok, reason := paper.CheckFoldCompatibility(inst, programs[plane]); !ok {
 			c.notice = reason
-			c.stage = "paper"
+			c.setStage("paper")
 			c.render()
 			return
 		}
@@ -203,7 +203,7 @@ func (c *controller) enterFold(d *draft.WorkshopDraft) {
 	if err == nil {
 		c.state = st
 	}
-	c.stage = "fold"
+	c.setStage("fold")
 	c.render()
 }
 
@@ -282,6 +282,11 @@ func (c *controller) draw() {
 		}
 		actual := flightPathOf(path)
 		actual.Landed, actual.Distance = finished, path.Distance
+		// C05: the optional 3D presentation consumes the same samples the
+		// 2D canvas draws; it never recomputes a trajectory.
+		if c.view3d && c.bridge3dOK {
+			c.presentBridge3D(actual, preview, c.flightGhost(), elapsed)
+		}
 		// Wind follows airspeed every frame (TS drawFlight sound.wind parity).
 		c.soundWind(finished, elapsed, path.Samples, c.lastLaunch.Wind)
 		// The launch readout shows the effective throw (turn winds in
@@ -399,36 +404,156 @@ func (c *controller) canvasSheetPoint(e, canvas js.Value) (float64, float64, boo
 }
 
 // designHoverMark is the magnet-snapped hover point on the design canvas
-// (D-13): Go has no snapPoint engine, so the ring only covers the two
-// magnets the click path honors (center axis, grid).
+// (D-13): the ring names the winning magnet from the same snap candidate
+// table the click path honors (C03).
 type designHoverMark struct {
 	X, Y float64 // sheet coordinates, snapped
-	Kind string  // "axis" or "grid"
+	Kind string  // vertex|edge-midpoint|edge|crease-intersection|crease|center|axis|grid
 }
 
-// snapDesignPoint applies the click-path magnet (center axis + 0.01 grid),
-// returning the snapped point and which magnet won.
-func snapDesignPoint(sheet fold.Sheet, sx, sy float64) (float64, float64, string) {
+// snapPriority is the TS snapPoint kind order (snap.ts:104): vertex >
+// edge-midpoint > edge > crease-intersection > crease > center > axis > grid.
+var snapPriority = map[string]int{
+	"vertex": 0, "edge-midpoint": 1, "edge": 2, "crease-intersection": 3,
+	"crease": 4, "center": 5, "axis": 6, "grid": 7,
+}
+
+type snapCandidate struct {
+	x, y float64
+	kind string
+	dist float64
+}
+
+// snapDesignPointFull ports TS snapPoint (snap.ts:65-109) to the design
+// workbench inputs available here: the sheet corners/edges (vertex,
+// edge-midpoint, edge), the existing design creases (crease + their
+// intersections), the sheet center, both symmetry axes, and the 0.01 grid.
+// Candidates within the 14px/scale radius compete by TS kind priority, then
+// distance. It returns ok=false when nothing is in range, so callers keep
+// the raw point exactly like TS.
+func snapDesignPointFull(sheet fold.Sheet, segments [][2]fold.Point, sx, sy float64) (float64, float64, string, bool) {
 	scale, _, _ := render2d.FoldViewport(render2d.Sheet{Width: sheet.Width, Height: sheet.Height})
-	kind := "grid"
-	if scale > 0 {
-		radius := 14 / scale
-		if math.Abs(sx-sheet.Width/2) <= radius {
-			sx = sheet.Width / 2
-			kind = "axis"
-		}
-		if math.Abs(sy-sheet.Height/2) <= radius {
-			sy = sheet.Height / 2
-			kind = "axis"
+	if scale <= 0 {
+		return sx, sy, "", false
+	}
+	radius := 14 / scale
+	var cands []snapCandidate
+	push := func(x, y float64, kind string) {
+		d := math.Hypot(sx-x, sy-y)
+		if d <= radius {
+			cands = append(cands, snapCandidate{x, y, kind, d})
 		}
 	}
-	return math.Round(sx/0.01) * 0.01, math.Round(sy/0.01) * 0.01, kind
+	pushSeg := func(ax, ay, bx, by float64, kind string) {
+		dx, dy := bx-ax, by-ay
+		l2 := dx*dx + dy*dy
+		var px, py float64
+		if l2 < 1e-18 {
+			px, py = ax, ay
+		} else {
+			t := ((sx-ax)*dx + (sy-ay)*dy) / l2
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+			px, py = ax+dx*t, ay+dy*t
+		}
+		push(px, py, kind)
+	}
+	// Sheet boundary: corners, edge midpoints, edges.
+	for _, p := range [][2]float64{{0, 0}, {sheet.Width, 0}, {sheet.Width, sheet.Height}, {0, sheet.Height}} {
+		push(p[0], p[1], "vertex")
+	}
+	edges := [][4]float64{
+		{0, 0, sheet.Width, 0}, {sheet.Width, 0, sheet.Width, sheet.Height},
+		{sheet.Width, sheet.Height, 0, sheet.Height}, {0, sheet.Height, 0, 0},
+	}
+	for _, e := range edges {
+		push((e[0]+e[2])/2, (e[1]+e[3])/2, "edge-midpoint")
+		pushSeg(e[0], e[1], e[2], e[3], "edge")
+	}
+	// Existing design creases and their pairwise intersections.
+	for _, s := range segments {
+		push(s[0].X, s[0].Y, "vertex")
+		push(s[1].X, s[1].Y, "vertex")
+		push((s[0].X+s[1].X)/2, (s[0].Y+s[1].Y)/2, "edge-midpoint")
+		pushSeg(s[0].X, s[0].Y, s[1].X, s[1].Y, "crease")
+	}
+	for i := 0; i < len(segments); i++ {
+		for j := i + 1; j < len(segments); j++ {
+			a, b := segments[i], segments[j]
+			d1x, d1y := b[0].X-a[0].X, b[0].Y-a[0].Y
+			d2x, d2y := b[1].X-a[1].X, b[1].Y-a[1].Y
+			den := d1x*d2y - d1y*d2x
+			if math.Abs(den) < 1e-12 {
+				continue
+			}
+			dx, dy := b[0].X-a[0].X, b[0].Y-a[0].Y
+			t := (dx*d2y - dy*d2x) / den
+			u := (dx*d1y - dy*d1x) / den
+			if t < 0 || t > 1 || u < 0 || u > 1 {
+				continue
+			}
+			push(a[0].X+t*d1x, a[0].Y+t*d1y, "crease-intersection")
+		}
+	}
+	push(sheet.Width/2, sheet.Height/2, "center")
+	push(sheet.Width/2, sy, "axis")
+	pushSeg(0, sheet.Height/2, sheet.Width, sheet.Height/2, "axis")
+	push(math.Round(sx/0.01)*0.01, math.Round(sy/0.01)*0.01, "grid")
+	if len(cands) == 0 {
+		return sx, sy, "", false
+	}
+	best := cands[0]
+	for _, cand := range cands[1:] {
+		bp, cp := snapPriority[best.kind], snapPriority[cand.kind]
+		if cp < bp || (cp == bp && cand.dist < best.dist) {
+			best = cand
+		}
+	}
+	return best.x, best.y, best.kind, true
 }
 
-// designSnapLabel names the winning magnet (TS snapLabels parity, reduced to
-// the two magnets Go honors).
+// snapDesignPoint keeps the legacy two-magnet signature for callers without
+// a crease table; the design workbench uses snapDesignPointFull.
+func snapDesignPoint(sheet fold.Sheet, sx, sy float64) (float64, float64, string) {
+	x, y, kind, ok := snapDesignPointFull(sheet, nil, sx, sy)
+	if !ok {
+		return math.Round(sx/0.01) * 0.01, math.Round(sy/0.01) * 0.01, "grid"
+	}
+	return x, y, kind
+}
+
+// designSegments returns the committed design creases in sheet coordinates.
+func (c *controller) designSegments() [][2]fold.Point {
+	sheet := c.sheet()
+	out := make([][2]fold.Point, 0, len(c.design.Creases))
+	for _, cr := range c.design.Creases {
+		out = append(out, [2]fold.Point{
+			{X: cr.A[0] * sheet.Width, Y: cr.A[1] * sheet.Height},
+			{X: cr.B[0] * sheet.Width, Y: cr.B[1] * sheet.Height},
+		})
+	}
+	return out
+}
+
+// designSnapLabel names the winning magnet (TS snapLabels parity).
 func (c *controller) designSnapLabel(kind string) string {
-	if kind == "axis" {
+	switch kind {
+	case "vertex":
+		return c.text("吸附：顶点", "Snapped: vertex")
+	case "edge-midpoint":
+		return c.text("吸附：边中点", "Snapped: edge midpoint")
+	case "edge":
+		return c.text("吸附：边", "Snapped: edge")
+	case "crease-intersection":
+		return c.text("吸附：折痕交点", "Snapped: crease intersection")
+	case "crease":
+		return c.text("吸附：折痕", "Snapped: crease")
+	case "center":
+		return c.text("吸附：中心", "Snapped: center")
+	case "axis":
 		return c.text("吸附：对称轴", "Snapped: axis")
 	}
 	return c.text("吸附：网格", "Snapped: grid")
@@ -470,7 +595,10 @@ func (c *controller) designHoverMove(e js.Value) {
 		}
 		return
 	}
-	nx, ny, kind := snapDesignPoint(sheet, sx, sy)
+	nx, ny, kind, snapped := snapDesignPointFull(sheet, c.designSegments(), sx, sy)
+	if !snapped {
+		nx, ny, kind = sx, sy, "grid"
+	}
 	if c.designHover != nil && c.designHover.X == nx && c.designHover.Y == ny {
 		return
 	}
@@ -523,7 +651,9 @@ func (c *controller) onCanvasClick(e js.Value, canvas js.Value) {
 		return
 	}
 	if c.designSnap {
-		sx, sy, _ = snapDesignPoint(sheet, sx, sy)
+		if nx, ny, _, snapped := snapDesignPointFull(sheet, c.designSegments(), sx, sy); snapped {
+			sx, sy = nx, ny
+		}
 	}
 	p := [2]float64{sx / sheet.Width, sy / sheet.Height}
 	if c.designFirst == nil {
@@ -562,6 +692,7 @@ func (c *controller) onCanvasClick(e js.Value, canvas js.Value) {
 		return
 	}
 	c.design.Creases = candidate
+	c.designRedo = nil
 	c.saveDesign()
 	c.sound.apply(c.sound.ctl.Fold())
 	c.designNotice = ""
@@ -583,6 +714,9 @@ func (c *controller) guideCrease(kind string) {
 			nx = sheet.Height / 2 / sheet.Width
 		}
 		a, b = [2]float64{nx, 0}, [2]float64{nx, 1}
+	case "diagonal":
+		// TS guidedCrease diagonal parity: main diagonal corner to corner.
+		a, b = [2]float64{0, 0}, [2]float64{1, 1}
 	default:
 		a, b = [2]float64{0.5, 0}, [2]float64{0.5, 1}
 	}
@@ -607,6 +741,7 @@ func (c *controller) guideCrease(kind string) {
 		return
 	}
 	c.design.Creases = candidate
+	c.designRedo = nil
 	c.designNotice = ""
 	c.saveDesign()
 	c.sound.apply(c.sound.ctl.Fold())
@@ -638,12 +773,15 @@ func (c *controller) shareDesign() {
 }
 
 // designUndo drops the last crease (TS design-undo parity); storage follows
-// memory so a reload never resurrects an undone stroke.
+// memory so a reload never resurrects an undone stroke. The dropped crease
+// goes onto the redo stack (C03); any new crease clears it.
 func (c *controller) designUndo() {
 	if len(c.design.Creases) == 0 {
 		return
 	}
+	last := c.design.Creases[len(c.design.Creases)-1]
 	c.design.Creases = c.design.Creases[:len(c.design.Creases)-1]
+	c.designRedo = append(c.designRedo, last)
 	c.designFirst = nil
 	c.designHover = nil
 	c.designNotice = ""
@@ -651,9 +789,35 @@ func (c *controller) designUndo() {
 	c.render()
 }
 
+// designRedoAction re-applies the last undone crease through the same
+// engine-replay preflight as a hand-drawn commit (C03): a sequence the
+// engine cannot express is refused with a notice, never approximated.
+func (c *controller) designRedoAction() {
+	if len(c.designRedo) == 0 {
+		return
+	}
+	crease := c.designRedo[len(c.designRedo)-1]
+	candidate := append(append([]share.Crease{}, c.design.Creases...), crease)
+	steps := designSteps(share.Design{Version: 1, Sheet: c.design.Sheet, Creases: candidate})
+	if _, err := fold.Replay(c.sheet(), len(steps), steps); err != nil {
+		c.designNotice = c.meta(game.NewMeta(err.Error(), nil), "该折痕无法折叠")
+		c.render()
+		return
+	}
+	c.designRedo = c.designRedo[:len(c.designRedo)-1]
+	c.design.Creases = candidate
+	c.designFirst = nil
+	c.designHover = nil
+	c.designNotice = ""
+	c.saveDesign()
+	c.sound.apply(c.sound.ctl.Fold())
+	c.render()
+}
+
 // designClear empties the workbench (TS design-clear parity).
 func (c *controller) designClear() {
 	c.design.Creases = []share.Crease{}
+	c.designRedo = nil
 	c.designFirst = nil
 	c.designHover = nil
 	c.designNotice = ""
@@ -750,6 +914,6 @@ func (c *controller) designFly() {
 	if c.comp != nil && !c.compRecorded {
 		c.recordCompetitionThrow(toGameFlight(flight))
 	}
-	c.stage = "flight"
+	c.setStage("flight")
 	c.render()
 }

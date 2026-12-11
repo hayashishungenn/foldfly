@@ -39,9 +39,11 @@ devserver:
 	go run ./cmd/devserver -addr :4174 -root cmd/foldfly/web
 
 build-app:
-	mkdir -p cmd/foldflyapp/web
+	mkdir -p cmd/foldflyapp/web/vendor
 	GOOS=js GOARCH=wasm go build -trimpath -ldflags='-s -w' -o cmd/foldflyapp/web/main.wasm ./cmd/foldflyapp
 	cp $(WASM_EXEC_JS) cmd/foldflyapp/web/wasm_exec.js
+	cp node_modules/three/build/three.module.js cmd/foldflyapp/web/vendor/three.module.js
+	cp node_modules/three/build/three.core.js cmd/foldflyapp/web/vendor/three.core.js
 
 devserver-app: build-app
 	go run ./cmd/devserver -addr :4175 -root cmd/foldflyapp/web

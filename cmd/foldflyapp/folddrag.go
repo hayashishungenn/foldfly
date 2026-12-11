@@ -3,6 +3,7 @@
 package main
 
 import (
+	"strings"
 	"syscall/js"
 
 	"foldfly/internal/fold"
@@ -197,6 +198,104 @@ func (c *controller) foldUp(e js.Value, cancelled bool) {
 		c.dragStatus, c.foldProgress = status, 0
 		c.draw()
 	})
+}
+
+// foldKeyDown implements keyboard scored folding (taskbook C01): Tab-focus
+// the fold canvas, arrow keys move the virtual grab point by one snap step
+// toward the target, Enter commits through the same offset/score path as a
+// pointer release, Escape reverts. Ctrl+Z / Ctrl+Shift+Z (and Ctrl+Y) drive
+// the workshop undo/redo stacks from the keyboard.
+func (c *controller) foldKeyDown(e js.Value) {
+	key := c.docString(func() js.Value { return e.Get("key") })
+	if key == "" {
+		return
+	}
+	ctrl := e.Get("ctrlKey")
+	meta := e.Get("metaKey")
+	modifier := ctrl.Truthy() || meta.Truthy()
+	if modifier && (key == "z" || key == "Z" || key == "y" || key == "Y") {
+		if c.stage != "fold" {
+			return
+		}
+		safe(func() js.Value { return e.Call("preventDefault") })
+		redo := key == "y" || key == "Y" || strings.EqualFold(key, "z") && e.Get("shiftKey").Truthy()
+		if redo {
+			c.action("fold-redo", e)
+		} else {
+			c.action("fold-back", e)
+		}
+		return
+	}
+	if c.stage != "fold" || c.foldAnimating || c.autoFold {
+		return
+	}
+	// Start a keyboard drag on first arrow/Enter when the canvas (or the
+	// keyboard grip) is the focus owner; otherwise keys belong to the page.
+	target := c.foldKeyTarget
+	if !c.foldKeyOn {
+		hit, good := c.closest(e.Get("target"), "#fold-step")
+		if !good || !hit.Truthy() {
+			active, good := safe(func() js.Value { return c.bridge.Document().Get("activeElement") })
+			if !good || !active.Truthy() || active.Get("id").String() != "fold-step" {
+				return
+			}
+		}
+		t, program := c.foldDragTargetNow()
+		if t == nil {
+			return
+		}
+		target, program = t, program
+		c.foldKeyOn, c.foldKeyTarget, c.foldKeyProgram = true, t, program
+		c.foldKeyPoint = t.GrabPoint
+		c.foldDragStart, c.foldDragTarget, c.foldDragProgram = t.GrabPoint, t, program
+		c.foldDragOn = true
+		c.dragStatus, c.foldProgress = fold.DragDragging, 0
+	}
+	step := target.SnapDistance
+	if step <= 0 {
+		step = 0.02
+	}
+	move := func(dx, dy float64) {
+		c.foldKeyPoint = fold.Point{X: c.foldKeyPoint.X + dx, Y: c.foldKeyPoint.Y + dy}
+		ev := fold.EvaluateDrag(target, target.GrabPoint, c.foldKeyPoint)
+		c.foldProgress, c.dragStatus = ev.Progress, ev.Status
+		c.draw()
+	}
+	switch key {
+	case "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown":
+		safe(func() js.Value { return e.Call("preventDefault") })
+		dx, dy := 0.0, 0.0
+		switch key {
+		case "ArrowLeft":
+			dx = -step
+		case "ArrowRight":
+			dx = step
+		case "ArrowUp":
+			dy = -step
+		case "ArrowDown":
+			dy = step
+		}
+		move(dx, dy)
+	case "Enter":
+		safe(func() js.Value { return e.Call("preventDefault") })
+		pt := c.foldKeyPoint
+		c.foldKeyOn, c.foldKeyTarget, c.foldKeyProgram = false, nil, nil
+		c.foldDragTarget, c.foldDragProgram = target, c.foldKeyProgram
+		c.foldDragStart = target.GrabPoint
+		c.foldDragOn = true
+		ev := fold.EvaluateDrag(target, target.GrabPoint, pt)
+		_ = ev
+		c.commitFoldDrag(target, pt, ev.Progress)
+	case "Escape":
+		safe(func() js.Value { return e.Call("preventDefault") })
+		c.foldKeyOn, c.foldKeyTarget, c.foldKeyProgram = false, nil, nil
+		c.foldDragOn, c.foldDragTarget, c.foldDragProgram = false, nil, nil
+		from := c.foldProgress
+		c.animateFoldProgress(from, 0, 150, func() {
+			c.dragStatus, c.foldProgress = fold.DragIdle, 0
+			c.draw()
+		})
+	}
 }
 
 // commitFoldDrag snaps the gesture home and records it, mirroring the TS

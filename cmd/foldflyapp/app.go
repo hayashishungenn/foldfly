@@ -53,9 +53,12 @@ type controller struct {
 	flightElapsed float64
 	last          float64
 	paused        bool
-	done          bool
-	shared        bool
-	notice        string
+	// pausedByVisibility marks an auto-pause from visibilitychange so only
+	// that pause auto-resumes (A04); a manual pause stays paused.
+	pausedByVisibility bool
+	done               bool
+	shared             bool
+	notice             string
 	// preview is the dashed-rehearsal trajectory for the current
 	// configuration (G11-B3); previewCacheKey snapshots every input that feeds it.
 	preview         *aero.Flight
@@ -111,6 +114,16 @@ type controller struct {
 	foldDragStart   fold.Point
 	foldDragTarget  *fold.InteractiveTarget
 	foldDragProgram []fold.FoldStep
+	// Keyboard scored folding (C01): the virtual grab point and the target
+	// it was resolved against; Enter commits through commitFoldDrag so the
+	// offset/score path matches a pointer release exactly.
+	foldKeyOn      bool
+	foldKeyPoint   fold.Point
+	foldKeyTarget  *fold.InteractiveTarget
+	foldKeyProgram []fold.FoldStep
+	// designRedo holds creases undone from the freestyle workbench (C03):
+	// designUndo pushes, designRedo pops, any new crease clears it.
+	designRedo []share.Crease
 	// Auto-demo loop state (C-8): the repeating single-step advance, its
 	// 250ms chain timer and the full-step animation flag consumed by draw.
 	// foldForceFull mirrors the TS drawFold forceFullStepAnim argument:
@@ -166,6 +179,15 @@ type controller struct {
 
 	ghosts       map[string]*game.Flight
 	achievements map[string]bool
+	// view3d is the optional Three.js presentation switch (C05): 2D stays
+	// the default and the authority; the bridge only consumes the same
+	// flight the 2D canvas draws. bridge3d/bridge3dTried cache the lazy
+	// factory outcome so a failed load never retries per frame.
+	view3d        bool
+	view3dStatus  string
+	bridge3d      js.Value
+	bridge3dOK    bool
+	bridge3dTried bool
 	// sound owns the Web Audio bridge state (E-1). The event sequences come
 	// from internal/audio; this field only carries the context across frames.
 	sound audioPlayer
@@ -264,7 +286,7 @@ func (c *controller) restore() {
 		if shared != nil && !info.Invalid {
 			c.applyShared(shared)
 			c.shared = true
-			c.stage = "ready"
+			c.setStage("ready")
 		} else if info != nil {
 			c.notice = c.meta(info.Reason, game.NoticeShareInvalid)
 		}
@@ -277,7 +299,7 @@ func (c *controller) restore() {
 		} else {
 			c.design = *design
 			c.designNotice = ""
-			c.stage = "design"
+			c.setStage("design")
 		}
 	}
 }
@@ -503,6 +525,12 @@ func (c *controller) startLoop() {
 
 func (c *controller) tick(now float64) {
 	if c.stage != "flight" || c.done || c.paused || c.flight.Duration <= 0 {
+		return
+	}
+	// A hidden document must not keep the playback clock running (A04):
+	// visibilitychange pauses explicitly, and this guard covers the window
+	// before that event lands so elapsed time never jumps on return.
+	if hidden := js.Global().Get("document").Get("hidden"); hidden.Truthy() {
 		return
 	}
 	if c.last == 0 {

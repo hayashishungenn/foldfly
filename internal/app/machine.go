@@ -91,6 +91,14 @@ const (
 	StageCareer     Stage = "career"
 	StageFlight     Stage = "flight"
 	StageSettlement Stage = "settlement"
+	// Controller-only stages carried by the wasm shell (ui.go stage set):
+	// ready (aim), comp-setup, standings, archive. They share the flight
+	// session graph so the controller can validate every c.stage write
+	// against the same table instead of scattering unchecked assignments.
+	StageReady     Stage = "ready"
+	StageCompSetup Stage = "comp-setup"
+	StageStandings Stage = "standings"
+	StageArchive   Stage = "archive"
 
 	StageWorkshop = StagePaper
 	StageResult   = StageSettlement
@@ -100,15 +108,29 @@ type Transition struct{ From, To Stage }
 
 var legalTransitions = []Transition{
 	{StagePaper, StagePaper}, {StagePaper, StageFold}, {StagePaper, StageDesign},
-	{StagePaper, StageCareer}, {StagePaper, StageFlight},
+	{StagePaper, StageCareer}, {StagePaper, StageFlight}, {StagePaper, StageReady},
+	{StagePaper, StageCompSetup}, {StagePaper, StageArchive},
 	{StageFold, StageFold}, {StageFold, StagePaper}, {StageFold, StageFlight},
+	{StageFold, StageReady}, {StageFold, StageDesign},
 	{StageDesign, StageDesign}, {StageDesign, StagePaper}, {StageDesign, StageFold}, {StageDesign, StageFlight},
+	{StageDesign, StageReady}, {StageDesign, StageCompSetup}, {StageDesign, StageCareer},
 	{StageCareer, StageCareer}, {StageCareer, StagePaper}, {StageCareer, StageDesign},
 	{StageCareer, StageFlight}, {StageCareer, StageSettlement},
 	{StageFlight, StageFlight}, {StageFlight, StagePaper}, {StageFlight, StageDesign},
 	{StageFlight, StageCareer}, {StageFlight, StageSettlement},
+	{StageFlight, StageReady}, {StageFlight, StageCompSetup}, {StageFlight, StageStandings},
+	{StageReady, StageReady}, {StageReady, StageFlight}, {StageReady, StagePaper},
+	{StageReady, StageDesign}, {StageReady, StageCompSetup}, {StageReady, StageCareer},
+	{StageReady, StageArchive},
+	{StageCompSetup, StageCompSetup}, {StageCompSetup, StageFlight}, {StageCompSetup, StagePaper},
+	{StageCompSetup, StageDesign}, {StageCompSetup, StageCareer}, {StageCompSetup, StageReady},
+	{StageStandings, StageStandings}, {StageStandings, StageCompSetup}, {StageStandings, StagePaper},
+	{StageStandings, StageDesign}, {StageStandings, StageFlight}, {StageStandings, StageReady},
+	{StageArchive, StageArchive}, {StageArchive, StagePaper}, {StageArchive, StageCareer},
+	{StageArchive, StageDesign}, {StageArchive, StageReady},
 	{StageSettlement, StageSettlement}, {StageSettlement, StagePaper},
 	{StageSettlement, StageDesign}, {StageSettlement, StageCareer},
+	{StageSettlement, StageFlight}, {StageSettlement, StageReady}, {StageSettlement, StageCompSetup},
 }
 
 // LegalTransitions returns a sorted copy, so tests and bridges see a stable
