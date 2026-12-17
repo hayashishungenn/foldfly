@@ -39,7 +39,15 @@ func (c *controller) setStage(next string) bool {
 		})
 		return false
 	}
+	previous := c.stage
 	c.stage = next
+	// Leaving a daily flight ends its ownership: discard any unsettled
+	// throw and restore the pre-daily free-flight winds/label. Illegal or
+	// same-stage transitions returned above, so a plain redraw never clears.
+	if previous == "flight" && next != "flight" && c.daily != nil {
+		c.abandonFlight()
+		c.clearDaily()
+	}
 	return true
 }
 
@@ -292,6 +300,14 @@ func (c *controller) bind() {
 		id := c.docString(func() js.Value { return e.Get("target").Get("id") })
 		switch id {
 		case "angle", "speed", "wind", "crosswind":
+			// A daily run freezes both wind channels (D1): ignore writes and
+			// snap the slider display back to the frozen half-step value.
+			if c.daily != nil && (id == "wind" || id == "crosswind") {
+				if c.stage == "flight" {
+					c.render()
+				}
+				break
+			}
 			v, _ := strconv.ParseFloat(c.value("#"+id), 64)
 			switch id {
 			case "angle":
@@ -938,6 +954,21 @@ func (c *controller) render() {
 		c.setDisabled("#speed", c.comp == nil && careerActive && ch.Speed != nil)
 		c.setDisabled("#wind", c.comp != nil || careerActive)
 		c.setDisabled("#crosswind", careerActive)
+		if c.daily != nil {
+			// Frozen daily conditions: lock both wind sliders and show the
+			// actual half-step values, not a rounded integer.
+			c.setAttr("#wind", "step", "0.5")
+			c.setAttr("#crosswind", "step", "0.5")
+			c.setHTMLValue("#wind", formatDailyWind(c.daily.ch.Wind.Head))
+			c.setHTMLValue("#crosswind", formatDailyWind(c.daily.ch.Wind.Cross))
+			c.setDisabled("#wind", true)
+			c.setDisabled("#crosswind", true)
+		} else {
+			c.setAttr("#wind", "step", "1")
+			c.setAttr("#crosswind", "step", "1")
+			c.setHTMLValue("#wind", fmt.Sprintf("%.0f", c.wind))
+			c.setHTMLValue("#crosswind", fmt.Sprintf("%.0f", c.cross))
+		}
 		// TS trim-panel parity (main.ts:1459): the wing-tuning sliders show
 		// in free flight only. Values sync from the tuning state (seeded by
 		// links/hangar), so the panel never displays a stale zero.
@@ -956,6 +987,7 @@ func (c *controller) render() {
 		}
 	}
 	c.setText(".flight-status", status)
+	c.setText("#daily-info", c.dailyInfoText())
 	c.setText("#throw", c.throwLabel())
 	c.setText("#pause-flight", c.t("暂停"))
 	if c.paused {
@@ -998,7 +1030,7 @@ func (c *controller) render() {
 		"stage": c.stage, "plane": c.plane, "gsm": c.gsm, "language": string(c.lang),
 		"paper": c.paper, "grade": c.grade, "designCreases": len(c.design.Creases),
 		"distance": c.flight.Distance, "duration": c.flight.Duration, "done": c.done,
-		"paused": c.paused, "challenge": c.activeChallenge,
+		"paused": c.paused, "challenge": c.activeChallenge, "celebrate": c.celebrate,
 		"competitionRecords": len(c.flightRecords()),
 		"competitionStatus":  c.competitionStatus(),
 		"achievements":       unlockedAchievements(c.achievements),

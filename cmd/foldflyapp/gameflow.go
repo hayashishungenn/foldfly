@@ -15,7 +15,6 @@ import (
 	"foldfly/internal/game/achievements"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
-	"foldfly/internal/game/daily"
 	"foldfly/internal/game/draft"
 	"foldfly/internal/game/ghost"
 	"foldfly/internal/game/share"
@@ -129,6 +128,18 @@ func (c *controller) previewKey() string {
 		c.trim, c.linkAdjustments)
 }
 
+// effectiveThrow resolves the launch from the live sliders with the session
+// that owns the flight taking precedence: a daily run locks both frozen wind
+// channels, an official match locks its turn winds. Preview, drag rehearsal,
+// throw and settlement all read this same resolved state.
+func (c *controller) effectiveThrow() game.Throw {
+	t := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
+	if c.daily != nil {
+		t.Wind, t.Crosswind = c.daily.ch.Wind.Head, c.daily.ch.Wind.Cross
+	}
+	return t
+}
+
 // previewFlight returns the dashed-rehearsal trajectory for the current
 // configuration, computed with the exact snapshot throw() will use.
 // Official matches hide the rehearsal (TS hidePreview parity), so this
@@ -158,7 +169,7 @@ func (c *controller) previewFlight() *aero.Flight {
 	if err != nil {
 		return nil
 	}
-	launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
+	launch := c.effectiveThrow()
 	flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, opts)
 	if err != nil {
 		return nil
@@ -214,9 +225,9 @@ func (c *controller) throw() {
 		c.render()
 		return
 	}
-	throw := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
-	c.wind, c.cross = throw.Wind, throw.Crosswind
-	flight, _, err := c.simulate(throw)
+	launch := c.effectiveThrow()
+	c.wind, c.cross = launch.Wind, launch.Crosswind
+	flight, _, err := c.simulate(launch)
 	if err != nil {
 		c.notice = c.text("无效的投掷参数", "Invalid throw parameters")
 		c.render()
@@ -239,7 +250,7 @@ func (c *controller) throw() {
 	c.clearCharge()
 	// Settlement snapshot (G11-B4): record what flew, with turn winds already
 	// resolved. onLanding and everything downstream reads this, never c.*.
-	c.lastLaunch, c.lastPlane = throw, c.plane
+	c.lastLaunch, c.lastPlane = launch, c.plane
 	c.setStage("flight")
 	c.render()
 }
@@ -250,9 +261,9 @@ func (c *controller) onLanding() {
 	c.sound.apply(c.sound.ctl.Land())
 	cat, err := game.LoadCatalog()
 	// TS main.ts:2406 parity: a non-official beaten record lands with a
-	// celebration. The comparison runs against the stored bests before the
-	// write below refreshes them.
-	if c.comp == nil && result.Landed && !c.flightDesign {
+	// celebration. A daily challenge is its own session (E04) and never
+	// triggers the classic record celebration.
+	if c.comp == nil && c.daily == nil && result.Landed && !c.flightDesign {
 		if prev, ok := c.ghosts[c.lastPlane+"/distance"]; !ok || prev == nil || result.Distance > prev.Distance {
 			c.celebrate = true
 		}
@@ -261,9 +272,10 @@ func (c *controller) onLanding() {
 		}
 	}
 	// TS main.ts:2411 parity: only a free flight with the preset program
-	// writes the global ghost. Career challenges never pollute the classic
-	// ghost, and neither does a freestyle design test-flight.
-	if err == nil && c.comp == nil && c.activeChallenge == "" && !c.flightDesign {
+	// writes the global ghost. Career challenges and freestyle design
+	// test-flights never pollute it, and a daily run writes only its own
+	// daily best key (D3: daily never overwrites the classic ghost).
+	if err == nil && c.comp == nil && c.activeChallenge == "" && !c.flightDesign && c.daily == nil {
 		signature := ""
 		if p, ok := cat.Plane(c.lastPlane); ok {
 			signature = p.Signature
@@ -290,21 +302,8 @@ func (c *controller) onLanding() {
 	if c.activeChallenge != "" {
 		c.completeChallenge(result)
 	}
-	if c.dailyActive {
-		ch := daily.TodayUTC()
-		score := result.Distance
-		unit := " m"
-		switch ch.Event {
-		case "duration":
-			score, unit = result.Duration, " s"
-		case "accuracy":
-			score, unit = accuracyMiss(result, ch.TargetLine), " m"
-		}
-		if result.Landed {
-			c.recordDailyBest(score, ch.Date)
-			c.setText("#daily-info", c.dailyLabel(ch)+fmt.Sprintf(" · %s %.2f%s",
-				c.text("今日最佳", "Today best"), score, unit))
-		}
+	if c.daily != nil {
+		c.settleDailyBest(result)
 	}
 	// TS main.ts:2390 parity (!compThrowRecorded): a turn already settled —
 	// e.g. by a design test-flight at designFly time — is never recorded twice.
@@ -536,6 +535,12 @@ func (c *controller) startChallenge(id string) {
 	if !ok || !career.IsUnlocked(c.careerState, id) {
 		return
 	}
+	// A career challenge is a new session: end any daily ownership and its
+	// in-flight throw before enabling the challenge conditions.
+	if c.daily != nil {
+		c.abandonFlight()
+		c.clearDaily()
+	}
 	c.activeChallenge = id
 	c.plane, c.paper, c.gsm, c.grade = ch.Plane, ch.Paper, ch.Gsm, "copy"
 	if ch.Grade != nil {
@@ -585,6 +590,12 @@ func (c *controller) startCompetition() {
 		c.notice = c.meta(reason, "")
 		c.render()
 		return
+	}
+	// Starting an official match ends any daily ownership and its in-flight
+	// throw, so daily results can never leak into the match or vice versa.
+	if c.daily != nil {
+		c.abandonFlight()
+		c.clearDaily()
 	}
 	c.comp = &match
 	c.compRecorded = false

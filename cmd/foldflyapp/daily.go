@@ -3,32 +3,66 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"strings"
+	"strconv"
 
+	"foldfly/internal/app"
+	"foldfly/internal/game"
 	"foldfly/internal/game/daily"
 )
 
-// Daily challenge (taskbook E04): UTC date + rules version freeze the
-// seed, event and winds for every local player that day. It is a free-flight
-// session under locked winds (not an official match), and its best score
-// lives under its own storage key so it never mixes with PB/ghost/career.
+// dailySession owns one daily challenge run: the conditions frozen once at
+// startDaily, the free-flight wind values restored on exit, and the best
+// value actually retained in storage. A nil controller.daily means no daily
+// run is active, so ownership and snapshot never drift apart.
 
-// startDaily enters a free flight under today's frozen conditions.
+type dailySession struct {
+	ch        daily.Challenge
+	prevWind  float64
+	prevCross float64
+	best      *float64
+}
+
+// startDaily enters a free flight under today's frozen conditions. It reads
+// TodayUTC exactly once per explicit start; redraws, language switches,
+// pauses, rethrows and a UTC date rollover all keep this session's snapshot.
 func (c *controller) startDaily() {
+	if c.stage != "flight" && !app.IsLegal(app.Stage(c.stage), app.Stage("flight")) {
+		c.bridge.Publish("__foldflyIllegalStage", map[string]any{"from": c.stage, "to": "flight"})
+		return
+	}
 	ch := daily.TodayUTC()
-	c.dailyActive = true
+	prevWind, prevCross := c.wind, c.cross
+	if c.daily != nil {
+		prevWind, prevCross = c.daily.prevWind, c.daily.prevCross
+	}
+	// End the previous flight before enabling the new daily session.
+	c.abandonFlight()
 	c.comp = nil
 	c.compRecorded = false
 	c.activeChallenge = ""
-	c.abandonFlight()
+	c.challengeResult = ""
+	c.daily = &dailySession{ch: ch, prevWind: prevWind, prevCross: prevCross}
 	c.wind, c.cross = ch.Wind.Head, ch.Wind.Cross
-	c.setText("#daily-info", c.dailyLabel(ch))
 	c.setStage("flight")
 	c.render()
 }
 
-// dailyLabel renders today's frozen conditions for the flight page.
+// clearDaily ends daily ownership, restores the pre-daily free-flight winds
+// and clears the daily label. Only successful explicit exits call it; the
+// label follows the frozen snapshot in dailyInfoText until then.
+func (c *controller) clearDaily() {
+	if c.daily == nil {
+		return
+	}
+	prevWind, prevCross := c.daily.prevWind, c.daily.prevCross
+	c.daily = nil
+	c.wind, c.cross = prevWind, prevCross
+	c.setText("#daily-info", "")
+}
+
+// dailyLabel renders the frozen conditions of one challenge.
 func (c *controller) dailyLabel(ch daily.Challenge) string {
 	event := map[string]string{
 		"distance": c.t("距离赛"), "duration": c.t("滞空赛"), "accuracy": c.t("精准赛"),
@@ -44,27 +78,67 @@ func (c *controller) dailyLabel(ch daily.Challenge) string {
 	return label
 }
 
-// recordDailyBest persists today's best under the daily key only. Scores
-// are local facts; this never claims a global leaderboard.
-func (c *controller) recordDailyBest(score float64, date string) {
-	if !c.dailyActive || date == "" || score != score { // NaN guard without math import churn
-		return
+// dailyInfoText renders the frozen label plus the best value actually
+// retained (if any). It never shows today's UTC date for an older session.
+func (c *controller) dailyInfoText() string {
+	if c.daily == nil {
+		return ""
 	}
-	key := "foldfly-daily-best-" + date
-	best := 0.0
-	if raw := c.storageGet(key); raw != "" {
-		fmt.Sscan(raw, &best)
+	text := c.dailyLabel(c.daily.ch)
+	if c.daily.best != nil {
+		text += fmt.Sprintf(" · %s %.2f %s", c.text("今日最佳", "Today best"), *c.daily.best, daily.Unit(c.daily.ch.Event))
 	}
-	if best == 0 || score > best {
-		c.storageSet(key, fmt.Sprintf("%.4f", score))
-	}
+	return text
 }
 
-// dailyInfoHTML exposes today's label for the render path.
-func (c *controller) dailyInfoHTML() string {
-	if !c.dailyActive {
-		ch := daily.TodayUTC()
-		return c.dailyLabel(ch)
+// settleDailyBest scores a landed daily throw against the frozen challenge.
+// Only a landed, finite, improving score is written; ties and worse throws
+// keep the stored record. A failed write leaves the retained value visible
+// (when one exists) and reports failure through the existing notice row.
+func (c *controller) settleDailyBest(result game.Flight) {
+	s := c.daily
+	if s == nil {
+		return
 	}
-	return strings.TrimSpace(c.dailyLabel(daily.TodayUTC()))
+	score, err := daily.ScoreFor(s.ch, result.Landed, result.Distance, result.Duration, result.Drift)
+	if err != nil {
+		if errors.Is(err, daily.ErrNotLanded) {
+			return
+		}
+		c.notice = c.text("每日挑战成绩无效，未保存", "Invalid daily score; not saved")
+		return
+	}
+	key := daily.BestKey(s.ch.Date)
+	raw := c.storageGet(key)
+	stored, best, update, err := daily.DecideBest(raw, s.ch.Event, score)
+	if err != nil {
+		c.notice = c.text("每日挑战成绩无效，未保存", "Invalid daily score; not saved")
+		return
+	}
+	if update {
+		if !c.storageSet(key, stored) {
+			c.notice = c.text("每日挑战最佳保存失败：浏览器存储不可用", "Daily best save failed: browser storage unavailable")
+			if previous, present, parseErr := daily.ParseStored(raw); parseErr == nil && present {
+				s.best = &previous
+			}
+			return
+		}
+	}
+	retained := best
+	s.best = &retained
+}
+
+// dailyInfoHTML exposes the frozen daily label for the render path; with no
+// active daily session it is empty, never today's date.
+func (c *controller) dailyInfoHTML() string {
+	if c.daily == nil {
+		return ""
+	}
+	return c.dailyInfoText()
+}
+
+// formatDailyWind renders a frozen half-step wind value for the locked
+// sliders without trailing zeros.
+func formatDailyWind(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
 }

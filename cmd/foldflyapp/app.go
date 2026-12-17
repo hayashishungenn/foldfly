@@ -191,9 +191,10 @@ type controller struct {
 	// camMode is the 2D camera presentation (D03): side|follow|top|pano.
 	// It only changes render2d options; physics and scores are untouched.
 	camMode string
-	// dailyActive marks a free-flight session flown under today's frozen
-	// daily conditions (E04); local best lives under its own key.
-	dailyActive bool
+	// daily marks the active daily challenge session (E04): nil outside a
+	// daily flight, otherwise it owns the frozen challenge, the pre-daily
+	// free-flight winds restored on exit and the retained best.
+	daily *dailySession
 	// sound owns the Web Audio bridge state (E-1). The event sequences come
 	// from internal/audio; this field only carries the context across frames.
 	sound audioPlayer
@@ -360,9 +361,17 @@ func (c *controller) applyShared(s *share.SharedFlight) {
 }
 
 func (c *controller) saveConfig() {
+	wind, cross := c.wind, c.cross
+	if c.daily != nil {
+		// A daily session freezes its own winds in memory; the persisted
+		// free-flight config keeps the pre-daily wind values so adjusting
+		// angle/speed during a daily run and reloading after exit never
+		// inherits the daily conditions.
+		wind, cross = c.daily.prevWind, c.daily.prevCross
+	}
 	data, _ := json.Marshal(map[string]any{
 		"paper": c.paper, "plane": c.plane, "gsm": c.gsm, "grade": c.grade,
-		"angle": c.angle, "speed": c.speed, "wind": c.wind, "crosswind": c.cross,
+		"angle": c.angle, "speed": c.speed, "wind": wind, "crosswind": cross,
 	})
 	c.storageSet("foldfly-g11-config", string(data))
 }
