@@ -233,7 +233,7 @@ func main() {
 		ghosts: map[string]*game.Flight{}, achievements: map[string]bool{},
 		sound: newAudioPlayer(), manualMode: true, freeChallenge: "distance",
 		foldHistory: draft.CreateHistory(), workshopDraftSaved: true,
-		design: share.Design{Version: 1, Sheet: "a4", Name: "我的纸飞机", Creases: []share.Crease{}},
+		design:    share.Design{Version: 1, Sheet: "a4", Name: "我的纸飞机", Creases: []share.Crease{}},
 		pureState: app.NewState(),
 	}
 	c.bridge = foldjs.New()

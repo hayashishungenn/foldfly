@@ -14,6 +14,7 @@ import (
 	flightpkg "foldfly/internal/flight"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
+	"foldfly/internal/game/accuracy"
 	"foldfly/internal/game/achievements"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
@@ -381,7 +382,7 @@ func (c *controller) completeChallenge(result game.Flight) {
 		if ch.TargetLine != nil {
 			target = *ch.TargetLine
 		}
-		score, unit = accuracyMiss(result, target), " m"
+		score, unit = accuracy.Miss(result.Distance, result.Drift, target), " m"
 	}
 	// TS main.ts:2440/2442 parity: success and failure report different notes.
 	// A failed challenge must never claim completion or a saved record.
@@ -417,34 +418,8 @@ func (c *controller) completeChallenge(result game.Flight) {
 	c.setText("#challenge-result", c.challengeResult)
 }
 
-func accuracyMiss(f game.Flight, target float64) float64 {
-	x2 := f.Distance*f.Distance - f.Drift*f.Drift
-	x := 0.0
-	if x2 > 0 {
-		x = sqrt(x2)
-	}
-	diff := x - target
-	if diff < 0 {
-		return -diff
-	}
-	return diff
-}
-
-func sqrt(v float64) float64 {
-	if v <= 0 {
-		return 0
-	}
-	lo, hi := 0.0, v
-	for i := 0; i < 60; i++ {
-		mid := (lo + hi) / 2
-		if mid*mid > v {
-			hi = mid
-		} else {
-			lo = mid
-		}
-	}
-	return lo
-}
+// (accuracy miss distance lives in internal/game/accuracy; the controller
+// no longer carries its own copy.)
 
 func (c *controller) recordCompetitionThrow(result game.Flight) {
 	// Settlement reads the throw-time snapshot (G11-B4), never the mutable UI

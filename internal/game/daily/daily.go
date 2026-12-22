@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"foldfly/internal/game/accuracy"
 	"foldfly/internal/game/winds"
 )
 
@@ -146,12 +147,7 @@ func ScoreFor(ch Challenge, landed bool, distance, duration, drift float64) (flo
 		if !finite(ch.TargetLine) || ch.TargetLine <= 0 {
 			return 0, fmt.Errorf("daily accuracy needs a positive target line")
 		}
-		x2 := distance*distance - drift*drift
-		x := 0.0
-		if x2 > 0 {
-			x = math.Sqrt(x2)
-		}
-		return math.Abs(x - ch.TargetLine), nil
+		return accuracy.Miss(distance, drift, ch.TargetLine), nil
 	default:
 		return 0, fmt.Errorf("unknown daily event %q", ch.Event)
 	}

@@ -36,4 +36,16 @@ func TestAccuracyMiss(t *testing.T) {
 	if got := accuracy.Miss(5, 3, 4); got != 0 {
 		t.Fatalf("drift-adjusted miss = %v", got)
 	}
+	// Legacy controller copy clamped x at 0 when drift exceeds distance;
+	// MissAt must keep the same clamp (full target distance).
+	if got := accuracy.MissAt(-2, 14); got != 14 {
+		t.Fatalf("negative downrange clamp = %v, want 14", got)
+	}
+	if got := accuracy.MissAt(20, 14); got != 6 {
+		t.Fatalf("MissAt(20,14) = %v, want 6", got)
+	}
+	// distance 3 with drift 5: x2 < 0, legacy gave |0 - target| = target.
+	if got := accuracy.Miss(3, 5, 14); got != 14 {
+		t.Fatalf("drift>distanCE miss = %v, want 14", got)
+	}
 }

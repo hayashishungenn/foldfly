@@ -29,5 +29,16 @@ func Miss(distance, drift, target float64) float64 {
 	if x2 > 0 {
 		x = math.Sqrt(x2)
 	}
+	return MissAt(x, target)
+}
+
+// MissAt returns the miss distance from a resolved landing point: the
+// downrange coordinate x is measured against the target line. Negative x
+// (short of the launch line) counts as the full distance to the target,
+// matching the legacy `x = 0` clamp when distance² - drift² ≤ 0.
+func MissAt(x, target float64) float64 {
+	if x < 0 {
+		x = 0
+	}
 	return math.Abs(x - target)
 }

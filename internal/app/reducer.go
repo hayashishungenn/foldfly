@@ -21,7 +21,6 @@ const (
 	ActionExitToFree    ActionKind = "exit-free"
 	ActionStartFlight   ActionKind = "start-flight"
 	ActionSettle        ActionKind = "settle"
-	ActionPauseToggle   ActionKind = "pause-toggle"
 )
 
 // Action carries the payload for one intent. Only the fields relevant to the
@@ -134,8 +133,6 @@ func Reduce(s State, a Action) (State, []Effect) {
 		return startFlight(s)
 	case ActionSettle:
 		return gotoStage(s, StageSettlement)
-	case ActionPauseToggle:
-		return s, []Effect{{Kind: EffectRender}}
 	default:
 		return s, []Effect{{Kind: EffectSetNotice, Text: fmt.Sprintf("unknown action: %s", a.Kind)}}
 	}
