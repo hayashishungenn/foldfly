@@ -4,7 +4,7 @@ GO_WASM_EXEC := $(GOROOT_FWD)/lib/wasm/go_js_wasm_exec
 WASM_EXEC_JS := $(GOROOT_FWD)/lib/wasm/wasm_exec.js
 NP_DIR := tests/golden/g2-numeric
 
-.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11
+.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11 godot-bridge godot-check
 
 gate: gate-golden gate-go
 
@@ -74,3 +74,14 @@ e2e-g2:
 
 e2e-g11: build-app
 	npx playwright test --config=playwright.g11.config.ts
+
+# Godot desktop bridge (W1): builds the GDExtension DLL and materializes
+# the .gdextension config from its template. Requires gcc + clang-format
+# and the locked godot-go module (see go.mod replace during bring-up).
+godot-bridge:
+	mkdir -p godot/extensions
+	CGO_ENABLED=1 go build -buildmode=c-shared -o godot/extensions/libfoldfly-windows-amd64.dll ./cmd/foldflygodot
+	cp godot/extensions/foldfly.gdextension.tmpl godot/extensions/foldfly.gdextension
+
+godot-check:
+	bash -c 'GODOT="$$GODOT_BIN"; if [ -z "$$GODOT" ]; then GODOT="$$(which godot)"; fi; "$$GODOT" --headless --path godot --import && "$$GODOT" --headless --path godot --quit-after 2'

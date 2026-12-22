@@ -25,3 +25,10 @@
 - 命令：`go test ./internal/platform/godot/` → 0（4 PASS）；Godot 无头导入 → 0 错误；无头运行 → 0（`bridge=false` 走降级，符合预期）。
 - 未测项：桥类注册与面片/样本的引擎内往返（`cmd/foldflygodot` 待建）；上游测试套件的 mono 程序集问题（桥构建链已独立验证可用）。
 - 提交：本轮检查点随日志一并提交。
+
+### [2026-12-22] W1 · 轮次 3（桥类注册与标量往返通路）
+- 任务：建 `cmd/foldflygodot` 桥实现（FoldFlyInit + FoldFlyBridge 类），在引擎内验证类注册、方法调用与干净退出。
+- 实现与踩坑（逐条有引擎内证据）：① 注册路径对零值实例调 `GetClassName`，嵌入 `NodeImpl` 的提升方法空指针 → 外层类型重写 `GetClassName/GetParentClassName/Self` 返回常量；② 入口符号须与 `.gdextension` 的 `entry_symbol` 逐字一致（`FoldFlyInit`），且配置文件首行不得有注释、扩展文件须在编辑器导入后才生成正式配置（模板模式）；③ 绑定不支持定长数组元素类型（`[8]float64` 回报 panic）→ `GetLaunch` 返回 `PackedFloat64Array`；④ Packed 参数入参往返不可靠 → `SetLaunch` 改标量入参（launch 四 + trim 四 + model/digest）；⑤ 退出警告由未反注册与脚本实例未释放引起 → 补 `ClassDBUnregisterClass` 与脚本 `free()`。
+- 命令：`go build -buildmode=c-shared ./cmd/foldflygodot` → 0；Godot 4.8 无头运行 → `bridge=true`、`ping=foldfly-bridge/v7`、launch 八值往返正确（20, 12, 1.5, -0.5, 0.1, 0.2, 0.3, 0.4），退出无警告；fmtcheck → 0。
+- 依赖形态：`go.mod` 以 `replace` 指向本地克隆锁定提交 `2d9edb3f891f` 验证构建；正式锁定（改走模块代理版本或 vendor）须在 W1 收口时一并定版登记（当前 go.mod 的 replace 是临时形态，下一检查点前改）。
+- 未测项：面片/样本帧的引擎内往返（W2/W4 接场景后验）；Windows 下扩展不可热卸载（上游已知行为，重启进程即可）。

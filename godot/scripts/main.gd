@@ -11,6 +11,23 @@ func _ready() -> void:
 	_build_field()
 	_bridge_ready = ClassDB.class_exists("FoldFlyBridge")
 	print("FoldFly desktop boot, bridge=", _bridge_ready)
+	if not _bridge_ready:
+		# GDExtension classes register after scene _ready on some builds;
+		# re-check a few frames later before giving up to degrade mode.
+		for i in 30:
+			await get_tree().process_frame
+			if ClassDB.class_exists("FoldFlyBridge"):
+				_bridge_ready = true
+				print("FoldFly bridge registered late, frame=", i)
+				break
+		print("FoldFly bridge final=", _bridge_ready)
+	if _bridge_ready:
+		var bridge = ClassDB.instantiate("FoldFlyBridge")
+		var ping: String = bridge.ping()
+		bridge.set_launch(20.0, 12.0, 1.5, -0.5, 0.1, 0.2, 0.3, 0.4, "legacy-empirical-v7", "digest0")
+		var packed: PackedFloat64Array = bridge.get_launch()
+		print("FoldFly bridge ping=", ping, " launch=", packed)
+		bridge.free()
 
 func _build_field() -> void:
 	var sun := DirectionalLight3D.new()

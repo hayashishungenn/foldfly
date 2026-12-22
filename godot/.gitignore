@@ -3,6 +3,7 @@
 *.translation
 # Bridge build artifacts (built by `make godot-bridge`)
 extensions/*.dll
+extensions/*.h
 extensions/*.so
 extensions/*.dylib
 extensions/foldfly.gdextension
