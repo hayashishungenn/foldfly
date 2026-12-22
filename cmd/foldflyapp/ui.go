@@ -48,10 +48,12 @@ func (c *controller) setStage(next string) bool {
 		c.abandonFlight()
 		c.clearDaily()
 	}
-	// The 3D canvas belongs to the flight/design presentation; hide it when
-	// leaving those stages so it never floats over workshop/archive views.
+	// The 3D canvas belongs to the flight/design presentation; dispose the
+	// bridge when leaving those stages so GPU resources do not outlive the
+	// view (the toggle can rebuild it on re-entry).
 	if (previous == "flight" || previous == "design") && next != "flight" && next != "design" && c.bridge3dOK {
-		c.hideBridge3D()
+		c.view3d = false
+		c.disposeBridge3D()
 	}
 	return true
 }
