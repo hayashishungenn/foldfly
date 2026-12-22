@@ -58,3 +58,9 @@
 - 任务：把免安装产物装入当前用户目录并验证从安装位置运行；覆盖升级不触碰用户数据。
 - 实现：`scripts/install-desktop.ps1`（幂等：校验三文件在场 → 覆盖到 `%LOCALAPPDATA%\Programs\FoldFly` → 重建桌面快捷方式；用户数据在 `%APPDATA%\Godot\app_userdata\FoldFly`，与程序目录分离，覆盖升级天然保留）。实测首装：exe/pck/dll 落位、快捷方式创建、从安装路径无头运行 → 0（`bridge=true`）。
 - 未测项：第二次构建的覆盖升级实测（下一轮导出后跑脚本验证）；正式安装器封装（Inno/NSIS）与代码签名仍为后续子步，未做不冒充。
+
+### [2026-12-23] W5 · 轮次 1（阻力分项账 + 物理不变量）
+- 任务：`Solution` 新增 `DragBreakdown`（Base/ZeroLift/Induced/Blend），由经验混合恒等式构造并锁守恒；补零空速与静止空气能量不增不变量测试。
+- 实现：无经验修正时分项退化为全 Base；有修正时按 `cd = baseCd*(1-blend) + (cd0Clean+cdInduced)*blend` 拆三项，CL/CD 计算路径一字未动。新增 `solver_breakdown_test.go` 三测：八个迎角下分项和与 q·CD 相对差 ≤1e-12、零速零力、整段飞行比能不增。
+- 命令：fmtcheck/vet → 0；`go test ./... -count=1` → 0；calibrate 双段 6/6（几何差 2.487e-14 不变）→ 数值路径零漂移实证。
+- 未测项：镜像对称与步频收敛的独立矩阵（任务书 §4.1 其余项）留 W7 审计轮次补；分项的 UI 呈现待面板接线轮。

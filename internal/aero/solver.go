@@ -37,6 +37,17 @@ func DefaultEnvironment() Environment {
 	return Environment{Density: AIR_DENSITY, KinematicViscosity: AIR_KINEMATIC_VISCOSITY}
 }
 
+// DragBreakdown splits the drag force into auditable terms (taskbook W5).
+// Invariant: Base+ZeroLift+Induced == DynamicPressure*CD within 1e-12
+// relative, by construction from the empirical blend identity
+// cd = baseCd*(1-blend) + (cd0Clean+cdInduced)*blend.
+type DragBreakdown struct {
+	Base     float64
+	ZeroLift float64
+	Induced  float64
+	Blend    float64
+}
+
 // Solution is the traceable aerodynamic output of one solve.
 type Solution struct {
 	RelativeVelocity      Vec3
@@ -56,6 +67,8 @@ type Solution struct {
 	PitchMoment float64
 	YawMoment   float64
 	RollMoment  float64
+	// DragBreakdown is the force split of CD (zero when unavailable).
+	Drag DragBreakdown
 	// Model identifies the physics model that produced this solution.
 	Model ModelID
 }
@@ -179,6 +192,7 @@ func SolveAero(ctx SolverContext, state PhysicsState, env Environment) Solution 
 	cl := baseCl * ctx.Gates.ForceLift
 	cd := baseCd * ctx.Gates.ForceDrag
 	trim, effectiveRate := 0.0, state.AngularVelocity.Pitch
+	dragBreak := DragBreakdown{Base: q * cd}
 	if ctx.Gates.Cambered != 0 && v >= 1e-4 && !ctx.Baseline {
 		gamma := math.Atan2(relative.Y, math.Hypot(relative.X, relative.Z))
 		corr := EmpiricalCorrectionsOf(EmpiricalInput{
@@ -190,6 +204,12 @@ func SolveAero(ctx SolverContext, state PhysicsState, env Environment) Solution 
 		})
 		cl, cd = corr.CL, corr.CD
 		trim, effectiveRate = corr.Trim, corr.EffectiveRate
+		dragBreak = DragBreakdown{
+			Base:     q * baseCd * ctx.Gates.ForceDrag * (1 - corr.CDBlend),
+			ZeroLift: q * corr.CD0Clean * corr.CDBlend,
+			Induced:  q * corr.CDInduced * corr.CDBlend,
+			Blend:    corr.CDBlend,
+		}
 	}
 	lift := q * cl
 	drag := q * cd
@@ -225,6 +245,6 @@ func SolveAero(ctx SolverContext, state PhysicsState, env Environment) Solution 
 		DynamicPressure: q, CL: cl, CD: cd, TotalAerodynamicForce: total,
 		LiftDirection: liftDir, DragDirection: dragDir,
 		PitchMoment: pitchMoment, YawMoment: yawMoment, RollMoment: rollMoment,
-		Model: ModelLegacyV7,
+		Drag: dragBreak, Model: ModelLegacyV7,
 	}
 }
