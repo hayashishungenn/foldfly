@@ -52,12 +52,16 @@ type Environment3D struct {
 }
 
 // DefaultEnvironment3D matches defaultEnvironment3D(defaultEnvironment()).
+// Density/viscosity/gravity come from internal/model, the zero-dependency
+// home of the shared physical constants: importing the parent aero
+// package would cycle (aero/check.go validates this package), and model
+// is the one place both packages can reference.
 func DefaultEnvironment3D() Environment3D {
 	return Environment3D{
-		Density:   1.225,
-		Viscosity: 1.511e-5,
+		Density:   model.AirDensity,
+		Viscosity: model.AirKinematicViscosity,
 		Wind:      ConstantWind(WindDescriptor{Kind: "const"}),
-		Gravity:   9.81,
+		Gravity:   model.Gravity,
 		Bounds:    Bounds3D{X: 120, Y: 120, Z: 120},
 		Ceiling:   40,
 	}

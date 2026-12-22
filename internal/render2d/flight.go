@@ -73,6 +73,10 @@ type EnergyProfile struct {
 	Points                                   []EnergyPoint
 	InitialSpecificEnergy                    float64
 	PotentialConversionPct, ClimbDragLossPct float64
+	// Gravity scales height to potential energy for the area fill. The
+	// caller supplies the physics value (aero.GRAVITY); zero falls back to
+	// the sea-level constant so fixtures stay valid.
+	Gravity float64
 }
 
 type GlideCallout struct{ X, Y, LD float64 }
@@ -701,9 +705,13 @@ func addEnergyInset(s *Stream, energy EnergyProfile, tm Telemetry, lang i18n.Lan
 	mapEx := func(x float64) float64 { return eX + clamp(x/maxDist)*eW }
 	mapEy := func(es float64) float64 { return eY + eH - clamp(es/maxEs)*eH }
 	if len(energy.Points) >= 3 {
+		g := energy.Gravity
+		if g <= 0 {
+			g = 9.81
+		}
 		area := []Point{{X: eX, Y: eY + eH}}
 		for _, pt := range energy.Points {
-			area = append(area, Point{X: mapEx(pt.X), Y: mapEy(9.81 * math.Max(0, pt.Y))})
+			area = append(area, Point{X: mapEx(pt.X), Y: mapEy(g * math.Max(0, pt.Y))})
 		}
 		last := energy.Points[len(energy.Points)-1]
 		area = append(area, Point{X: mapEx(last.X), Y: eY + eH})

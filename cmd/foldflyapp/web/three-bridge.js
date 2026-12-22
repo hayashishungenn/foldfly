@@ -170,6 +170,10 @@ export async function createFlight3DBridge(canvas, onStatus) {
       render();
     },
     resize,
+    // Test hook (e2e): simulate the browser's context lifecycle so the
+    // lost/restored paths can be exercised without a real GPU failure.
+    _testContextLost() { onLost(); },
+    _testContextRestored() { onRestored(); },
     dispose() {
       canvas.removeEventListener('pointerdown', onDown);
       canvas.removeEventListener('pointermove', onMove);

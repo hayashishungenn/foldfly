@@ -1,11 +1,16 @@
 // Package aero holds pure, geometry-driven aerodynamics with no rendering dependencies.
 package aero
 
+import "foldfly/internal/model"
+
+// Physical constants are defined once in internal/model and re-exported
+// here so existing call sites keep working. The 6DOF experiment shares
+// the same source (no import cycle, no numeric drift).
 const (
-	GRAVITY                             = 9.81
-	AIR_DENSITY                         = 1.225
-	AIR_KINEMATIC_VISCOSITY             = 1.511e-5
-	SKIN_FRICTION_VISCOSITY             = 1.5e-5
+	GRAVITY                             = model.Gravity
+	AIR_DENSITY                         = model.AirDensity
+	AIR_KINEMATIC_VISCOSITY             = model.AirKinematicViscosity
+	SKIN_FRICTION_VISCOSITY             = model.SkinFrictionViscosity
 	GAMEPLAY_STEPS_PER_SECOND           = 240
 	HEIGHT_MOMENT_STEPS_PER_SECOND      = 480
 	REFERENCE_STEPS_PER_SECOND          = 960

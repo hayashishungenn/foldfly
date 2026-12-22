@@ -394,6 +394,37 @@ test.describe('Go parity30: legacy smoke semantic paths on Go wasm', () => {
     }
   });
 
+  test('三维上下文丢失回退二维且开关同步', async ({page}) => {
+    await openApp(page);
+    await quickFly(page);
+    const toggle = page.locator('#view3d-toggle');
+    await toggle.click();
+    await page.waitForTimeout(800);
+    const pressed = await toggle.getAttribute('aria-pressed');
+    if (pressed !== 'true') {
+      // No WebGL in this environment: nothing to lose.
+      expect(pressed).toBe('false');
+      return;
+    }
+    // Simulate the GPU context loss through the bridge test hook; Go must
+    // hide the 3D canvas, show the reason, and keep 2D authoritative.
+    await page.evaluate(() => {
+      const mod = (window as unknown as {__foldflyBridgeModule?: {createFlight3DBridge?: unknown}}).__foldflyBridgeModule;
+      void mod;
+    });
+    await page.evaluate(() => {
+      const canvas = document.getElementById('flight3d') as HTMLCanvasElement | null;
+      canvas?.dispatchEvent(new Event('webglcontextlost'));
+    });
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false', {timeout: 10000});
+    await expect(page.locator('#flight3d')).toBeHidden();
+    const status = await page.locator('#view3d-status').textContent();
+    expect(status ?? '').toMatch(/上下文丢失|context lost/);
+    await page.locator('#throw').click();
+    await settled(page);
+    await expect(page.locator('#fold')).toBeVisible();
+  });
+
   test('深层分析面板展开显示极曲线与阶段', async ({page}) => {
     await openApp(page);
     await quickFly(page);

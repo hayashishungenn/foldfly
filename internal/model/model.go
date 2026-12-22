@@ -1,6 +1,16 @@
 // Package model holds zero-dependency shared contracts for FoldFly.
 package model
 
+// Shared physical constants (single source so the 2D solver, the 6DOF
+// experiment and tooling can never drift apart numerically). Values are
+// frozen gameplay口径 (v7), not user-tunable.
+const (
+	Gravity               = 9.81
+	AirDensity            = 1.225
+	AirKinematicViscosity = 1.511e-5
+	SkinFrictionViscosity = 1.5e-5
+)
+
 // Point is a 2D sheet coordinate in metres.
 type Point struct {
 	X float64 `json:"x"`

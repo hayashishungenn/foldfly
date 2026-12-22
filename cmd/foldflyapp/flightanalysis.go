@@ -330,5 +330,6 @@ func flightEnergyOf(flight aero.Flight, launch game.Throw) *render2d.EnergyProfi
 	return &render2d.EnergyProfile{
 		Points: points, InitialSpecificEnergy: initial,
 		PotentialConversionPct: potentialConversion, ClimbDragLossPct: climbLoss,
+		Gravity: aero.GRAVITY,
 	}
 }

@@ -92,7 +92,7 @@ func EmpiricalCorrectionsOf(in EmpiricalInput) EmpiricalCorrections {
 	if q < 1e-4 {
 		q = 1e-4
 	}
-	neededCl := (in.Mass*9.81*math.Max(0.2, cosGamma)*weightSupport)/q - clCamber
+	neededCl := (in.Mass*GRAVITY*math.Max(0.2, cosGamma)*weightSupport)/q - clCamber
 	if neededCl < 0 {
 		neededCl = 0
 	}
@@ -117,7 +117,7 @@ func EmpiricalCorrectionsOf(in EmpiricalInput) EmpiricalCorrections {
 	ayApprox := 0.0
 	axApprox := 0.0
 	if in.V != 0 {
-		ayApprox = (((-cd*in.VY+cl*in.VX)/in.V)*in.Q)/in.Mass - 9.81
+		ayApprox = (((-cd*in.VY+cl*in.VX)/in.V)*in.Q)/in.Mass - GRAVITY
 		axApprox = (((-cd*in.VX - cl*in.VY) / in.V) * in.Q) / in.Mass
 	}
 	gammaDot := (in.VX*ayApprox - in.VY*axApprox) / (in.V*in.V + 2.5)
