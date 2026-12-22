@@ -39,3 +39,10 @@
 - 命令：Godot 无头运行 → 0（`bridge=true field=outdoor`）；带探针环境变量 → 0（ping 与八值往返正确）。`go test ./...` 不受影响（未动 Go 代码）。
 - 未测项：CC0 资产的逐文件许可核验与替换（W2 资产子步）；场景视觉在真实窗口的对照（无头只验构建与运行）。
 - 缺口登记：无新增。下一阶段 W3 案例库。
+
+### [2026-12-23] W3 · 轮次 1（A4/A3 案例矩阵建成，66 例）
+- 任务：42 基准例（7 机型×A4/A3×70/80/100gsm，20°/15mps）+ 14 深度例（每机型 asym 偏移与 crosswind 边界），追加进 `tests/fixed-samples`；重生成 Go 基线。
+- 命令：Go/TS 对照 → 65/66 在 1e-8 内（maxSampleDiff 4.636e-12）；`go test ./...` → 0（含 internal/flight 对新基线）；calibrate 不受影响（未动物理）。
+- 方向性：克重↑距离总体↑成立；两例长滞空离群（skyking A3 70gsm 78.86m/39.14s、zerofighter A4 70gsm 76.73m/37.96s）系经验门控 endurance 模式的工程等效切换，已知口径，登记不改数值。
+- 跨实现分歧（单例钉住）：`w3deep-nakamura-asym` Go/TS 差 7.7e-2m。探针逐层定位：偏移施加两边逐字一致、提取的 mass/cg/span/wingArea/ar 逐位一致；分歧在龙骨侧并集剖分（Go `geomunion.Merge` vs TS `polygonClipping.union` 吸附重试），导致 `bodySideArea/wettedArea/bodyFrictionChord` 不同。Go 为生产内核、基线以 Go 为准；分歧已写入 `tests/fixed-samples/README.md` 并 pin 为回归哨兵，不放宽 1e-8。
+- 未测项：WASM 入口对 66 例的复跑（浏览器探针只覆盖既有 10 例口径，矩阵走原生与 TS 对照；e2e 回归在 W4 一并验）。
