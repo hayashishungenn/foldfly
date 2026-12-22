@@ -18,3 +18,10 @@
 - 命令：浅克隆 `godot-go/godot-go` HEAD `2d9edb3f891f51746ccbb35251c8644ad0e9294d`（2026-10-31，MIT）到临时目录；`make installdeps` → 0；用本机 Godot 4.8 二进制 `GODOT=…4.8…console.exe make update_godot_headers_from_binary` → 0（导出 extension_api.json 7.1MB、gdextension_interface.h 142KB）；`make generate` → 0；`make build` → 0（产物 libgodotgo-test-windows-amd64.dll）。上游 `make test` 在 4.8 头文件与仓内 4.7 头文件下均失败于其 GDScript 测试驱动解析（`.NET: Failed to load project assembly`、`Example` 类型不可见），判定为上游测试工程 mono 加载问题，与纯 Go 扩展通路无关；最小冒烟工程（gdextension 配置 + 脚本 SceneTree）在 headless 下退出 0 无加载错误。
 - 未测项：桥的实际类注册与面片/样本往返（W1 第二步建正式工程时验）；上游测试套件在非 mono Godot 下的对照（本机只有 mono，登记备用）。
 - 缺口登记：无新增非授权缺口。选型锁定：Godot 4.8 + godot-go `2d9edb3f891f`，兼容层隔离实验 API（上游 README 的 EXPERIMENTAL/内存泄漏自报已登记进任务书 §1.2）。
+
+### [2026-12-22] W1 · 轮次 2（Godot 工程骨架 + 桥契约落地）
+- 任务：建 `godot/` 4.8 工程骨架（project.godot、程序化主场景、扩展配置模板）与 `internal/platform/godot` 纯数据兼容层。
+- 实现：工程用脚本程序化建场（太阳/相机/地面/天空），避开手写 tscn 子资源顺序坑；`foldfly.gdextension` 改为 `.tmpl` 模板（DLL 未建时不触发加载错误，构建目标生成正式配置）；`.godot/` 与扩展产物进 `.gitignore`。兼容层三类跨界契约（MeshFrame/SampleFrame/LaunchSnapshot）加单测：修订键稳定性、法线方向、非有限拒绝、退化面跳过、样本往返。
+- 命令：`go test ./internal/platform/godot/` → 0（4 PASS）；Godot 无头导入 → 0 错误；无头运行 → 0（`bridge=false` 走降级，符合预期）。
+- 未测项：桥类注册与面片/样本的引擎内往返（`cmd/foldflygodot` 待建）；上游测试套件的 mono 程序集问题（桥构建链已独立验证可用）。
+- 提交：本轮检查点随日志一并提交。

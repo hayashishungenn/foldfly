@@ -1,0 +1,8 @@
+# Godot generated state
+.godot/
+*.translation
+# Bridge build artifacts (built by `make godot-bridge`)
+extensions/*.dll
+extensions/*.so
+extensions/*.dylib
+extensions/foldfly.gdextension

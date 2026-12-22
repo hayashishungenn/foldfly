@@ -1,0 +1,18 @@
+; FoldFly Go kernel bridge (godot-go GDExtension, locked 2d9edb3f891f).
+; The library is built by `make godot-bridge` into extensions/ and is
+; gitignored as a build artifact; this .gdextension file is the contract.
+[configuration]
+
+entry_symbol = "godot_go_init"
+compatibility_minimum = 4.3
+reloadable = false
+
+[general]
+
+name = "FoldFly kernel bridge"
+version = "0.1.0"
+
+[libraries]
+
+windows.debug.x86_64 = "res://extensions/libfoldfly-windows-amd64.dll"
+windows.release.x86_64 = "res://extensions/libfoldfly-windows-amd64.dll"
