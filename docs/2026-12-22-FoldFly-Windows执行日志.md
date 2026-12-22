@@ -53,3 +53,8 @@
 - 命令：导出 → 0，产物在 `build/desktop/`：FoldFly.exe（104685568 字节）、FoldFly.pck（10972）、libfoldfly-windows-amd64.dll（179645766，桥随包分发）；导出物无头运行 → 0（`bridge=true field=outdoor`，桥随包注册成功）。
 - 未测项：安装器形态（当前为免安装目录包；正式安装器即 Inno/NSIS 封装与签名口径待定，列为 W6 后续子步）；在干净环境（未装 Godot）双击验收。
 - 缺口登记：无新增非授权缺口；下一阶段 W5 深度分析补强与 W7 审计轮次。
+
+### [2026-12-23] W6 · 轮次 2（本机安装与覆盖升级语义）
+- 任务：把免安装产物装入当前用户目录并验证从安装位置运行；覆盖升级不触碰用户数据。
+- 实现：`scripts/install-desktop.ps1`（幂等：校验三文件在场 → 覆盖到 `%LOCALAPPDATA%\Programs\FoldFly` → 重建桌面快捷方式；用户数据在 `%APPDATA%\Godot\app_userdata\FoldFly`，与程序目录分离，覆盖升级天然保留）。实测首装：exe/pck/dll 落位、快捷方式创建、从安装路径无头运行 → 0（`bridge=true`）。
+- 未测项：第二次构建的覆盖升级实测（下一轮导出后跑脚本验证）；正式安装器封装（Inno/NSIS）与代码签名仍为后续子步，未做不冒充。
