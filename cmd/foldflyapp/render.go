@@ -913,8 +913,11 @@ func (c *controller) designFly() {
 	// test-flight: it never writes the classic ghost (checked in onLanding),
 	// but an in-progress official turn still records it (TS main.ts:2390 has
 	// no flightDesign exclusion), as does an active career challenge.
-	c.lastLaunch, c.lastPlane = launch, c.plane
+	// Stage 2: sync the pure session first so the design-test mark composes
+	// with the settling owner, then freeze the same launch into the snapshot.
 	c.flightDesign = true
+	c.syncSession()
+	c.freezeSnap(launch)
 	c.designSnapshot = &st
 	if c.comp != nil && !c.compRecorded {
 		c.recordCompetitionThrow(toGameFlight(result))

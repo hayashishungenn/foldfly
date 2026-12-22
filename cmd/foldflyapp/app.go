@@ -9,6 +9,7 @@ import (
 	"syscall/js"
 
 	"foldfly/internal/aero"
+	"foldfly/internal/app"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
 	"foldfly/internal/game/career"
@@ -207,6 +208,17 @@ type controller struct {
 	sharedResult      *game.Result
 	sharedFoldQuality *float64
 
+	// Pure session state (stage 2): ownership and throw tokens live in
+	// internal/app; the scattered c.comp/c.daily/c.activeChallenge/
+	// c.flightDesign/c.shared fields stay authoritative for settlement
+	// until the progressive replacement completes, and syncSession keeps
+	// the two views from drifting. snap is the frozen throw the
+	// settlement path reads; it mirrors lastLaunch/lastPlane with the
+	// session/throw tokens that make stale async callbacks detectable.
+	pureState app.State
+	snap      app.ThrowSnapshot
+	hasSnap   bool
+
 	raf js.Func
 }
 
@@ -222,6 +234,7 @@ func main() {
 		sound: newAudioPlayer(), manualMode: true, freeChallenge: "distance",
 		foldHistory: draft.CreateHistory(), workshopDraftSaved: true,
 		design: share.Design{Version: 1, Sheet: "a4", Name: "我的纸飞机", Creases: []share.Crease{}},
+		pureState: app.NewState(),
 	}
 	c.bridge = foldjs.New()
 	c.restore()

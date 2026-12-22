@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"foldfly/internal/aero"
+	"foldfly/internal/app"
 	flightpkg "foldfly/internal/flight"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
@@ -84,6 +85,53 @@ func (c *controller) activeGsm() float64 {
 		return float64(ch.Gsm)
 	}
 	return float64(c.gsm)
+}
+
+// syncSession derives the pure Session from the legacy ownership fields.
+// During the progressive replacement the legacy fields stay authoritative;
+// this keeps one derivation site so the two views cannot drift apart. A
+// design test fly composes with its settling owner (official/career), so
+// flightDesign is applied last.
+func (c *controller) syncSession() {
+	s := app.NewSession()
+	switch {
+	case c.comp != nil:
+		s = s.EnterOfficial(c.comp.ID)
+	case c.activeChallenge != "":
+		s = s.EnterCareer(c.activeChallenge)
+	case c.daily != nil:
+		s = s.EnterDaily(c.daily.ch.Date)
+	case c.shared:
+		s = s.EnterSharedReplay()
+	}
+	if c.flightDesign {
+		s = s.EnterDesignTest()
+	}
+	// A new session invalidates outstanding throw tokens; a mere ownership
+	// refresh inside the same session keeps them.
+	if s.Mode != c.pureState.Session.Mode || s.CompID != c.pureState.Session.CompID ||
+		s.ChallengeID != c.pureState.Session.ChallengeID || s.DailyDate != c.pureState.Session.DailyDate {
+		c.pureState.Session = s
+		c.pureState.Tokens.NextSession()
+		c.hasSnap = false
+	} else {
+		c.pureState.Session = s
+	}
+}
+
+// freezeSnap records the resolved launch as the immutable throw snapshot
+// and mirrors it into the legacy lastLaunch/lastPlane fields settlement
+// already reads. TrimApplied follows the activeTrim policy: official and
+// career flights fly the base aero.
+func (c *controller) freezeSnap(launch game.Throw) {
+	m := model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}
+	trimApplied := c.comp == nil && c.activeChallenge == ""
+	next, snap := app.FreezeThrow(c.pureState, m, c.plane, trimApplied)
+	c.pureState = next
+	c.snap = snap
+	c.hasSnap = true
+	c.lastLaunch = launch
+	c.lastPlane = c.plane
 }
 
 // prepareFlightFor folds the given state into the exact flight.Request every
@@ -228,6 +276,7 @@ func (c *controller) throw() {
 	}
 	launch := c.effectiveThrow()
 	c.wind, c.cross = launch.Wind, launch.Crosswind
+	c.syncSession()
 	flight, _, err := c.simulate(launch)
 	if err != nil {
 		c.notice = c.text("无效的投掷参数", "Invalid throw parameters")
@@ -251,7 +300,10 @@ func (c *controller) throw() {
 	c.clearCharge()
 	// Settlement snapshot (G11-B4): record what flew, with turn winds already
 	// resolved. onLanding and everything downstream reads this, never c.*.
-	c.lastLaunch, c.lastPlane = launch, c.plane
+	// Stage 2 mirrors the same launch into the immutable ThrowSnapshot with
+	// session/throw tokens; lastLaunch/lastPlane stay the settlement source
+	// until the progressive replacement completes.
+	c.freezeSnap(launch)
 	c.setStage("flight")
 	c.render()
 }
@@ -624,6 +676,8 @@ func (c *controller) abandonFlight() {
 	c.flight = aero.Flight{}
 	c.flightElapsed, c.last, c.done, c.paused = 0, 0, false, false
 	c.lastLaunch, c.lastPlane = game.Throw{}, ""
+	c.hasSnap = false
+	c.pureState.Tokens.NextSession()
 	c.flightDesign = false
 	c.designSnapshot = nil
 	c.clearCharge()
