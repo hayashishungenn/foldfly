@@ -31,7 +31,11 @@ import (
 // can parent it anywhere in the tree.
 type FoldFlyBridge struct {
 	NodeImpl
-	launch godot.LaunchSnapshot
+	launch      godot.LaunchSnapshot
+	meshRev     string
+	meshFaces   int
+	meshVerts   int
+	sampleCount int
 }
 
 // GetClassName/GetParentClassName are declared on the outer type: the
@@ -70,6 +74,33 @@ func (b *FoldFlyBridge) GetLaunch() builtin.PackedFloat64Array {
 	return out
 }
 
+// SetMeshSummary stores the uploaded mesh revision summary. The scene
+// compares (rev, faceCount, vertexCount) against its local cache and
+// only requests the full vertex stream when they differ.
+func (b *FoldFlyBridge) SetMeshSummary(rev string, faceCount, vertexCount int64) {
+	b.meshRev = rev
+	b.meshFaces = int(faceCount)
+	b.meshVerts = int(vertexCount)
+}
+
+// GetMeshSummary returns [faces, verts] of the last uploaded revision.
+func (b *FoldFlyBridge) GetMeshSummary() builtin.PackedFloat64Array {
+	out := builtin.NewPackedFloat64Array()
+	out.PushBack(float32(b.meshFaces))
+	out.PushBack(float32(b.meshVerts))
+	return out
+}
+
+// SetSampleCount stores the trajectory length for the pose consumer.
+func (b *FoldFlyBridge) SetSampleCount(count int64) {
+	b.sampleCount = int(count)
+}
+
+// GetSampleCount returns the stored trajectory length.
+func (b *FoldFlyBridge) GetSampleCount() int64 {
+	return int64(b.sampleCount)
+}
+
 func NewFoldFlyBridgeFromOwnerObject(owner *builtin.GodotObject) builtin.GDClass {
 	obj := &FoldFlyBridge{}
 	obj.SetGodotObjectOwner(owner)
@@ -80,8 +111,12 @@ func registerBridgeTypes() {
 	log.Debug("registerBridgeTypes called")
 	core.ClassDBRegisterClass(NewFoldFlyBridgeFromOwnerObject, nil, nil, func(t *FoldFlyBridge) {
 		core.ClassDBBindMethod(t, "Ping", "ping", nil, nil)
-		core.ClassDBBindMethod(t, "SetLaunch", "set_launch", []string{"angle_deg", "speed_mps", "wind_mps", "cross_mps", "model_id", "digest", "trim"}, nil)
+		core.ClassDBBindMethod(t, "SetLaunch", "set_launch", []string{"angle_deg", "speed_mps", "wind_mps", "cross_mps", "trim0", "trim1", "trim2", "trim3", "model_id", "digest"}, nil)
 		core.ClassDBBindMethod(t, "GetLaunch", "get_launch", nil, nil)
+		core.ClassDBBindMethod(t, "SetMeshSummary", "set_mesh_summary", []string{"rev", "face_count", "vertex_count"}, nil)
+		core.ClassDBBindMethod(t, "GetMeshSummary", "get_mesh_summary", nil, nil)
+		core.ClassDBBindMethod(t, "SetSampleCount", "set_sample_count", []string{"count"}, nil)
+		core.ClassDBBindMethod(t, "GetSampleCount", "get_sample_count", nil, nil)
 	})
 }
 

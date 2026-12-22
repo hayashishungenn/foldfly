@@ -28,6 +28,9 @@ func _probe_bridge() -> void:
 	bridge.set_launch(20.0, 12.0, 1.5, -0.5, 0.1, 0.2, 0.3, 0.4, "legacy-empirical-v7", "digest0")
 	var packed: PackedFloat64Array = bridge.get_launch()
 	print("FoldFly bridge ping=", ping, " launch=", packed)
+	bridge.set_mesh_summary("s3|lay1|face2|v7", 2, 7)
+	bridge.set_sample_count(239)
+	print("FoldFly bridge mesh=", bridge.get_mesh_summary(), " samples=", bridge.get_sample_count())
 	bridge.free()
 
 # --- shared presentation helpers (display only) -------------------------
