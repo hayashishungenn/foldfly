@@ -59,6 +59,10 @@ func (c *controller) simulate(throw game.Throw) (aero.Flight, game.Flight, error
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
+	// Stage 5: remember the exact geometry this flight was flown from so
+	// the analysis wiring (polar/telemetry) reads the same Aero the
+	// solver used, never a re-extracted one.
+	c.lastPrepared, c.hasLastPrep = prepared, true
 	// Drift is the physics-integrated lateral displacement (flight.Drift),
 	// never an app-layer estimate.
 	return result, toGameFlight(result), nil

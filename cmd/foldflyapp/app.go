@@ -10,6 +10,7 @@ import (
 
 	"foldfly/internal/aero"
 	"foldfly/internal/app"
+	flightpkg "foldfly/internal/flight"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
 	"foldfly/internal/game/career"
@@ -227,6 +228,13 @@ type controller struct {
 	pureState app.State
 	snap      app.ThrowSnapshot
 	hasSnap   bool
+	// lastPrepared is the geometry the current flight was simulated from;
+	// the analysis wiring (stage 5) derives polar/telemetry from it so
+	// display never re-extracts geometry behind the solver's back.
+	lastPrepared  flightpkg.Prepared
+	hasLastPrep   bool
+	polarCache    *render2d.PolarCurve
+	polarCacheKey string
 
 	raf js.Func
 }

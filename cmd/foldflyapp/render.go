@@ -293,6 +293,18 @@ func (c *controller) draw() {
 		// The launch readout shows the effective throw (turn winds in
 		// competition), never a slider value the throw will override.
 		launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
+		// Stage 5 analysis wiring: telemetry interpolates the frozen
+		// flight's own samples; polar/energy derive from the same prepared
+		// geometry the solver used. Absent geometry (pre-first-throw
+		// preview frames) leaves the fields nil and the HUD stays hidden.
+		var telemetry *render2d.Telemetry
+		var polar *render2d.PolarCurve
+		var energy *render2d.EnergyProfile
+		if c.hasLastPrep {
+			telemetry = flightTelemetryAt(c.flight, c.lastPrepared.Aero, c.lastLaunch, elapsed, finished)
+			polar = c.flightPolarOf(c.lastPrepared, launch.Wind)
+			energy = flightEnergyOf(c.flight, c.lastLaunch)
+		}
 		built, err := render2d.BuildFlightCommands(render2d.FlightInput{
 			Preview: preview, Actual: &actual, Elapsed: elapsed,
 			Launch: &render2d.Launch{Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind, Angle: launch.Angle},
@@ -303,6 +315,7 @@ func (c *controller) draw() {
 			},
 			Lang:  c.lang,
 			Ghost: c.flightGhost(), Charge: c.chargeState(),
+			Telemetry: telemetry, Polar: polar, Energy: energy,
 			// E-5: the canvas confetti honors reduced motion exactly like
 			// the TS .celebrate class gate (main.ts:2408/2439).
 			Celebrate: c.celebrate && !reducedMotion(),
@@ -899,6 +912,8 @@ func (c *controller) designFly() {
 		c.render()
 		return
 	}
+	// Stage 5: analysis reads the exact prepared geometry of this flight.
+	c.lastPrepared, c.hasLastPrep = prepared, true
 	c.flight, c.flightElapsed, c.last = result, 0, 0
 	c.done, c.paused = false, false
 	// A design test-flight is its own session: drop any aim or celebration
