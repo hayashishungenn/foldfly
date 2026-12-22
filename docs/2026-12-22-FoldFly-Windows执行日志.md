@@ -12,3 +12,9 @@
 - 命令：`make gate`（Git Bash）→ 退出 0。分项：gate-golden 中 verify-golden OK（32 files/56700 点）、verify-v7 OK（3 files）；fmtcheck OK、全包 go test 通过；calibrate-go 双段 6/6；flight3d-validation 14/14；numprobe 与 golden-probe 通过；e2e-g2 3 passed；e2e-g11 67 passed（0 fail/skip/flaky）。
 - 差异审计：探针产物 `browser.json` 已恢复，`tests/golden/**` manifest 哈希不变；入口矩阵证据沿用上一任务书结论（正式计分全部走 Go v7，架构守卫测试在册）。
 - 提交：本日志随本轮检查点提交（见下一轮记录的 SHA）。
+
+### [2026-12-22] W1 · 轮次 1（桥构建链验证完成）
+- 任务：验证 godot-go 绑定在本机的构建通路：头文件导出 → 代码生成 → DLL 构建 → Godot 加载。
+- 命令：浅克隆 `godot-go/godot-go` HEAD `2d9edb3f891f51746ccbb35251c8644ad0e9294d`（2026-10-31，MIT）到临时目录；`make installdeps` → 0；用本机 Godot 4.8 二进制 `GODOT=…4.8…console.exe make update_godot_headers_from_binary` → 0（导出 extension_api.json 7.1MB、gdextension_interface.h 142KB）；`make generate` → 0；`make build` → 0（产物 libgodotgo-test-windows-amd64.dll）。上游 `make test` 在 4.8 头文件与仓内 4.7 头文件下均失败于其 GDScript 测试驱动解析（`.NET: Failed to load project assembly`、`Example` 类型不可见），判定为上游测试工程 mono 加载问题，与纯 Go 扩展通路无关；最小冒烟工程（gdextension 配置 + 脚本 SceneTree）在 headless 下退出 0 无加载错误。
+- 未测项：桥的实际类注册与面片/样本往返（W1 第二步建正式工程时验）；上游测试套件在非 mono Godot 下的对照（本机只有 mono，登记备用）。
+- 缺口登记：无新增非授权缺口。选型锁定：Godot 4.8 + godot-go `2d9edb3f891f`，兼容层隔离实验 API（上游 README 的 EXPERIMENTAL/内存泄漏自报已登记进任务书 §1.2）。
