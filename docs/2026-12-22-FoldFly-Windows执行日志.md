@@ -72,3 +72,11 @@
 - 命令：`go test ./internal/aero/ -run 'TestCrosswindMirror|TestStepFrequency'` → 0；solver-unify 四条 → 0（固定样本 maxScalar=4.263e-14、maxSample=1.616e-13，2.0s 通过）；e2e-g11 其余套件在此前全量跑中已全绿（63 条）。
 - 未测项：完整 `make gate` 单命令一次通过待下一轮复跑确认（本轮分项证据已齐：前段全绿 + 浏览器 67 条分片全过）；Firefox/Safari/实体触屏仍未测；步频收敛的 Go 侧独立对照仍缺（TS 三频与 flight3d 480Hz 双覆盖，登记在案）。
 - 缺口登记：N1（已当轮销项）= 固定样本用例逐字段断言的扩展挂起。授权点不变：推 tag、字体子集 U2、正式安装器封装。
+
+### [2026-12-23] W7 · 审计轮次 2（零新增，任务书收尾）
+- 任务：第二轮自我审计（门禁、未测项、异味、文档、GitHub 增量），确认零新增后收尾。
+- 命令：完整 `make gate` 单命令一次通过 → 退出 0（verify-golden OK、verify-v7 OK、calibrate 双段 6/6、e2e-g2 3 passed、e2e-g11 67 passed）。上一轮的固定样本挂起已由聚合断言修复，本轮全量不再复现。
+- 复扫：物理常量单源（`internal/model` 三常量 + aero 重新导出；flight3d 字面量因导入循环保留并注释；render2d 回退字面量有字段说明）；`Solution.DragBreakdown` 守恒 1e-12、不变量三测（镜像/确定性/能量）全绿；文档口径（版本常量、target）与代码一致；GitHub 增量无新高价值项（paper 系近周新增均为无许可证小件，godot-go 上游 HEAD 未变）。
+- CI：最新运行仍 in_progress 于 `1f681b4`；此前各次均为 parity success / dual-baseline failure（`pre-go-baseline` tag 证据绑定），非代码回归。
+- 未测项（诚实清单）：Firefox/Safari/Edge 真实浏览器、实体触屏、真实 GPU 上下文丢失的实体证据、多标签长时间存储配额、干净环境双击安装验收（当前为免安装目录包 + 幂等安装脚本）、正式安装器封装与签名口径。
+- 收尾判定：连续两轮审计零新增非授权缺口（轮次 1 销 N1 与镜像/确定性覆盖，轮次 2 零新增）+ 本地完整门禁全绿，Windows 任务书在自动运行范围内完备。挂账仅剩授权决策——推 `pre-go-baseline` tag（解 CI dual-baseline）、字体子集 U2、正式安装器与签名——另开任务书处理。
