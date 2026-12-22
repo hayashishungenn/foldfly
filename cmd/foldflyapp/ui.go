@@ -48,6 +48,11 @@ func (c *controller) setStage(next string) bool {
 		c.abandonFlight()
 		c.clearDaily()
 	}
+	// The 3D canvas belongs to the flight/design presentation; hide it when
+	// leaving those stages so it never floats over workshop/archive views.
+	if (previous == "flight" || previous == "design") && next != "flight" && next != "design" && c.bridge3dOK {
+		c.hideBridge3D()
+	}
 	return true
 }
 
@@ -751,8 +756,9 @@ func (c *controller) action(id string, node js.Value) {
 		if c.view3d {
 			c.ensureBridge3D()
 		} else {
-			c.hideBridge3D()
+			c.disposeBridge3D()
 		}
+		c.syncView3dToggle()
 		c.render()
 	case "share":
 		c.shareFlight()

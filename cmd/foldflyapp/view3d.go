@@ -3,8 +3,10 @@
 package main
 
 import (
+	"fmt"
 	"syscall/js"
 
+	"foldfly/internal/fold"
 	"foldfly/internal/render2d"
 )
 
@@ -46,6 +48,7 @@ func (c *controller) ensureBridge3D() {
 			c.view3dStatus = c.text("三维不可用：WebGL 上下文丢失，已保留二维视图", "3D unavailable: WebGL context lost; 2D view kept")
 			c.setText("#view3d-status", c.view3dStatus)
 			c.hideBridge3D()
+			c.syncView3dToggle()
 		}
 		return nil
 	})
@@ -62,8 +65,12 @@ func (c *controller) ensureBridge3D() {
 		defer func() { _ = recover() }()
 		if len(args) > 0 && args[0].Truthy() && args[0].Type() == js.TypeObject {
 			c.bridge3d, c.bridge3dOK = args[0], true
-			onStatus.Release()
+			// onStatus stays alive for the bridge lifetime: the contextlost
+			// callback must remain reachable during flight (stage 4).
+			c.bridgeStatusFn = onStatus
+			c.hasBridgeStatusFn = true
 			c.uploadBridgePlane()
+			c.syncView3dToggle()
 			c.render()
 		}
 		return nil
@@ -96,6 +103,38 @@ func (c *controller) hideBridge3D() {
 	safe(func() js.Value {
 		if node, ok := c.query("#flight3d"); ok && node.Truthy() {
 			node.Set("hidden", true)
+		}
+		return js.Undefined()
+	})
+}
+
+// disposeBridge3D tears the bridge down: dispose GPU resources, release the
+// status callback, and reset the lazy-factory latch so a later toggle
+// rebuilds from scratch. Called when the user turns 3D off.
+func (c *controller) disposeBridge3D() {
+	if c.bridge3dOK {
+		safe(func() js.Value { c.bridge3d.Call("dispose"); return js.Undefined() })
+	}
+	if c.hasBridgeStatusFn {
+		c.bridgeStatusFn.Release()
+		c.hasBridgeStatusFn = false
+	}
+	c.bridge3dOK = false
+	c.bridge3dTried = false
+	c.bridge3d = js.Undefined()
+	c.hideBridge3D()
+	c.syncView3dToggle()
+}
+
+// syncView3dToggle mirrors c.view3d onto the toggle button's aria-pressed.
+func (c *controller) syncView3dToggle() {
+	safe(func() js.Value {
+		if node, ok := c.query("#view3d-toggle"); ok && node.Truthy() {
+			pressed := "false"
+			if c.view3d {
+				pressed = "true"
+			}
+			node.Set("aria-pressed", pressed)
 		}
 		return js.Undefined()
 	})
@@ -134,22 +173,52 @@ func (c *controller) presentBridge3D(actual render2d.FlightPath, preview render2
 	})
 }
 
-// uploadBridgePlane feeds the folded sheet outline as the display mesh.
-// The bridge only draws it; area/mass/aero stay in Go (taskbook C04).
+// geomRevKey keys a folded state's display geometry by its step and
+// visible-face structure, so uploadBridgePlane can skip resending an
+// unchanged mesh while poses update per frame.
+func geomRevKey(st fold.FoldState) string {
+	verts := 0
+	for _, f := range st.ViewFaces3d {
+		verts += len(f)
+	}
+	return fmt.Sprintf("%d/%d/%d", st.Step, len(st.ViewFaces3d), verts)
+}
+
+// uploadBridgePlane feeds the folded sheet's visible 3D faces as the display
+// mesh. The bridge only draws it; area/mass/aero stay in Go (taskbook C04).
+// Uploads are keyed by the state's step/layer/face counts so unchanged
+// geometry is not resent while the plane is merely posed per frame.
 func (c *controller) uploadBridgePlane() {
 	if !c.bridge3dOK {
 		return
 	}
-	sheet := c.sheet()
-	faces := js.Global().Get("Array").New(1)
-	face := js.Global().Get("Array").New(4)
-	for i, p := range [][3]float64{{0, 0, 0}, {sheet.Width, 0, 0}, {sheet.Width, 0, sheet.Height}, {0, 0, sheet.Height}} {
-		v := js.Global().Get("Array").New(3)
-		v.SetIndex(0, p[0])
-		v.SetIndex(1, p[1])
-		v.SetIndex(2, p[2])
-		face.SetIndex(i, v)
+	st, err := c.currentFoldState()
+	rev := ""
+	if err == nil {
+		rev = geomRevKey(st)
 	}
-	faces.SetIndex(0, face)
+	if rev != "" && rev == c.bridgeGeomRev {
+		return
+	}
+	var src [][]fold.Point3
+	if err == nil && len(st.ViewFaces3d) > 0 {
+		src = st.ViewFaces3d
+	} else {
+		sheet := c.sheet()
+		src = [][]fold.Point3{{{X: 0, Y: 0, Z: 0}, {X: sheet.Width}, {X: sheet.Width, Z: sheet.Height}, {Z: sheet.Height}}}
+	}
+	faces := js.Global().Get("Array").New(len(src))
+	for i, face := range src {
+		fa := js.Global().Get("Array").New(len(face))
+		for j, p := range face {
+			v := js.Global().Get("Array").New(3)
+			v.SetIndex(0, p.X)
+			v.SetIndex(1, p.Y)
+			v.SetIndex(2, p.Z)
+			fa.SetIndex(j, v)
+		}
+		faces.SetIndex(i, fa)
+	}
 	safe(func() js.Value { c.bridge3d.Call("setPlane", faces); return js.Undefined() })
+	c.bridgeGeomRev = rev
 }

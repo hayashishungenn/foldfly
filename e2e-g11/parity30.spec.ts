@@ -370,6 +370,30 @@ test.describe('Go parity30: legacy smoke semantic paths on Go wasm', () => {
     expect(status ?? '').toMatch(/三维不可用|3D unavailable|^$/);
   });
 
+  test('三维开关状态同步与二次打开不崩溃', async ({page}) => {
+    await openApp(page);
+    await quickFly(page);
+    const toggle = page.locator('#view3d-toggle');
+    await toggle.click();
+    await page.waitForTimeout(800);
+    const pressed = await toggle.getAttribute('aria-pressed');
+    if (pressed !== 'true') {
+      // Bridge failed to come up; the toggle must stay off.
+      expect(pressed).toBe('false');
+    } else {
+      // Bridge is up: turning it off disposes and hides the 3D canvas.
+      await toggle.click();
+      await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.locator('#flight3d')).toBeHidden();
+      // Turning it back on rebuilds from scratch without error.
+      await toggle.click();
+      await page.waitForTimeout(800);
+      await page.locator('#throw').click();
+      await settled(page);
+      await expect(page.locator('#fold')).toBeVisible();
+    }
+  });
+
   test('指针取消与切页不重复结算', async ({page}) => {
     await openApp(page);
     await quickFly(page);

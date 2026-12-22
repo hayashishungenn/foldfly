@@ -189,6 +189,15 @@ type controller struct {
 	bridge3d      js.Value
 	bridge3dOK    bool
 	bridge3dTried bool
+	// bridgeStatusFn is the live onStatus callback handed to the bridge.
+	// It must stay unreleased while the bridge exists (contextlost path);
+	// disposeBridge3D releases it. hasBridgeStatusFn tracks liveness
+	// because js.Func is a value type and cannot be nilled.
+	bridgeStatusFn    js.Func
+	hasBridgeStatusFn bool
+	// bridgeGeomRev is the geometry revision last uploaded to the bridge;
+	// unchanged revisions skip the setPlane round-trip.
+	bridgeGeomRev string
 	// camMode is the 2D camera presentation (D03): side|follow|top|pano.
 	// It only changes render2d options; physics and scores are untouched.
 	camMode string
