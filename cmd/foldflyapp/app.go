@@ -211,6 +211,7 @@ type controller struct {
 }
 
 func main() {
+	registerFixedSampleProbe()
 	c := &controller{
 		lang: i18n.ZH, paper: "a4", plane: "dart", gsm: 80, grade: "copy",
 		angle: 20, speed: 12, rate: 1, stage: "paper", designSnap: true,

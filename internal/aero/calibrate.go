@@ -24,10 +24,12 @@ type CalibrationRow struct {
 	Note     string         `json:"note"`
 }
 
-// CalibrationReport derives all six anchors from folded geometry and paper mass.
-// The targets are historical constants from BRIEF.md and are never fitted here.
-func CalibrationReport(programs map[string][]fold.FoldStep) ([]CalibrationRow, error) {
-	scenarios := []CalibrationRow{
+// CalibrationScenarios returns the six fixed anchor scenarios without
+// results. Both the internal report and cmd/tools/calibrate consume it so the
+// scenario list has a single source; targets are historical constants and are
+// never fitted here.
+func CalibrationScenarios() []CalibrationRow {
+	return []CalibrationRow{
 		{ID: "dart", Metric: "distance", Target: 15, Settings: model.Throw{Angle: 0, Speed: 20}, GSM: 80,
 			Note: "水平投掷 20 m/s；任务书中等力度约 10–20 m 的中点"},
 		{ID: "suzanne", Metric: "distance", Target: 69.14, Settings: model.Throw{Angle: 0, Speed: 28}, GSM: 100,
@@ -41,6 +43,12 @@ func CalibrationReport(programs map[string][]fold.FoldStep) ([]CalibrationRow, e
 		{ID: "zerofighter", Metric: "duration", Target: 29.2, Settings: model.Throw{Angle: 20, Speed: 8}, GSM: 80,
 			Note: "户田拓夫 2010 年 29.2 s 历史里程碑机型（工程近似折序）"},
 	}
+}
+
+// CalibrationReport derives all six anchors from folded geometry and paper mass.
+// The targets are historical constants from BRIEF.md and are never fitted here.
+func CalibrationReport(programs map[string][]fold.FoldStep) ([]CalibrationRow, error) {
+	scenarios := CalibrationScenarios()
 	sheet := paperdata.Papers[0]
 	for i := range scenarios {
 		row := &scenarios[i]

@@ -56,6 +56,8 @@ type Solution struct {
 	PitchMoment float64
 	YawMoment   float64
 	RollMoment  float64
+	// Model identifies the physics model that produced this solution.
+	Model ModelID
 }
 
 // SimOptions carries the per-flight solver options. It mirrors the TS
@@ -134,14 +136,11 @@ func hypot3(x, y, z float64) float64 { return math.Hypot(math.Hypot(x, y), z) }
 // SolveAero is the single pure entry point shared by integrator and telemetry.
 func SolveAero(ctx SolverContext, state PhysicsState, env Environment) Solution {
 	a := ctx.Aero
-	vWind := 0.0
-	if env.Crosswind != 0 {
-		vWind = env.Crosswind * (1 + 0.3*math.Sin(2*math.Pi*0.4*state.Time+env.Seed*0.7))
-	}
+	wind := WindAt(env, state.Time)
 	relative := Vec3{
-		X: state.Velocity.X - env.Wind,
-		Y: state.Velocity.Y - env.VerticalWind,
-		Z: state.Velocity.Z - vWind,
+		X: state.Velocity.X - wind.X,
+		Y: state.Velocity.Y - wind.Y,
+		Z: state.Velocity.Z - wind.Z,
 	}
 	v := hypot3(relative.X, relative.Y, relative.Z)
 	q := 0.5 * env.Density * v * v * a.WingArea
@@ -226,5 +225,6 @@ func SolveAero(ctx SolverContext, state PhysicsState, env Environment) Solution 
 		DynamicPressure: q, CL: cl, CD: cd, TotalAerodynamicForce: total,
 		LiftDirection: liftDir, DragDirection: dragDir,
 		PitchMoment: pitchMoment, YawMoment: yawMoment, RollMoment: rollMoment,
+		Model: ModelLegacyV7,
 	}
 }

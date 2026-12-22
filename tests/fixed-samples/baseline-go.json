@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "model": "legacy-empirical-v7",
+  "samples": [
+    {
+      "id": "dart-a4-80-level-20",
+      "ok": true,
+      "digest": "5d6bac06b49d06d111e4d8199868cda19a8fbd5234fd73c6e3ecceae2acd29bc",
+      "distance": 11.681638509348762,
+      "duration": 1.1828534935061574,
+      "height": 1.5,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 38,
+      "samplesDigest": "10e115c2d069dd5c69997339ac137985c792d738116555ef4780e1cbe3eb0597"
+    },
+    {
+      "id": "dart-a4-80-20deg-15",
+      "ok": true,
+      "digest": "aeeef62cbec4abbd11bbca58ae5bd866e0b36a4774d766f63ffab1ec55cdf33d",
+      "distance": 14.005611015808642,
+      "duration": 2.405608508139446,
+      "height": 3.237054191591182,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 76,
+      "samplesDigest": "96dfa26c12f3d583346a72fc6e1a62440adddfac8a5986c427043ea8b19ef6f4"
+    },
+    {
+      "id": "dart-letter-100-30deg-24",
+      "ok": true,
+      "digest": "d5e11323b97c7acbf263e8d032e47ba500663adbbf5a92ab25efb46a285f8f82",
+      "distance": 21.178655936710708,
+      "duration": 3.085173137213972,
+      "height": 6.470049646483954,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 95,
+      "samplesDigest": "2bab140d12bd275aea1b504e4fb61344bfc2ab9f49c2bc887f925664fbd1908b"
+    },
+    {
+      "id": "dart-asym-offset-2-0",
+      "ok": true,
+      "digest": "5fcb60305c87488726c240d00554b68cd2201ad46bbd7b0ba546fc623b8c5fde",
+      "distance": 11.898718537936801,
+      "duration": 2.2144000857257,
+      "height": 2.8252461704685867,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 69,
+      "samplesDigest": "2d9bab0b30e49e5e3d8a9f193b00dfd8c6f02db53a4b62f755be25373579ed6f"
+    },
+    {
+      "id": "suzanne-a4-100-level-28",
+      "ok": true,
+      "digest": "52b6f01058ae434936803af42ee57789ab70a8cdca25461d40a0fb1fde49b3fd",
+      "distance": 68.32965128489099,
+      "duration": 7.935900527698984,
+      "height": 2.079046040081281,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 241,
+      "samplesDigest": "e819e2ea6dba1ea4d0434d8c6ce89b7bab8c158bf9b35ab2ad2cb418c5106574"
+    },
+    {
+      "id": "mach5-a4-100-40deg-28",
+      "ok": true,
+      "digest": "60b1893c67aca6a189eb89581fb92fb80355b42a9e044de780494b7b4999d4b2",
+      "distance": 88.07884604483067,
+      "duration": 12.190922049214983,
+      "height": 13.39895037309335,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 369,
+      "samplesDigest": "ac13816cb0e71935aeda7cc5c1ad35646b33ad152d382196b0e479dadf39897e"
+    },
+    {
+      "id": "dart-a4-80-75deg-28",
+      "ok": true,
+      "digest": "a722c00063b59cfc447b8d9103d78960a396dddde4dc1546770b8549b95ea5aa",
+      "distance": 4.440968335470428,
+      "duration": 3.276587026056588,
+      "height": 11.33505849892885,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 102,
+      "samplesDigest": "433c8b8164ff3aef420cd81f9d10dfcf738f14d910bc7af94a597a8e72953c36"
+    },
+    {
+      "id": "dart-a4-80-crosswind-plus4",
+      "ok": true,
+      "digest": "73c6bbec3896074354915c8735279ffc26a4fed8c9efe1c58a870988595dc7bf",
+      "distance": 22.186175118242833,
+      "duration": 3.0237978090539714,
+      "height": 3.578157487552847,
+      "drift": 10.625126622884054,
+      "landed": true,
+      "sampleCount": 94,
+      "samplesDigest": "7368cf530bf7df0ec6d754a2566acff9a1935decd02a2decf4a30b0d93efc647"
+    },
+    {
+      "id": "dart-a4-80-crosswind-minus4",
+      "ok": true,
+      "digest": "7f6df2daaf811835279a8067e30d931fbaa011a9c36b04088c639968755bfc9c",
+      "distance": 14.806915947087058,
+      "duration": 3.101831611507844,
+      "height": 3.931303805026175,
+      "drift": -11.118675298802973,
+      "landed": true,
+      "sampleCount": 96,
+      "samplesDigest": "51b8c2f45a3f4f64ea5ba122bccaa6d39dcf96278c198d83d62ea1f2dde502d1"
+    },
+    {
+      "id": "dart-square-70-15deg-12",
+      "ok": true,
+      "digest": "310d1ee8befa55440d01a3bfa87c5943cc91d14de34e706ee4303b27cb337412",
+      "distance": 9.793194800071728,
+      "duration": 1.3250540171974792,
+      "height": 2.1125342665963642,
+      "drift": 0,
+      "landed": true,
+      "sampleCount": 43,
+      "samplesDigest": "c82468ffad224dd5eaf4d947f4422969b58ba5273d7373e28d66c17fbe95e9c9"
+    }
+  ]
+}

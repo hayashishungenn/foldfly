@@ -10,6 +10,7 @@ import (
 	"syscall/js"
 
 	"foldfly/internal/aero"
+	flightpkg "foldfly/internal/flight"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
 	"foldfly/internal/game/competition"
@@ -862,7 +863,10 @@ func (c *controller) designFly() {
 		c.render()
 		return
 	}
-	a, opts, err := c.buildSimInput(st)
+	// Design flights honor the effective launch too (TS parity: official turn
+	// winds apply even when test-flying a freestyle design mid-match).
+	launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
+	prepared, err := c.prepareFlightFor(st, launch)
 	if err != nil {
 		c.designNotice = c.t("纸张/克重/材质配置无效")
 		c.render()
@@ -870,7 +874,7 @@ func (c *controller) designFly() {
 	}
 	// TS flight-check parity (main.ts:844-856): a design that cannot fly is
 	// refused with its reasons; a questionable one flies with a warning.
-	ready := aero.CheckFlightReady(st, c.sheet(), steps, a, c.activeGsm())
+	ready := aero.CheckFlightReady(st, c.sheet(), steps, prepared.Aero, c.activeGsm())
 	if ready.Level == aero.CheckBlock {
 		msgs := make([]string, 0, len(ready.Issues))
 		for _, issue := range ready.Issues {
@@ -889,16 +893,13 @@ func (c *controller) designFly() {
 	} else {
 		c.designNotice = ""
 	}
-	// Design flights honor the effective launch too (TS parity: official turn
-	// winds apply even when test-flying a freestyle design mid-match).
-	launch := competition.EffectiveThrow(game.Throw{Angle: c.angle, Speed: c.speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
-	flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, opts)
+	result, err := flightpkg.Run(prepared)
 	if err != nil {
 		c.designNotice = c.t("无效的投掷参数")
 		c.render()
 		return
 	}
-	c.flight, c.flightElapsed, c.last = flight, 0, 0
+	c.flight, c.flightElapsed, c.last = result, 0, 0
 	c.done, c.paused = false, false
 	// A design test-flight is its own session: drop any aim or celebration
 	// carried over from free flight.
@@ -916,7 +917,7 @@ func (c *controller) designFly() {
 	c.flightDesign = true
 	c.designSnapshot = &st
 	if c.comp != nil && !c.compRecorded {
-		c.recordCompetitionThrow(toGameFlight(flight))
+		c.recordCompetitionThrow(toGameFlight(result))
 	}
 	c.setStage("flight")
 	c.render()

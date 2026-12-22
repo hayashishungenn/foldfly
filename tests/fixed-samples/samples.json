@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "description": "Fixed FoldFly flight samples for cross-entry (native Go vs browser WASM vs frozen TS baseline) comparison. Inputs are fixed; outputs are compared with the tolerances below. This set is independent of the v6/v7 golden fixtures and never relaxes their frozen thresholds.",
+  "tolerance": {
+    "scalarAbs": 1e-8,
+    "sampleAbs": 1e-8
+  },
+  "samples": [
+    {
+      "id": "dart-a4-80-level-20",
+      "note": "normal fold, canonical level throw",
+      "plane": "dart",
+      "paper": "a4",
+      "gsm": 80,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 0,
+      "speed": 20,
+      "wind": 0,
+      "crosswind": 0
+    },
+    {
+      "id": "dart-a4-80-20deg-15",
+      "note": "normal fold, varied speed and angle",
+      "plane": "dart",
+      "paper": "a4",
+      "gsm": 80,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 20,
+      "speed": 15,
+      "wind": 0,
+      "crosswind": 0
+    },
+    {
+      "id": "dart-letter-100-30deg-24",
+      "note": "different sheet and grammage",
+      "plane": "dart",
+      "paper": "letter",
+      "gsm": 100,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 30,
+      "speed": 24,
+      "wind": 0,
+      "crosswind": 0
+    },
+    {
+      "id": "dart-asym-offset-2-0",
+      "note": "asymmetric crease offset on step 2 sub-op 0",
+      "plane": "dart",
+      "paper": "a4",
+      "gsm": 80,
+      "grade": "copy",
+      "adjustments": {
+        "2:0": {"ax": 0.008, "ay": 0, "bx": 0.008, "by": 0}
+      },
+      "angle": 20,
+      "speed": 12,
+      "wind": 0,
+      "crosswind": 0
+    },
+    {
+      "id": "suzanne-a4-100-level-28",
+      "note": "distance anchor geometry",
+      "plane": "suzanne",
+      "paper": "a4",
+      "gsm": 100,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 0,
+      "speed": 28,
+      "wind": 0,
+      "crosswind": 0
+    },
+    {
+      "id": "mach5-a4-100-40deg-28",
+      "note": "power throw geometry",
+      "plane": "mach5",
+      "paper": "a4",
+      "gsm": 100,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 40,
+      "speed": 28,
+      "wind": 0,
+      "crosswind": 0
+    },
+    {
+      "id": "dart-a4-80-75deg-28",
+      "note": "boundary launch angle and maximum speed",
+      "plane": "dart",
+      "paper": "a4",
+      "gsm": 80,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 75,
+      "speed": 28,
+      "wind": 0,
+      "crosswind": 0
+    },
+    {
+      "id": "dart-a4-80-crosswind-plus4",
+      "note": "boundary crosswind +4 m/s with tailwind",
+      "plane": "dart",
+      "paper": "a4",
+      "gsm": 80,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 20,
+      "speed": 15,
+      "wind": 2,
+      "crosswind": 4
+    },
+    {
+      "id": "dart-a4-80-crosswind-minus4",
+      "note": "boundary crosswind -4 m/s with headwind",
+      "plane": "dart",
+      "paper": "a4",
+      "gsm": 80,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 20,
+      "speed": 15,
+      "wind": -2,
+      "crosswind": -4
+    },
+    {
+      "id": "dart-square-70-15deg-12",
+      "note": "small square sheet and light grammage",
+      "plane": "dart",
+      "paper": "square",
+      "gsm": 70,
+      "grade": "copy",
+      "adjustments": {},
+      "angle": 15,
+      "speed": 12,
+      "wind": 0,
+      "crosswind": 0
+    }
+  ]
+}

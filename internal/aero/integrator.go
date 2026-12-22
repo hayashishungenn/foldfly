@@ -73,16 +73,13 @@ func Simulate(a model.Aero, input model.Throw, opts SimOptions) (Flight, error) 
 	forceScale := model.ForceScale{Lift: gates.ForceLift, Drag: gates.ForceDrag}
 
 	derivative := func(dvx, dvy, dvz, theta, rate, dPsi, dYawRate, dPhi, dRollRate, alt, time float64) derivativeResult {
-		// Deterministic gust, TS parity (windSeed defaults to 0; Go has no
-		// wind-seed input, matching the TS default, so the seed term is 0).
-		gustPhase := 2 * math.Pi * 0.4 * time
-		wz := 0.0
-		if input.Crosswind != 0 {
-			wz = input.Crosswind * (1 + 0.3*math.Sin(gustPhase))
-		}
-		vax := dvx - input.Wind
-		vaz := dvz - wz
-		vw := dvy
+		// One wind source shared with SolveAero. The v7 gameplay environment
+		// leaves Seed at 0 (matching the TS default), so this is bit-identical
+		// to the previous integrator-local gust formula.
+		wind := WindAt(env, time)
+		vax := dvx - wind.X
+		vaz := dvz - wind.Z
+		vw := dvy - wind.Y
 		// Longitudinal fast path: runs only when every lateral state is
 		// exactly zero (TS parity: dvz/dPsi/dPhi/rates/vaz all zero).
 		lateralActive := dvz != 0 || dPsi != 0 || dPhi != 0 || dYawRate != 0 || dRollRate != 0 || vaz != 0

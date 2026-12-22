@@ -7,11 +7,11 @@ import (
 	"syscall/js"
 
 	"foldfly/internal/aero"
+	flightpkg "foldfly/internal/flight"
 	"foldfly/internal/game"
 	"foldfly/internal/game/career"
 	"foldfly/internal/game/competition"
 	"foldfly/internal/game/throwcontrol"
-	"foldfly/internal/model"
 	"foldfly/internal/render2d"
 )
 
@@ -178,16 +178,16 @@ func (c *controller) flightForParams(angle, speed float64) *aero.Flight {
 		}
 		st = &current
 	}
-	a, opts, err := c.buildSimInput(*st)
-	if err != nil {
-		return nil
-	}
 	launch := competition.EffectiveThrow(game.Throw{Angle: angle, Speed: speed, Wind: c.wind, Crosswind: c.cross}, c.comp)
-	flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, opts)
+	prepared, err := c.prepareFlightFor(*st, launch)
 	if err != nil {
 		return nil
 	}
-	return &flight
+	result, err := flightpkg.Run(prepared)
+	if err != nil {
+		return nil
+	}
+	return &result
 }
 
 // displayGhostPath is the trajectory overlay for the current plane (TS

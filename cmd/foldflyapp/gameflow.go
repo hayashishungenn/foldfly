@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"foldfly/internal/aero"
+	flightpkg "foldfly/internal/flight"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
 	"foldfly/internal/game/achievements"
@@ -48,17 +49,17 @@ func (c *controller) simulate(throw game.Throw) (aero.Flight, game.Flight, error
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
-	a, opts, err := c.buildSimInput(st)
+	prepared, err := c.prepareFlightFor(st, throw)
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
-	flight, err := aero.Simulate(a, model.Throw{Angle: throw.Angle, Speed: throw.Speed, Wind: throw.Wind, Crosswind: throw.Crosswind}, opts)
+	result, err := flightpkg.Run(prepared)
 	if err != nil {
 		return aero.Flight{}, game.Flight{}, err
 	}
 	// Drift is the physics-integrated lateral displacement (flight.Drift),
 	// never an app-layer estimate.
-	return flight, toGameFlight(flight), nil
+	return result, toGameFlight(result), nil
 }
 
 // activePaperID/activeGsm resolve the sheet and grammage the next simulation
@@ -85,24 +86,24 @@ func (c *controller) activeGsm() float64 {
 	return float64(c.gsm)
 }
 
-// buildSimInput folds the given state into the exact (aero, options)
-// snapshot every flight simulation consumes, preview or throw.
-// Callers keep their own error wording: the throw path reports invalid
-// launch parameters, the design path reports invalid material config.
-func (c *controller) buildSimInput(st fold.FoldState) (model.Aero, aero.SimOptions, error) {
-	a, err := aero.Extract(st, c.activeGsm())
-	if err != nil {
-		return model.Aero{}, aero.SimOptions{}, err
-	}
-	a, err = c.simTrim(a)
-	if err != nil {
-		return model.Aero{}, aero.SimOptions{}, err
-	}
+// prepareFlightFor folds the given state into the exact flight.Request every
+// simulation consumes: preview, throw, drag rehearsal and design test-flight.
+// Callers keep their own error wording: the throw path reports invalid launch
+// parameters, the design path reports invalid material config.
+func (c *controller) prepareFlightFor(st fold.FoldState, launch game.Throw) (flightpkg.Prepared, error) {
 	shapeKeep, err := c.simShapeKeep()
 	if err != nil {
-		return model.Aero{}, aero.SimOptions{}, err
+		return flightpkg.Prepared{}, err
 	}
-	return a, aero.SimOptions{ShapeKeep: shapeKeep}, nil
+	req := flightpkg.Request{
+		Geometry:  st,
+		GSM:       c.activeGsm(),
+		Trim:      c.activeTrim(),
+		ShapeKeep: shapeKeep,
+		Throw:     model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind},
+		Model:     aero.ModelLegacyV7,
+	}
+	return flightpkg.Prepare(req)
 }
 
 // previewKey snapshots every input that feeds a flight simulation, so the
@@ -165,16 +166,16 @@ func (c *controller) previewFlight() *aero.Flight {
 		}
 		st = &current
 	}
-	a, opts, err := c.buildSimInput(*st)
-	if err != nil {
-		return nil
-	}
 	launch := c.effectiveThrow()
-	flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, opts)
+	prepared, err := c.prepareFlightFor(*st, launch)
 	if err != nil {
 		return nil
 	}
-	c.preview = &flight
+	result, err := flightpkg.Run(prepared)
+	if err != nil {
+		return nil
+	}
+	c.preview = &result
 	return c.preview
 }
 
@@ -204,15 +205,15 @@ func (c *controller) simShapeKeep() (float64, error) {
 	return paper.ShapeKeepForGrade(paper.GradeID(grade))
 }
 
-// simTrim applies the free-flight wing tuning (TS parity: the global trim
-// applies in free flight only; official matches and career challenges fly
-// baseAero). The tuning is seeded by share links and hangar customs and
-// edited with the flight-view sliders.
-func (c *controller) simTrim(a model.Aero) (model.Aero, error) {
+// activeTrim resolves the free-flight wing tuning passed to flight.Prepare
+// (TS parity: the global trim applies in free flight only; official matches
+// and career challenges fly baseAero). The tuning is seeded by share links and
+// hangar customs and edited with the flight-view sliders.
+func (c *controller) activeTrim() paper.TrimConfig {
 	if c.comp != nil || c.activeChallenge != "" {
-		return a, nil
+		return paper.TrimConfig{}
 	}
-	return paper.TrimAero(a, c.trim)
+	return c.trim
 }
 
 func (c *controller) throw() {
@@ -792,12 +793,16 @@ func (c *controller) comparisonEntries() []render2d.ComparisonEntry {
 		if err != nil {
 			continue
 		}
-		a, err := aero.Extract(st, m.Gsm)
+		launch := s.BestThrow.Launch
+		prepared, err := flightpkg.Prepare(flightpkg.Request{
+			Geometry: st, GSM: m.Gsm, ShapeKeep: keep,
+			Throw: model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind},
+			Model: aero.ModelLegacyV7,
+		})
 		if err != nil {
 			continue
 		}
-		launch := s.BestThrow.Launch
-		flight, err := aero.Simulate(a, model.Throw{Angle: launch.Angle, Speed: launch.Speed, Wind: launch.Wind, Crosswind: launch.Crosswind}, aero.SimOptions{ShapeKeep: keep})
+		flight, err := flightpkg.Run(prepared)
 		if err != nil {
 			continue
 		}

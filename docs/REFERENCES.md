@@ -104,3 +104,32 @@
 
 - [OrigamiSimulator](https://github.com/amandaghassaei/OrigamiSimulator#instructions) 用滑杆控制折叠程度，[Paper Plane Atlas](https://github.com/thesupersupersigma/plane/blob/master/README.md) 允许随滚动前后查看折叠动作。FoldFly 将这一交互应用到当前折纸步骤，预览复用已有 Canvas 关键帧。
 - [Paperfold Lab](https://github.com/TaoweNlin/paperfold-lab/blob/main/README.en.md#highlights) 支持恢复本地教学进度和操作历史。FoldFly 在设定纸张、提交折痕或撤销重做时保存一份本机草稿，记录纸张、机型和手折偏差。
+
+## 十、统一气动设计补充（2026-12-21 核实）
+
+以下条目服务于 [2026-12-21-FoldFly-统一气动与分层架构设计.md](2026-12-21-FoldFly-统一气动与分层架构设计.md)，详细读取记录与未核实项见 [ENGINE-REFERENCES-REVIEW.md](ENGINE-REFERENCES-REVIEW.md)。既有条目保留作历史记录。
+
+### 文献与公式
+
+- **JFM 2022 纸飞机/薄板滑翔模型全文**：Huilin Li, Tristan Goodwill, Z. Jane Wang, Leif Ristroph, *Centre of mass location, flight modes, stability and dynamic modelling of gliders*, Journal of Fluid Mechanics 937, A6 (2022-04-25), DOI [10.1017/jfm.2022.89](https://doi.org/10.1017/jfm.2022.89)，CC-BY 4.0。第 5 节给出附着/分离混合（`α0=14°`、`δ=6°`、`C_L^1=5.2`、`C_L^2=0.95`、`C_D^0=0.1`、`C_D^1=5.0`、`C_D^{π/2}=1.9`）与动态压力中心（`C_CP^0=0.3`、`C_CP^1=3.5`、`C_CP^2=0.2`）；实验 Re 约 2×10³–4×10³，10°–20° 过渡区存在准定常模型已知偏差。仓库现有 `model.go`/`model.ts` 已引用其失速过渡与阻力项，`baseline-v1` 设计沿用结构但需按本项目 Re 重新验证系数。
+- **Helmbold 低展弦比升力斜率**：Walter Helmbold (1938)，经 Sighard Hoerner *Fluid-Dynamic Lift* 推广：`C_Lα = 2πAR/(2+√(AR²+4))`，与仓库 `solver.go:108` 的 `πAR/(1+√(1+(AR/2)²))` 恒等，AR<4 常用；AR→0 趋于 πAR，AR→∞ 趋于 2π。
+- **Polhamus 前缘涡升**：NASA TN D-3767（1966）扫描 PDF 当前无文本层，仓库 `polar.ts` 的 `Kp/Kv` 实现需对照原文图表复核后再用于 `baseline-v1`；本轮只作为待复核候选。
+- **Stengel 纸飞机纵向方程**：Robert F. Stengel, *Flight Dynamics* (Princeton University Press), Example 1.3-1；开源转述见 [charlestytler/PaperAirplaneSim](https://github.com/charlestytler/PaperAirplaneSim)（`PaperPlane_Sim.m`，无许可证，仅作文献线索）：`S=0.017 m²`、`AR=0.86`、`e=0.9`、`m=0.003 kg`、`CD0=0.02`、`CLa=πAR/(1+√(1+(AR/2)²))`。
+- **ISA 1976 与连续 Dryden 湍流**：ISA 标准大气（对流层 `T0=288.15 K`、`p0=101325 Pa`、`ρ0=1.225 kg/m³`、递减率 `0.0065 K/m`）；MIL-HDBK-1797 / MIL-F-8785C 连续 Dryden 模型，经 [MathWorks Aerospace Blockset: Dryden Wind Turbulence Model (Continuous)](https://www.mathworks.com/help/aeroblks/drydenwindturbulencemodelcontinuous.html) 核对了 PSD、成形滤波器与低空（h<1000 ft）长度尺度/强度公式：`2L_w=h`、`L_u=2L_v=h/(0.177+0.000823h)^1.2`、`σ_w=0.1W20`、`σ_u=σ_v=σ_w/(0.177+0.000823h)^0.4`（h 以 ft 计）。
+- **Blasius 层流平板摩擦**：`Cf=1.328/√Re`（Re<5×10⁵）；与仓库现有 `skin-friction` 下界同式。完整零升阻力需将摩擦、形状、折层/边缘与干扰分项建模（见 NASA Glenn 阻力说明）。
+
+### 开源项目（提交与许可证于 2026-12-21 经 `gh api` 核对）
+
+| 项目 | 提交 / 许可证 | 参考点 |
+|---|---|---|
+| [pratyushshivam/paper-plane](https://github.com/pratyushshivam/paper-plane) | `d825bd70f9cf` / MIT | 固定 240 Hz 确定性步进、位置-时间纯函数风场（切变、阵风、热气流）、种子 PRNG、按步采样、能量不增/确定性/失速/热气流回归测试 |
+| [jmeguira/paper-toss](https://github.com/jmeguira/paper-toss) | `1675c0559d6a` / MIT | 动画前纯函数 `ShotResolver` 先得完整结果、风场可解性上限、输入模式分离、存档读入校验；其飞行是解析抛物线，不采用 |
+| [Sonville/suzanne-paper-plane-lab](https://github.com/Sonville/suzanne-paper-plane-lab) | `cfd89e50c4ec` / MIT | Three.js 纸机视图、相机模式、力矢量 HUD、慢放回放；其手调升力/侧风系数不采用 |
+| [charlestytler/PaperAirplaneSim](https://github.com/charlestytler/PaperAirplaneSim) | `a09c7072576b` / 无许可证 | Stengel 四状态方程与 RK4/Euler 对照；不复制代码 |
+| [EivMeyer/PaperplaneSimulator](https://github.com/EivMeyer/PaperplaneSimulator) | `5d564d0a7102` / 无许可证 | 失速混合与俯仰阻尼对照；不复制代码 |
+| [peterdsharpe/AeroSandbox](https://github.com/peterdsharpe/AeroSandbox) | `edad83dd8bb6` / MIT | 大气独立模块；升力线与阻力 buildup 分项（induced/base/skin+form factor） |
+| [RocketPy-Team/RocketPy](https://github.com/RocketPy-Team/RocketPy) | `d703905101a7` / MIT | `Environment` 与 `Flight` 分离；多积分器选择与相位事件管理 |
+| [JSBSim-Team/jsbsim](https://github.com/JSBSim-Team/jsbsim) | `f6565f4262ea` / LGPL-2.1 | FDM 执行顺序、`RunIC()` 初始化不积分、可复现验证脚本思路；不引入代码 |
+| [amandaghassaei/OrigamiSimulator](https://github.com/amandaghassaei/OrigamiSimulator) | `903ef27afcec` / MIT | FOLD 数据清洗/拓扑校验；不引入 GPU 求解 |
+| [edemaine/fold](https://github.com/edemaine/fold) | `824f9fa6f944` / MIT | FOLD 交换格式规格 |
+| [mrdoob/three.js](https://github.com/mrdoob/three.js) | `dc6e1634f733` / MIT，锁定 r187 | WebGL context lost/restore、构造异常清理、`dispose` |
