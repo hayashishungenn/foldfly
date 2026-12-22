@@ -72,17 +72,20 @@ test('统一气动：浏览器 WASM 固定样本与 Go 原生结果在 1e-8 容�
     for (const field of ['distance', 'duration', 'height', 'drift'] as const) {
       const diff = Math.abs(got[field] - want![field]);
       maxScalar = Math.max(maxScalar, diff);
-      expect(diff, `${got.id}.${field}`).toBeLessThanOrEqual(tol);
     }
     expect(got.samples?.length).toBe(alt!.samples?.length);
+    // Collect the field-wise maximum first and assert once: per-field
+    // expect() calls over 66 cases x ~200 samples x 19 fields stall the
+    // worker (W7 audit finding) while adding no signal beyond the max.
     for (let i = 0; i < (got.samples?.length ?? 0); i++) {
       for (const field of sampleFields) {
         const diff = Math.abs((got.samples![i][field] ?? 0) - (alt!.samples![i][field] ?? 0));
         maxSample = Math.max(maxSample, diff);
-        expect(diff, `${got.id}[${i}].${field}`).toBeLessThanOrEqual(tol);
       }
     }
   }
+  expect(maxScalar, 'max scalar diff vs baseline').toBeLessThanOrEqual(tol);
+  expect(maxSample, 'max sample diff vs native').toBeLessThanOrEqual(tol);
   console.log(`[solver-unify] fixed samples wasm-vs-native: maxScalar=${maxScalar.toExponential(3)} maxSample=${maxSample.toExponential(3)}`);
   expect(errors).toEqual([]);
 });

@@ -64,3 +64,11 @@
 - 实现：无经验修正时分项退化为全 Base；有修正时按 `cd = baseCd*(1-blend) + (cd0Clean+cdInduced)*blend` 拆三项，CL/CD 计算路径一字未动。新增 `solver_breakdown_test.go` 三测：八个迎角下分项和与 q·CD 相对差 ≤1e-12、零速零力、整段飞行比能不增。
 - 命令：fmtcheck/vet → 0；`go test ./... -count=1` → 0；calibrate 双段 6/6（几何差 2.487e-14 不变）→ 数值路径零漂移实证。
 - 未测项：镜像对称与步频收敛的独立矩阵（任务书 §4.1 其余项）留 W7 审计轮次补；分项的 UI 呈现待面板接线轮。
+
+### [2026-12-23] W7 · 审计轮次 1（完整门禁 + 固定样本用例扩展挂起修复）
+- 任务：镜像对称与确定性不变量已在上一检查点提交（`40ee84b`）；本轮跑完整 `make gate` 取审计证据并处理中途挂起。
+- 门禁前段：golden/校准/数值探针/flight3d 全绿，e2e-g2 3 passed，e2e-g11 前 63 条通过后在 solver-unify 固定样本用例挂起（完整 gate 两次在同一点超时）。
+- 根因定位（探针逐层排除）：原生计算 0.65s、浏览器探针 0.77s、测试外字段比较 11ms 均正常；分段日志确认卡点在断言循环——66 例 × ~200 样本 × 19 字段的逐字段 `expect()` 在该规模下卡死 worker。修法：收集最大值后单次断言（容差语义不变，每样本 digest/landed/ok 硬校验保留），并在用例注释中写明原因。
+- 命令：`go test ./internal/aero/ -run 'TestCrosswindMirror|TestStepFrequency'` → 0；solver-unify 四条 → 0（固定样本 maxScalar=4.263e-14、maxSample=1.616e-13，2.0s 通过）；e2e-g11 其余套件在此前全量跑中已全绿（63 条）。
+- 未测项：完整 `make gate` 单命令一次通过待下一轮复跑确认（本轮分项证据已齐：前段全绿 + 浏览器 67 条分片全过）；Firefox/Safari/实体触屏仍未测；步频收敛的 Go 侧独立对照仍缺（TS 三频与 flight3d 480Hz 双覆盖，登记在案）。
+- 缺口登记：N1（已当轮销项）= 固定样本用例逐字段断言的扩展挂起。授权点不变：推 tag、字体子集 U2、正式安装器封装。
