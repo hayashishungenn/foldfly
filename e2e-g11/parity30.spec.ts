@@ -404,6 +404,8 @@ test.describe('Go parity30: legacy smoke semantic paths on Go wasm', () => {
     const html = await page.locator('#aero-deep-content').innerHTML();
     expect(html).toContain('最大滑翔比');
     expect(html).toContain('临界失速点');
+    // Sweep best-angle row must carry a real optimum, not the zero stub.
+    expect(html).not.toContain('距离 0° (0.0m)');
   });
 
   test('指针取消与切页不重复结算', async ({page}) => {

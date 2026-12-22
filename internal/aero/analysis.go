@@ -151,6 +151,48 @@ func ComputeStabilityModes(a model.Aero, speed float64, maxLD float64) Stability
 	}
 }
 
+// LaunchSweepPoint is one swept launch angle's outcome.
+type LaunchSweepPoint struct {
+	Angle    float64
+	Distance float64
+	Duration float64
+	Height   float64
+}
+
+// LaunchSweepResult holds the sweep and its two optima.
+type LaunchSweepResult struct {
+	Points       []LaunchSweepPoint
+	BestDistance LaunchSweepPoint
+	BestDuration LaunchSweepPoint
+}
+
+// SweepLaunchAngles simulates launch angles 0°..60° in 5° steps at the
+// given speed and wind through the same Simulate the integrator uses
+// (polar.ts sweepLaunchAngles parity). Crosswind and solver options come
+// from the prepared flight, so the sweep describes the flown geometry.
+func SweepLaunchAngles(a model.Aero, speed float64, wind float64, crosswind float64, opts SimOptions) LaunchSweepResult {
+	points := make([]LaunchSweepPoint, 0, 13)
+	for angle := 0.0; angle <= 60; angle += 5 {
+		res, err := Simulate(a, model.Throw{Angle: angle, Speed: speed, Wind: wind, Crosswind: crosswind}, opts)
+		if err != nil {
+			points = append(points, LaunchSweepPoint{Angle: angle})
+			continue
+		}
+		points = append(points, LaunchSweepPoint{Angle: angle, Distance: res.Distance, Duration: res.Duration, Height: res.Height})
+	}
+	best := points[0]
+	bestDur := points[0]
+	for _, p := range points[1:] {
+		if p.Distance > best.Distance {
+			best = p
+		}
+		if p.Duration > bestDur.Duration {
+			bestDur = p
+		}
+	}
+	return LaunchSweepResult{Points: points, BestDistance: best, BestDuration: bestDur}
+}
+
 // ComputeAeroPolar builds the full polar: two-step fixed-point equilibrium
 // speed per incidence, best glide (max L/D), wind-corrected best glide
 // (max ground glide ratio), minimum sink (max CL^1.5/CD implicitly via

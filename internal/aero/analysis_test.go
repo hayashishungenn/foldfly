@@ -103,6 +103,29 @@ func TestComputeAeroPolarShape(t *testing.T) {
 	}
 }
 
+func TestSweepLaunchAnglesShape(t *testing.T) {
+	a := analysisTestAero()
+	res := SweepLaunchAngles(a, 12, 0, 0, DefaultSimOptions())
+	if len(res.Points) != 13 { // 0..60 step 5
+		t.Fatalf("sweep points = %d, want 13", len(res.Points))
+	}
+	for _, p := range res.Points {
+		if math.IsNaN(p.Distance) || math.IsNaN(p.Duration) || p.Distance < 0 || p.Duration < 0 {
+			t.Fatalf("sweep point invalid: %+v", p)
+		}
+	}
+	if res.BestDistance.Distance <= 0 || res.BestDistance.Angle < 0 || res.BestDistance.Angle > 60 {
+		t.Fatalf("best distance implausible: %+v", res.BestDistance)
+	}
+	if res.BestDuration.Duration < res.Points[0].Duration {
+		t.Fatalf("best duration below first point: %+v vs %+v", res.BestDuration, res.Points[0])
+	}
+	// The sweep endpoint 60° must not beat the optimum.
+	if res.Points[12].Distance > res.BestDistance.Distance {
+		t.Fatal("60-degree point beats reported best distance")
+	}
+}
+
 func TestStabilityModesFinite(t *testing.T) {
 	a := analysisTestAero()
 	m := ComputeStabilityModes(a, 5, 6)

@@ -239,14 +239,16 @@ func trajectoryPhases(flight aero.Flight, launch game.Throw) []ui.TrajectoryPhas
 	}
 }
 
-// fillDeepPanel renders the deep-analysis panel body when it is open and
-// a prepared geometry exists. Called from render() and from the panel's
-// native toggle event (bound in bind()).
+// fillDeepPanel renders the deep-analysis panel body when a prepared
+// geometry exists. Called from render() and from the panel's native toggle
+// event (bound in bind()). Filling while closed is harmless (the details
+// element hides it), so the open check is intentionally not repeated here:
+// a render racing the toggle must not leave the panel empty.
 func (c *controller) fillDeepPanel() {
 	if !c.hasLastPrep {
 		return
 	}
-	if panel, ok := c.query("#aero-deep-panel"); ok && panel.Truthy() && panel.Get("open").Truthy() {
+	if panel, ok := c.query("#aero-deep-panel"); ok && panel.Truthy() {
 		html := ui.RenderAeroDeepHtml(aeroDeepView(c.lastPrepared, c.flight, c.lastLaunch, c.plane), c.lang)
 		if node, ok2 := c.query("#aero-deep-content"); ok2 && node.Truthy() {
 			node.Set("innerHTML", html)
@@ -256,9 +258,11 @@ func (c *controller) fillDeepPanel() {
 
 // aeroDeepView assembles the deep-analysis view model from the frozen
 // prepared geometry and the flown trajectory. Phases come from the recorded
-// samples; the sweep stays empty until its Go port lands.
+// samples; the sweep replays launch angles through the same Simulate the
+// integrator uses (13 fixed-step flights of the prepared Aero).
 func aeroDeepView(prepared flightpkg.Prepared, flight aero.Flight, launch game.Throw, planeID string) ui.AeroDeepInput {
 	pol := aero.ComputeAeroPolar(prepared.Aero, launch.Wind, prepared.Options)
+	sweep := aero.SweepLaunchAngles(prepared.Aero, launch.Speed, launch.Wind, launch.Crosswind, prepared.Options)
 	op := func(p aero.PolarOperatingPoint) ui.PolarOperatingPoint {
 		cd := 0.0
 		for _, cp := range pol.Curve {
@@ -286,7 +290,11 @@ func aeroDeepView(prepared flightpkg.Prepared, flight aero.Flight, launch game.T
 			},
 			Span: prepared.Aero.Span,
 		},
-		Phases:  trajectoryPhases(flight, launch),
+		Phases: trajectoryPhases(flight, launch),
+		Sweep: ui.LaunchSweepView{
+			BestDistance: ui.LaunchSweepPoint{Angle: sweep.BestDistance.Angle, Distance: sweep.BestDistance.Distance, Duration: sweep.BestDistance.Duration},
+			BestDuration: ui.LaunchSweepPoint{Angle: sweep.BestDuration.Angle, Distance: sweep.BestDuration.Distance, Duration: sweep.BestDuration.Duration},
+		},
 		PlaneID: planeID,
 	}
 }
