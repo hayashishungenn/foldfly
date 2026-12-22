@@ -85,3 +85,9 @@ godot-bridge:
 
 godot-check:
 	bash -c 'GODOT="$$GODOT_BIN"; if [ -z "$$GODOT" ]; then GODOT="$$(which godot)"; fi; "$$GODOT" --headless --path godot --import && "$$GODOT" --headless --path godot --quit-after 2'
+
+# Windows desktop export (W6). GODOT_BIN must point at the Godot 4.8
+# console binary; export templates for 4.8.stable.mono must be installed
+# under %APPDATA%/Godot/export_templates/4.8.stable.mono.
+godot-export:
+	bash -c 'mkdir -p build/desktop && "$$GODOT_BIN" --headless --path godot --export-release "Windows Desktop" "$(CURDIR)/build/desktop/FoldFly.exe"'

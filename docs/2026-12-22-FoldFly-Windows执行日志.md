@@ -46,3 +46,10 @@
 - 方向性：克重↑距离总体↑成立；两例长滞空离群（skyking A3 70gsm 78.86m/39.14s、zerofighter A4 70gsm 76.73m/37.96s）系经验门控 endurance 模式的工程等效切换，已知口径，登记不改数值。
 - 跨实现分歧（单例钉住）：`w3deep-nakamura-asym` Go/TS 差 7.7e-2m。探针逐层定位：偏移施加两边逐字一致、提取的 mass/cg/span/wingArea/ar 逐位一致；分歧在龙骨侧并集剖分（Go `geomunion.Merge` vs TS `polygonClipping.union` 吸附重试），导致 `bodySideArea/wettedArea/bodyFrictionChord` 不同。Go 为生产内核、基线以 Go 为准；分歧已写入 `tests/fixed-samples/README.md` 并 pin 为回归哨兵，不放宽 1e-8。
 - 未测项：WASM 入口对 66 例的复跑（浏览器探针只覆盖既有 10 例口径，矩阵走原生与 TS 对照；e2e 回归在 W4 一并验）。
+
+### [2026-12-23] W6 · 轮次 1（桌面导出产物建成）
+- 任务：Windows 桌面包导出与可运行验证。
+- 实现：下载官方 `Godot_v4.8-stable_mono_export_templates.tpz`（1184517225 字节）安装到本机模板目录（此前只有 Android 子集，导致 Prepare Template 失败）；导出预设 `godot/export_presets.cfg`（Windows Desktop、x86_64、GL Compatibility）；导出命令须用绝对输出路径（相对路径以工程目录为基准解析会落点错误目录）。
+- 命令：导出 → 0，产物在 `build/desktop/`：FoldFly.exe（104685568 字节）、FoldFly.pck（10972）、libfoldfly-windows-amd64.dll（179645766，桥随包分发）；导出物无头运行 → 0（`bridge=true field=outdoor`，桥随包注册成功）。
+- 未测项：安装器形态（当前为免安装目录包；正式安装器即 Inno/NSIS 封装与签名口径待定，列为 W6 后续子步）；在干净环境（未装 Godot）双击验收。
+- 缺口登记：无新增非授权缺口；下一阶段 W5 深度分析补强与 W7 审计轮次。
