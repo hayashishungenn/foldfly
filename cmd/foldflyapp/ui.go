@@ -166,6 +166,7 @@ func (c *controller) mount() {
 	b.WriteString(`<label>` + ui.EscapeHTML(c.t("右上反角")) + ` <input id="trim-right" type="range" min="-20" max="20" step="0.5" value="0"></label></div></details>`)
 	b.WriteString(`<p class="comp-banner" hidden></p><p class="flight-status"></p><div class="results"><div></div><div></div><div></div></div>`)
 	b.WriteString(`<p id="challenge-result"></p><p class="shared-result" hidden></p>`)
+	b.WriteString(`<details id="aero-deep-panel"><summary>` + ui.EscapeHTML(c.t("高级分析：受力矢量、极曲线、轨迹诊断与几何参数")) + `</summary><div id="aero-deep-content"></div></details>`)
 	b.WriteString(`<div class="actions"><button id="comp-next-turn" data-act="comp-next" hidden></button><button id="comp-review-next" data-act="comp-next" hidden></button>`)
 	b.WriteString(`<button id="comp-abort" data-act="comp-abort" hidden>` + ui.EscapeHTML(c.t("中途退赛")) + `</button></div></div></section>`)
 
@@ -289,6 +290,9 @@ func (c *controller) sharedMessage() string {
 }
 
 func (c *controller) bind() {
+	c.on("aero-deep-panel", "toggle", func(e js.Value) {
+		c.fillDeepPanel()
+	})
 	c.on("app", "click", func(e js.Value) {
 		target := e.Get("target")
 		if node, ok := c.closest(target, "#fold"); ok && node.Truthy() {
@@ -943,6 +947,10 @@ func (c *controller) render() {
 	c.setText("#design-error", c.designNotice)
 	c.setText("#app-notice", c.notice)
 	c.setText("#challenge-result", c.challengeResult)
+	// Stage 5 deep-analysis panel (TS #aero-deep-panel parity); the fill
+	// runs here and on the panel's toggle event, since a native details
+	// toggle does not pass through Go handlers.
+	c.fillDeepPanel()
 	c.setText("#shared-result", c.sharedMessage())
 	for _, node := range c.all(".shared-result") {
 		if c.shared {

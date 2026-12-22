@@ -9,6 +9,7 @@ import (
 	"foldfly/internal/aero"
 	flightpkg "foldfly/internal/flight"
 	"foldfly/internal/game"
+	"foldfly/internal/i18n"
 	"foldfly/internal/model"
 	"foldfly/internal/render2d"
 	"foldfly/internal/ui"
@@ -149,11 +150,115 @@ func (c *controller) flightPolarOf(prepared flightpkg.Prepared, wind float64) *r
 	return curve
 }
 
+// trajectoryPhases ports polar.ts analyzeTrajectoryPhases segmentation to
+// Go: climb → transition → glide (or flat-release transition → glide). The
+// energy profile uses the recorded velocity channels; TS recomputes them by
+// finite difference because its samples predate recorded channels. Phase
+// boundaries, share math and loss percentages mirror the TS formulas.
+func trajectoryPhases(flight aero.Flight, launch game.Throw) []ui.TrajectoryPhaseView {
+	samples := flight.Samples
+	if len(samples) < 3 {
+		return nil
+	}
+	g := aero.GRAVITY
+	v0 := launch.Speed
+	y0 := samples[0].Y
+	initial := g*y0 + 0.5*v0*v0
+	type pt struct {
+		t, x, y, airSpeed, specE float64
+	}
+	profile := make([]pt, 0, len(samples))
+	peakIdx := 0
+	for i, s := range samples {
+		air := math.Hypot(s.VX-launch.Wind, s.VY)
+		es := g*math.Max(0, s.Y) + 0.5*(s.VX*s.VX+s.VY*s.VY)
+		profile = append(profile, pt{t: s.T, x: s.X, y: s.Y, airSpeed: air, specE: es})
+		if s.Y > samples[peakIdx].Y {
+			peakIdx = i
+		}
+	}
+	peak := profile[peakIdx]
+	initialKinetic := 0.5 * v0 * v0
+	potentialConversion := 0.0
+	if initialKinetic > 1e-4 {
+		potentialConversion = math.Min(100, math.Max(0, g*(peak.y-y0))/initialKinetic*100)
+	}
+	climbLoss := 0.0
+	if initial > 1e-4 {
+		climbLoss = math.Max(0, (initial-peak.specE)/initial*100)
+	}
+	totalDist := math.Max(0.01, flight.Distance)
+	f1 := func(v float64) string { return fmt.Sprintf("%.1f", v) }
+	f0 := func(v float64) string { return fmt.Sprintf("%.0f", v) }
+	if peakIdx > 1 && peak.y > y0+0.15 {
+		transEnd := min(len(profile)-1, peakIdx+max(2, int(math.Round(float64(len(profile)-peakIdx)*0.16))))
+		trans := profile[transEnd]
+		last := profile[len(profile)-1]
+		flat := launch.Angle <= 8 && peak.y-y0 < 1.2 && peak.x > totalDist*0.45
+		climbLabel, climbKey := "① 高速爬升转换段", "① 高速爬升转换段"
+		climbSummary := fmt.Sprintf("初速 %s m/s 冲高至 %s m，约 %s%% 初始动能转化为重力势能，爬升耗散 %s%%。", f1(v0), f1(peak.y), f0(potentialConversion), f0(climbLoss))
+		climbSummaryKey := "初速 {speed} m/s 冲高至 {height} m，约 {conversion}% 初始动能转化为重力势能，爬升耗散 {loss}%。"
+		var climbVars i18n.Vars
+		if flat {
+			climbLabel, climbKey = "① 高速平射穿刺段", "① 高速平射穿刺段"
+			climbSummary = fmt.Sprintf("初速 %s m/s 近水平低阻穿刺 %s m 并微升至 %s m，高动压动能直接转化为水平巡航航程（占 %s%%）。", f1(v0), f1(peak.x), f1(peak.y), f0(peak.x/totalDist*100))
+			climbSummaryKey = "初速 {speed} m/s 近水平低阻穿刺 {distance} m 并微升至 {height} m，高动压动能直接转化为水平巡航航程（占 {share}%）。"
+			climbVars = i18n.Vars{"speed": f1(v0), "distance": f1(peak.x), "height": f1(peak.y), "share": f0(peak.x / totalDist * 100)}
+		} else {
+			climbVars = i18n.Vars{"speed": f1(v0), "height": f1(peak.y), "conversion": f0(potentialConversion), "loss": f0(climbLoss)}
+		}
+		return []ui.TrajectoryPhaseView{
+			{Label: climbLabel, LabelKey: climbKey, StartTime: 0, EndTime: peak.t, StartX: 0, EndX: peak.x,
+				DistanceShare: peak.x / totalDist * 100, Summary: climbSummary, SummaryKey: climbSummaryKey, SummaryVars: climbVars},
+			{Label: "② 顶点俯仰配平段", LabelKey: "② 顶点俯仰配平段", StartTime: peak.t, EndTime: trans.t, StartX: peak.x, EndX: trans.x,
+				DistanceShare: (trans.x - peak.x) / totalDist * 100,
+				Summary:       fmt.Sprintf("顶点空速降至 %s m/s，焦点后置静稳定力矩压低机头，捕获配平滑翔角。", f1(peak.airSpeed)),
+				SummaryKey:    "顶点空速降至 {speed} m/s，焦点后置静稳定力矩压低机头，捕获配平滑翔角。",
+				SummaryVars:   i18n.Vars{"speed": f1(peak.airSpeed)}},
+			{Label: "③ 稳态滑翔巡航段", LabelKey: "③ 稳态滑翔巡航段", StartTime: trans.t, EndTime: last.t, StartX: trans.x, EndX: last.x,
+				DistanceShare: (last.x - trans.x) / totalDist * 100,
+				Summary:       fmt.Sprintf("利用 %s m 势能储备滑翔 %s m（占总航程 %s%%）。", f1(peak.y), f1(last.x-trans.x), f0((last.x-trans.x)/totalDist*100)),
+				SummaryKey:    "利用 {height} m 势能储备滑翔 {distance} m（占总航程 {share}%）。",
+				SummaryVars:   i18n.Vars{"height": f1(peak.y), "distance": f1(last.x - trans.x), "share": f0((last.x - trans.x) / totalDist * 100)}},
+		}
+	}
+	transIdx := min(len(profile)-1, max(1, int(math.Round(float64(len(profile))*0.2))))
+	trans := profile[transIdx]
+	last := profile[len(profile)-1]
+	return []ui.TrajectoryPhaseView{
+		{Label: "① 平飞释放过渡段", LabelKey: "① 平飞释放过渡段", StartTime: 0, EndTime: trans.t, StartX: 0, EndX: trans.x,
+			DistanceShare: trans.x / totalDist * 100,
+			Summary:       fmt.Sprintf("近水平高速释放（%s°），动压迅速建立升力并进入浅下滑角配平。", f1(launch.Angle)),
+			SummaryKey:    "近水平高速释放（{angle}°），动压迅速建立升力并进入浅下滑角配平。",
+			SummaryVars:   i18n.Vars{"angle": f1(launch.Angle)}},
+		{Label: "② 稳态低阻滑翔段", LabelKey: "② 稳态低阻滑翔段", StartTime: trans.t, EndTime: last.t, StartX: trans.x, EndX: last.x,
+			DistanceShare: (last.x - trans.x) / totalDist * 100,
+			Summary:       fmt.Sprintf("保持低零升阻力姿态滑翔 %s m（占总航程 %s%%）。", f1(last.x-trans.x), f0((last.x-trans.x)/totalDist*100)),
+			SummaryKey:    "保持低零升阻力姿态滑翔 {distance} m（占总航程 {share}%）。",
+			SummaryVars:   i18n.Vars{"distance": f1(last.x - trans.x), "share": f0((last.x - trans.x) / totalDist * 100)}},
+	}
+}
+
+// fillDeepPanel renders the deep-analysis panel body when it is open and
+// a prepared geometry exists. Called from render() and from the panel's
+// native toggle event (bound in bind()).
+func (c *controller) fillDeepPanel() {
+	if !c.hasLastPrep {
+		return
+	}
+	if panel, ok := c.query("#aero-deep-panel"); ok && panel.Truthy() && panel.Get("open").Truthy() {
+		html := ui.RenderAeroDeepHtml(aeroDeepView(c.lastPrepared, c.flight, c.lastLaunch, c.plane), c.lang)
+		if node, ok2 := c.query("#aero-deep-content"); ok2 && node.Truthy() {
+			node.Set("innerHTML", html)
+		}
+	}
+}
+
 // aeroDeepView assembles the deep-analysis view model from the frozen
-// prepared geometry. Phases and sweep stay empty until their Go ports land;
-// the report renders the polar block alone in that case.
-func aeroDeepView(prepared flightpkg.Prepared, wind float64, planeID string) ui.AeroDeepInput {
-	pol := aero.ComputeAeroPolar(prepared.Aero, wind, prepared.Options)
+// prepared geometry and the flown trajectory. Phases come from the recorded
+// samples; the sweep stays empty until its Go port lands.
+func aeroDeepView(prepared flightpkg.Prepared, flight aero.Flight, launch game.Throw, planeID string) ui.AeroDeepInput {
+	pol := aero.ComputeAeroPolar(prepared.Aero, launch.Wind, prepared.Options)
 	op := func(p aero.PolarOperatingPoint) ui.PolarOperatingPoint {
 		cd := 0.0
 		for _, cp := range pol.Curve {
@@ -181,6 +286,7 @@ func aeroDeepView(prepared flightpkg.Prepared, wind float64, planeID string) ui.
 			},
 			Span: prepared.Aero.Span,
 		},
+		Phases:  trajectoryPhases(flight, launch),
 		PlaneID: planeID,
 	}
 }

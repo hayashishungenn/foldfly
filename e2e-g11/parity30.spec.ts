@@ -394,6 +394,18 @@ test.describe('Go parity30: legacy smoke semantic paths on Go wasm', () => {
     }
   });
 
+  test('深层分析面板展开显示极曲线与阶段', async ({page}) => {
+    await openApp(page);
+    await quickFly(page);
+    await page.locator('#throw').click();
+    await settled(page);
+    await page.locator('#aero-deep-panel summary').click();
+    await expect(page.locator('#aero-deep-content .phase-card').first()).toBeVisible({timeout: 10000});
+    const html = await page.locator('#aero-deep-content').innerHTML();
+    expect(html).toContain('最大滑翔比');
+    expect(html).toContain('临界失速点');
+  });
+
   test('指针取消与切页不重复结算', async ({page}) => {
     await openApp(page);
     await quickFly(page);

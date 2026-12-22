@@ -244,7 +244,6 @@ func (c *controller) foldKeyDown(e js.Value) {
 		if t == nil {
 			return
 		}
-		target, program = t, program
 		c.foldKeyOn, c.foldKeyTarget, c.foldKeyProgram = true, t, program
 		c.foldKeyPoint = t.GrabPoint
 		c.foldDragStart, c.foldDragTarget, c.foldDragProgram = t.GrabPoint, t, program
