@@ -159,4 +159,6 @@ make calibrate-go && make flight3d-validation
 - 夹具还原留档：`numprobe-native.arm64.jsonl`、`numprobe-report.arm64.json`、`golden-probe.arm64.json`、`e2e-g2-browser.arm64.json`（冻结文件已恢复为 HEAD 内容）
 
 ## 8. Git 提交与推送
-见本轮 commit 与远端核验（提交后追加/以 git 记录为准）。
+- 提交：`52bab8e63a03c9a50116b612f9fcafd8237bab7b`（main，14 files，+2470/−31；本轮明确文件，无日志/二进制/存档）。
+- 推送：`git push origin main` 成功（`072c2b1..52bab8e  main -> main`），`git ls-remote origin refs/heads/main` 回报 `52bab8e63a03c9a50116b612f9fcafd8237bab7b`；工作树 clean（除已 gitignore 的本地证据 `out/`、构建产物）。
+- 远端可见性实测为 PUBLIC（与任务书“私有远端”描述不一致，见第 6 节提醒）；未开启 Actions/CI，仅普通 fast-forward push，未 force。
