@@ -63,13 +63,13 @@ type SampleFrame struct {
 // it. It mirrors app.ThrowSnapshot at the boundary so the scene layer can
 // echo the launch readout without re-deriving it from sliders.
 type LaunchSnapshot struct {
-	AngleDeg float64
-	SpeedMps float64
-	WindMps  float64
-	CrossMps float64
-	ModelID  string
-	Digest   string
-	TrimRaw  [4]float64
+	AngleDeg float64    `json:"angleDeg"`
+	SpeedMps float64    `json:"speedMps"`
+	WindMps  float64    `json:"windMps"`
+	CrossMps float64    `json:"crossMps"`
+	ModelID  string     `json:"modelId"`
+	Digest   string     `json:"digest"`
+	TrimRaw  [4]float64 `json:"trimRaw"`
 }
 
 // MeshFromState converts a folded state's visible faces into a MeshFrame.

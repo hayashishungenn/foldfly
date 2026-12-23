@@ -3,8 +3,19 @@ GOROOT_FWD := $(subst \,/,$(shell go env GOROOT))
 GO_WASM_EXEC := $(GOROOT_FWD)/lib/wasm/go_js_wasm_exec
 WASM_EXEC_JS := $(GOROOT_FWD)/lib/wasm/wasm_exec.js
 NP_DIR := tests/golden/g2-numeric
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+# macOS arm64: the Go compiler contracts a*b+c into FMAs, while the frozen
+# Windows/amd64 golden fixtures were recorded without contraction. Disabling
+# contraction for kernel packages keeps fold/paper geometry bit-identical to
+# the frozen fixtures (verified 2026-12-24; see out/mac-development notes).
+KERNEL_GCFLAGS :=
+ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
+KERNEL_GCFLAGS := -gcflags=foldfly/internal/...=-d=fmahash=n
+endif
+GODOT_MACOS ?= $(shell if [ -n "$$GODOT_BIN" ]; then echo "$$GODOT_BIN"; elif [ -x /Applications/Godot.app/Contents/MacOS/Godot ]; then echo /Applications/Godot.app/Contents/MacOS/Godot; else command -v godot; fi)
 
-.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11 godot-bridge godot-check
+.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11 godot-bridge godot-check godot-bridge-macos godot-import-macos godot-probe-macos godot-probe-main-macos
 
 gate: gate-golden gate-go
 
@@ -23,7 +34,7 @@ test:
 test-go:
 	go run ./cmd/tools/fmtcheck
 	go vet ./...
-	go test ./... -count=1
+	go test $(KERNEL_GCFLAGS) ./... -count=1
 
 export-golden:
 	npx vite-node scripts/export-golden.ts
@@ -91,3 +102,27 @@ godot-check:
 # under %APPDATA%/Godot/export_templates/4.8.stable.mono.
 godot-export:
 	bash -c 'mkdir -p build/desktop && "$$GODOT_BIN" --headless --path godot --export-release "Windows Desktop" "$(CURDIR)/build/desktop/FoldFly.exe"'
+
+# --- macOS arm64 desktop bridge (2026-12-24) -------------------------------
+# Builds the real arm64 GDExtension dylib from the same cmd/foldflygodot
+# package the Windows DLL uses, then materializes the .gdextension config.
+# Windows targets above are untouched and can still be built on Windows.
+godot-bridge-macos:
+	mkdir -p godot/extensions
+	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build $(KERNEL_GCFLAGS) -buildmode=c-shared -o godot/extensions/libfoldfly-darwin-arm64.dylib ./cmd/foldflygodot
+	cp godot/extensions/foldfly.gdextension.tmpl godot/extensions/foldfly.gdextension
+	file godot/extensions/libfoldfly-darwin-arm64.dylib
+	nm -gU godot/extensions/libfoldfly-darwin-arm64.dylib | grep -q _FoldFlyInit
+
+# Headless import (uses the installed Godot 4.8 standard engine/templates).
+godot-import-macos:
+	"$(GODOT_MACOS)" --headless --path godot --import
+
+# Full headless bridge contract probe (schema 2): mesh buffers, exact f64
+# samples, authoritative flight summary, validation, reset/cancel, 100 rounds.
+godot-probe-macos:
+	"$(GODOT_MACOS)" --headless --path godot --script res://tests/bridge_contract.gd
+
+# Main-scene boot probe (legacy W1 ping/launch/mesh/sample round trip).
+godot-probe-main-macos:
+	FOLDFLY_BRIDGE_PROBE=1 "$(GODOT_MACOS)" --headless --path godot --quit-after 3

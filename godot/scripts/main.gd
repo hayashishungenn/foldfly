@@ -31,6 +31,25 @@ func _probe_bridge() -> void:
 	bridge.set_mesh_summary("s3|lay1|face2|v7", 2, 7)
 	bridge.set_sample_count(239)
 	print("FoldFly bridge mesh=", bridge.get_mesh_summary(), " samples=", bridge.get_sample_count())
+	var exact = JSON.parse_string(bridge.get_launch_exact())
+	if exact is Dictionary and exact.get("ok", false):
+		print("FoldFly bridge launch_exact=", JSON.stringify(exact["launch"]))
+	# Schema 2 contract: real folded mesh + authoritative flight from the Go kernel.
+	if bridge.has_method("bridge_info"):
+		var info = JSON.parse_string(bridge.bridge_info())
+		var mesh = JSON.parse_string(bridge.fold_mesh('{"planeId":"dart","paperId":"a4"}'))
+		var fly = JSON.parse_string(bridge.fly('{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15,"wind":0,"crosswind":0}'))
+		if info is Dictionary and mesh is Dictionary and fly is Dictionary:
+			print("FoldFly bridge contract schema=", info.get("contractSchema", 0), " version=", info.get("bridgeVersion", ""),
+				" flight_model=", info.get("flightModelVersion", 0), " fold_engine=", info.get("foldEngineVersion", 0),
+				" planes=", info.get("planeCount", 0))
+			print("FoldFly kernel dart mesh rev=", mesh.get("rev", ""), " faces=", mesh.get("faces", 0),
+				" verts=", mesh.get("vertices", 0), " tris=", mesh.get("triangles", 0),
+				" bytes=", bridge.mesh_vertices().size(), "/", bridge.mesh_indices().size())
+			print("FoldFly kernel dart fly ok=", fly.get("ok", false), " distance=", fly.get("distance", 0.0),
+				" duration=", fly.get("duration", 0.0), " height=", fly.get("height", 0.0),
+				" samples=", fly.get("sampleCount", 0), " digest=", str(fly.get("requestDigest", "")).substr(0, 16),
+				" chunks=", bridge.samples_chunk(0, int(fly.get("sampleCount", 0))).size())
 	bridge.free()
 
 # --- shared presentation helpers (display only) -------------------------
