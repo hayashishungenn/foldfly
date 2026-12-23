@@ -275,4 +275,7 @@ make gate-golden && make test-go && npm test -- --maxWorkers=2
 - 夹具还原留档：`final-numprobe-native.arm64.jsonl`、`final-numprobe-report.arm64.json`、`final-golden-probe.arm64.json`、`final-e2e-g2-browser.arm64.json`
 
 ## 13. Git 提交与推送
-（提交后追加，见下）
+- 提交：`23ea23bf162f17a9c3108559fd59cf52327a03c8`（main，30 files，+7236/−419；仅本轮源码/文档/脚本，无日志、二进制、安装包、存档或个人数据）。
+- 推送：`git push origin main` 普通 fast-forward 成功（`4139a56..23ea23b  main -> main`）；`git ls-remote origin refs/heads/main` 核验 `23ea23bf162f17a9c3108559fd59cf52327a03c8`；未 force，未触发 Actions。
+- 推送前 `git fetch origin main` 无远端新提交；仓库实际可见性仍为 PUBLIC（与任务书早期“私有”描述不一致，仅推公开项目源码与必要技术说明）；冻结夹具已还原并在提交前核对 `git status tests/golden` 干净。
+- 后续文档补充（本节）以小提交推送，并以 `git ls-remote` 复核最终 SHA。
