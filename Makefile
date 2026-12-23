@@ -15,7 +15,7 @@ KERNEL_GCFLAGS := -gcflags=foldfly/internal/...=-d=fmahash=n
 endif
 GODOT_MACOS ?= $(shell if [ -n "$$GODOT_BIN" ]; then echo "$$GODOT_BIN"; elif [ -x /Applications/Godot.app/Contents/MacOS/Godot ]; then echo /Applications/Godot.app/Contents/MacOS/Godot; else command -v godot; fi)
 
-.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11 godot-bridge godot-check godot-bridge-macos godot-import-macos godot-probe-macos godot-probe-main-macos
+.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11 godot-bridge godot-check godot-bridge-macos godot-import-macos godot-probe-macos godot-probe-main-macos godot-storage-test-macos godot-playthrough-macos godot-test-macos godot-fresh-import-repro-macos godot-export-macos godot-dmg-macos
 
 gate: gate-golden gate-go
 
@@ -114,9 +114,15 @@ godot-bridge-macos:
 	file godot/extensions/libfoldfly-darwin-arm64.dylib
 	nm -gU godot/extensions/libfoldfly-darwin-arm64.dylib | grep -q _FoldFlyInit
 
-# Headless import (uses the installed Godot 4.8 standard engine/templates).
+# Safe headless import: backs up an existing .godot cache and restores it on
+# failure; a fresh project's known first-import exit 134 is reported honestly,
+# never retried into a fake clean pass (see scripts/godot-import-macos.sh).
 godot-import-macos:
-	"$(GODOT_MACOS)" --headless --path godot --import
+	./scripts/godot-import-macos.sh
+
+# Reproducible minimal repro for the fresh-import exit crash (isolated temp copy).
+godot-fresh-import-repro-macos:
+	./scripts/repro-fresh-import-crash.sh
 
 # Full headless bridge contract probe (schema 2): mesh buffers, exact f64
 # samples, authoritative flight summary, validation, reset/cancel, 100 rounds.
@@ -125,4 +131,28 @@ godot-probe-macos:
 
 # Main-scene boot probe (legacy W1 ping/launch/mesh/sample round trip).
 godot-probe-main-macos:
-	FOLDFLY_BRIDGE_PROBE=1 "$(GODOT_MACOS)" --headless --path godot --quit-after 3
+	rm -rf /tmp/foldfly-probe-main
+	FOLDFLY_SAVE_DIR=/tmp/foldfly-probe-main FOLDFLY_BRIDGE_PROBE=1 "$(GODOT_MACOS)" --headless --path godot --quit-after 3
+
+# Isolated persistence tests (atomic write, backup rotation, corruption, lock).
+godot-storage-test-macos:
+	rm -rf /tmp/foldfly-test-storage
+	FOLDFLY_SAVE_DIR=/tmp/foldfly-test-storage "$(GODOT_MACOS)" --headless --path godot --script res://tests/storage_test.gd
+
+# Headless end-to-end scene playthrough (real Buttons/HSliders, 100 rounds).
+godot-playthrough-macos:
+	rm -rf /tmp/foldfly-test-playthrough
+	FOLDFLY_SAVE_DIR=/tmp/foldfly-test-playthrough "$(GODOT_MACOS)" --headless --path godot --script res://tests/playthrough.gd
+
+godot-test-macos: godot-probe-macos godot-probe-main-macos godot-storage-test-macos godot-playthrough-macos
+
+# macOS app + DMG (ad-hoc signed; no Developer ID/notarization certificate is
+# available, so Gatekeeper distribution limits are reported honestly).
+godot-export-macos: godot-bridge-macos
+	rm -rf build/desktop-macos/FoldFly.app
+	mkdir -p build/desktop-macos
+	"$(GODOT_MACOS)" --headless --path godot --export-release "macOS" "$(CURDIR)/build/desktop-macos/FoldFly.app"
+	codesign --verify --deep --strict build/desktop-macos/FoldFly.app
+
+godot-dmg-macos: godot-export-macos
+	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64.dmg

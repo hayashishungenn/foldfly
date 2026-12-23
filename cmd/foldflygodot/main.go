@@ -6,16 +6,26 @@
 // validation live in internal/platform/godot so the scene-facing contract
 // stays testable without cgo, and a binding swap never reaches the kernel.
 //
-// Contract (schema 2):
-//   - read-only catalog: catalog(), bridge_info()
+// Contract (schema 3):
+//   - read-only catalog: catalog(), bridge_info(), i18n_catalog(lang)
 //   - fold presentation (2D layers): fold_state(json)
-//   - folded 3D mesh: fold_mesh(json) then mesh_vertices/normals/indices/face_ids()
+//   - folded 3D mesh: fold_mesh(json) then mesh_vertices/normals/indices/face_ids(token)
 //     returning exact IEEE-754 binary64 / int32 little-endian PackedByteArrays
 //     (the binding's PackedFloat64Array accessors truncate to float32)
-//   - authoritative flight: fly(json) then samples_chunk(offset,count)
-//   - lifecycle: reset(), cancel()
+//   - authoritative flight: fly(json) then samples_chunk(offset,count,token)
+//   - lifecycle: reset(), cancel(), runtime_stats()
 //   - legacy W1 probe methods (set_launch/get_launch/...) remain for the
 //     Windows shell probe; get_launch_exact() returns the exact f64 snapshot.
+//
+// Cache identity: every successful mesh upload and flight gets a fresh
+// revision token (content revision + monotonic epoch). mesh_meta()/samples_meta()
+// report the token and the geometry digest they belong to; every buffer read
+// takes the token and returns an empty PackedByteArray on mismatch. Any failed
+// mutating call invalidates all cached state, and a successful fold/flight
+// clears caches that belong to different geometry, so an old mesh or old
+// trajectory can never be presented as the result of a newer operation.
+// Kernel calls are synchronous; cancel() drops cached samples and reports
+// synchronous=true rather than pretending to interrupt a running computation.
 //
 // Scores, digests and trajectory samples are computed only by the pure Go
 // kernel. Display-side conversions happen at the scene edge and never flow
@@ -34,7 +44,11 @@ import (
 	"sync"
 	"unsafe"
 
+	"foldfly/internal/desktop"
+	"foldfly/internal/game"
+	"foldfly/internal/i18n"
 	"foldfly/internal/platform/godot"
+	"foldfly/internal/strictjson"
 	"github.com/godot-go/godot-go/pkg/builtin"
 	"github.com/godot-go/godot-go/pkg/core"
 	"github.com/godot-go/godot-go/pkg/ffi"
@@ -55,17 +69,29 @@ type FoldFlyBridge struct {
 	meshVerts   int
 	sampleCount int
 
-	// schema 2 contract state (all populated by the pure Go kernel)
-	foldState      godot.FoldStateResult
-	foldMesh       godot.FoldMeshResult
-	meshVertsBuf   []byte
-	meshNormalsBuf []byte
-	meshIndicesBuf []byte
-	meshFaceIDsBuf []byte
-	meshSet        bool
-	samples        []godot.SampleFrame
-	fly            godot.FlyResult
-	resets         int64
+	// schema 3 contract state (all populated by the pure Go kernel)
+	foldState       godot.FoldStateResult
+	foldMesh        godot.FoldMeshResult
+	meshVertsBuf    []byte
+	meshNormalsBuf  []byte
+	meshIndicesBuf  []byte
+	meshFaceIDsBuf  []byte
+	meshSet         bool
+	meshToken       string
+	meshStateDigest string
+	meshEpoch       uint64
+
+	samples              []godot.SampleFrame
+	fly                  godot.FlyResult
+	samplesToken         string
+	flightGeometryDigest string
+	flightEpoch          uint64
+
+	resets int64
+
+	// desktop session controller (schema 3 native UI flow)
+	session         *desktop.Session
+	sessionFlightID string
 }
 
 // GetClassName/GetParentClassName are declared on the outer type: the
@@ -78,8 +104,9 @@ func (b *FoldFlyBridge) Self() *FoldFlyBridge       { return b }
 // --- JSON helpers ---------------------------------------------------------
 
 type errorPayload struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error"`
+	OK          bool   `json:"ok"`
+	Error       string `json:"error"`
+	Invalidated bool   `json:"invalidated,omitempty"`
 }
 
 func jsonString(v any) string {
@@ -97,15 +124,59 @@ func jsonError(err error) string {
 	return jsonString(errorPayload{OK: false, Error: err.Error()})
 }
 
+// jsonInvalidated reports a failed mutating call whose failure cleared every
+// cached mesh/flight buffer. The scene must treat all previous tokens as stale.
+func jsonInvalidated(err error) string {
+	if err == nil {
+		err = fmt.Errorf("unknown bridge error")
+	}
+	return jsonString(errorPayload{OK: false, Error: err.Error(), Invalidated: true})
+}
+
 // guard runs fn and converts any panic into a loud JSON error instead of
 // taking the Godot process down across the cgo boundary.
 func guard(fn func() string) (out string) {
 	defer func() {
 		if r := recover(); r != nil {
-			out = jsonError(fmt.Errorf("bridge panic: %v", r))
+			out = jsonInvalidated(fmt.Errorf("bridge panic: %v", r))
 		}
 	}()
 	return fn()
+}
+
+// --- cache identity helpers ----------------------------------------------
+
+func (b *FoldFlyBridge) clearMeshLocked() {
+	b.meshSet = false
+	b.meshVertsBuf = nil
+	b.meshNormalsBuf = nil
+	b.meshIndicesBuf = nil
+	b.meshFaceIDsBuf = nil
+	b.meshRev = ""
+	b.meshFaces = 0
+	b.meshVerts = 0
+	b.meshToken = ""
+	b.meshStateDigest = ""
+	b.meshEpoch++
+	b.foldMesh = godot.FoldMeshResult{}
+}
+
+func (b *FoldFlyBridge) clearSamplesLocked() {
+	b.samples = nil
+	b.sampleCount = 0
+	b.samplesToken = ""
+	b.flightGeometryDigest = ""
+	b.flightEpoch++
+	b.fly = godot.FlyResult{}
+	b.launch = godot.LaunchSnapshot{}
+}
+
+// invalidateAllLocked drops every cached result (used on failed mutating
+// calls and reset). Tokens minted before this point can never match again.
+func (b *FoldFlyBridge) invalidateAllLocked() {
+	b.clearMeshLocked()
+	b.clearSamplesLocked()
+	b.foldState = godot.FoldStateResult{}
 }
 
 // --- health / catalog -----------------------------------------------------
@@ -134,48 +205,85 @@ func (b *FoldFlyBridge) Catalog() string {
 	})
 }
 
+// I18nCatalog returns the embedded zh/en UI dictionary as JSON so the native
+// scene and the web app share the same copy keys.
+func (b *FoldFlyBridge) I18nCatalog(lang string) string {
+	return guard(func() string {
+		l := i18n.Language(lang)
+		switch l {
+		case i18n.ZH, i18n.EN:
+		default:
+			return jsonError(fmt.Errorf("不支持的语言: %q", lang))
+		}
+		return jsonString(struct {
+			OK         bool              `json:"ok"`
+			Language   string            `json:"language"`
+			Dictionary map[string]string `json:"dictionary"`
+		}{OK: true, Language: string(l), Dictionary: i18n.Dictionary(l)})
+	})
+}
+
 // --- fold state / mesh ----------------------------------------------------
 
 // FoldState resolves a fold program up to a step and returns its 2D layer
-// snapshot (for fold previews). It invalidates any cached mesh/samples.
+// snapshot (for fold previews). On success it clears cached mesh and samples;
+// on failure it invalidates every cached result.
 func (b *FoldFlyBridge) FoldState(requestJSON string) string {
 	return guard(func() string {
 		req, err := godot.DecodeFoldRequest(requestJSON)
 		if err != nil {
-			return jsonError(err)
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.mu.Unlock()
+			return jsonInvalidated(err)
 		}
 		res, err := godot.FoldStateFor(req)
 		if err != nil {
-			return jsonError(err)
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.mu.Unlock()
+			return jsonInvalidated(err)
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		b.foldState = res
 		b.clearMeshLocked()
 		b.clearSamplesLocked()
+		b.foldState = res
 		return jsonString(res)
 	})
 }
 
 // FoldMesh resolves a fold program and uploads its real 3D folded mesh. Empty,
-// degenerate or non-finite geometry is rejected with an error JSON.
+// degenerate or non-finite geometry is rejected with an error JSON. A fresh
+// token is minted for the upload; buffers can only be read with that token.
 func (b *FoldFlyBridge) FoldMesh(requestJSON string) string {
 	return guard(func() string {
 		req, err := godot.DecodeFoldRequest(requestJSON)
 		if err != nil {
-			return jsonError(err)
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.mu.Unlock()
+			return jsonInvalidated(err)
 		}
 		resolved, mesh, meta, err := godot.FoldMeshFor(req)
 		if err != nil {
-			return jsonError(err)
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.mu.Unlock()
+			return jsonInvalidated(err)
 		}
 		verts, normals, indices, faceIDs, err := godot.EncodeRenderMesh(mesh)
 		if err != nil {
-			return jsonError(err)
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.mu.Unlock()
+			return jsonInvalidated(err)
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		b.foldMesh = meta
+		b.clearMeshLocked()
+		b.clearSamplesLocked()
+		b.meshEpoch++
 		b.meshVertsBuf = verts
 		b.meshNormalsBuf = normals
 		b.meshIndicesBuf = indices
@@ -184,6 +292,10 @@ func (b *FoldFlyBridge) FoldMesh(requestJSON string) string {
 		b.meshRev = mesh.Rev
 		b.meshFaces = mesh.FaceCount
 		b.meshVerts = len(mesh.Vertices)
+		b.meshStateDigest = meta.StateDigest
+		b.meshToken = fmt.Sprintf("%s#m%d", mesh.Rev, b.meshEpoch)
+		meta.Token = b.meshToken
+		b.foldMesh = meta
 		b.foldState = godot.FoldStateResult{
 			OK: true, PlaneID: resolved.PlaneID, PlaneName: resolved.PlaneName, PaperID: resolved.PaperID,
 			Step: resolved.Step, TotalSteps: resolved.TotalSteps, HasMesh: true,
@@ -191,11 +303,22 @@ func (b *FoldFlyBridge) FoldMesh(requestJSON string) string {
 			StateStep: resolved.State.Step, Digest: meta.StateDigest,
 		}
 		// Keep the JSON response small: the polygon preview comes from
-		// fold_state; the mesh buffers come from mesh_*().
+		// fold_state; the mesh buffers come from mesh_*() with the token.
 		out := meta
 		out.LayersPolygon = nil
 		return jsonString(out)
 	})
+}
+
+func trimSpace(s string) string {
+	start, end := 0, len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\n' || s[start] == '\r' || s[start] == '\t') {
+		start++
+	}
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\n' || s[end-1] == '\r' || s[end-1] == '\t') {
+		end--
+	}
+	return s[start:end]
 }
 
 func cloneBytes(in []byte) []byte {
@@ -207,35 +330,44 @@ func cloneBytes(in []byte) []byte {
 	return out
 }
 
-// MeshVertices returns the exact f64 xyz vertex buffer built by fold_mesh.
-func (b *FoldFlyBridge) MeshVertices() []byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return cloneBytes(b.meshVertsBuf)
+func (b *FoldFlyBridge) meshBufferLocked(token string, pick func() []byte) []byte {
+	if !b.meshSet || token == "" || token != b.meshToken {
+		return []byte{}
+	}
+	return cloneBytes(pick())
 }
 
-// MeshNormals returns the exact f64 xyz unit-normal buffer.
-func (b *FoldFlyBridge) MeshNormals() []byte {
+// MeshVertices returns the exact f64 xyz vertex buffer for token (empty on a
+// stale or missing token).
+func (b *FoldFlyBridge) MeshVertices(revision string) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return cloneBytes(b.meshNormalsBuf)
+	return b.meshBufferLocked(revision, func() []byte { return b.meshVertsBuf })
 }
 
-// MeshIndices returns the int32 triangle index buffer.
-func (b *FoldFlyBridge) MeshIndices() []byte {
+// MeshNormals returns the exact f64 xyz unit-normal buffer for token.
+func (b *FoldFlyBridge) MeshNormals(revision string) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return cloneBytes(b.meshIndicesBuf)
+	return b.meshBufferLocked(revision, func() []byte { return b.meshNormalsBuf })
 }
 
-// MeshFaceIDs returns the int32 per-vertex kernel face IDs.
-func (b *FoldFlyBridge) MeshFaceIDs() []byte {
+// MeshIndices returns the int32 triangle index buffer for token.
+func (b *FoldFlyBridge) MeshIndices(revision string) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return cloneBytes(b.meshFaceIDsBuf)
+	return b.meshBufferLocked(revision, func() []byte { return b.meshIndicesBuf })
 }
 
-// MeshMeta returns the metadata JSON of the last uploaded mesh.
+// MeshFaceIDs returns the int32 per-vertex kernel face IDs for token.
+func (b *FoldFlyBridge) MeshFaceIDs(revision string) []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.meshBufferLocked(revision, func() []byte { return b.meshFaceIDsBuf })
+}
+
+// MeshMeta returns the metadata JSON of the last uploaded mesh, including the
+// revision token every buffer read must echo back.
 func (b *FoldFlyBridge) MeshMeta() string {
 	return guard(func() string {
 		b.mu.Lock()
@@ -250,36 +382,44 @@ func (b *FoldFlyBridge) MeshMeta() string {
 // --- authoritative flight -------------------------------------------------
 
 // Fly runs the authoritative Go flight pipeline and stores the resulting
-// samples for chunked display reads. It returns the summary/digest JSON.
+// samples under a fresh flight token. On success, a cached mesh belonging to
+// different geometry is dropped; on failure every cached result is invalidated.
 func (b *FoldFlyBridge) Fly(requestJSON string) string {
 	return guard(func() string {
 		req, err := godot.DecodeFlyRequest(requestJSON)
 		if err != nil {
-			b.clearAfterFailedFly()
-			return jsonError(err)
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.mu.Unlock()
+			return jsonInvalidated(err)
 		}
 		res, samples, err := godot.RunFly(req)
 		if err != nil {
-			b.clearAfterFailedFly()
-			return jsonError(err)
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.mu.Unlock()
+			return jsonInvalidated(err)
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		// A mesh from a different folded geometry must not be presented next
+		// to this flight; an identical geometry keeps its mesh token.
+		if b.meshSet && b.meshStateDigest != res.GeometryDigest {
+			b.clearMeshLocked()
+		}
+		b.clearSamplesLocked()
+		b.flightEpoch++
 		b.samples = samples
 		b.fly = res
 		b.sampleCount = len(samples)
 		b.launch = res.Launch
+		b.flightGeometryDigest = res.GeometryDigest
+		b.samplesToken = fmt.Sprintf("%s#f%d", res.RequestDigest, b.flightEpoch)
 		return jsonString(res)
 	})
 }
 
-func (b *FoldFlyBridge) clearAfterFailedFly() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.clearSamplesLocked()
-}
-
-// SamplesMeta returns the metadata of the last flight's sample buffer.
+// SamplesMeta returns the metadata and token of the last flight's sample buffer.
 func (b *FoldFlyBridge) SamplesMeta() string {
 	return guard(func() string {
 		b.mu.Lock()
@@ -288,27 +428,35 @@ func (b *FoldFlyBridge) SamplesMeta() string {
 			return jsonError(fmt.Errorf("尚无飞行结果"))
 		}
 		return jsonString(struct {
-			OK            bool   `json:"ok"`
-			Count         int    `json:"count"`
-			RowWidth      int    `json:"rowWidth"`
-			Fields        string `json:"fields"`
-			BridgeVersion string `json:"bridgeVersion"`
-			RequestDigest string `json:"requestDigest"`
-			SampleCount   int    `json:"sampleCount"`
+			OK             bool   `json:"ok"`
+			Count          int    `json:"count"`
+			RowWidth       int    `json:"rowWidth"`
+			Fields         string `json:"fields"`
+			BridgeVersion  string `json:"bridgeVersion"`
+			RequestDigest  string `json:"requestDigest"`
+			GeometryDigest string `json:"geometryDigest"`
+			Revision       string `json:"revision"`
+			SampleCount    int    `json:"sampleCount"`
+			MeshRevision   string `json:"meshRevision"`
 		}{
 			OK: true, Count: len(b.samples), RowWidth: godot.SampleRowWidth,
 			Fields: godot.SampleFieldSpec, BridgeVersion: godot.BridgeVersion,
-			RequestDigest: b.fly.RequestDigest, SampleCount: len(b.samples),
+			RequestDigest: b.fly.RequestDigest, GeometryDigest: b.flightGeometryDigest,
+			Revision: b.samplesToken, SampleCount: len(b.samples),
+			MeshRevision: b.meshToken,
 		})
 	})
 }
 
 // SamplesChunk returns samples[offset:offset+count] as exact f64 little-endian
-// bytes (SampleRowWidth values per frame). Out-of-range requests return an
-// empty PackedByteArray; callers validate against samples_meta().count.
-func (b *FoldFlyBridge) SamplesChunk(offset, count int64) []byte {
+// bytes (SampleRowWidth values per frame) for the current flight token. A
+// stale/missing token or out-of-range request returns an empty PackedByteArray.
+func (b *FoldFlyBridge) SamplesChunk(offset, count int64, revision string) []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if revision == "" || revision != b.samplesToken {
+		return []byte{}
+	}
 	if offset < 0 || count < 0 || offset > int64(len(b.samples)) || count > int64(len(b.samples))-offset {
 		return []byte{}
 	}
@@ -319,16 +467,12 @@ func (b *FoldFlyBridge) SamplesChunk(offset, count int64) []byte {
 	return out
 }
 
-// Reset clears all cached fold/flight state. Safe to call repeatedly and
-// between throws; the kernel itself is stateless.
+// Reset clears all cached fold/flight state and mints invalidating epochs.
+// Safe to call repeatedly and between throws; the kernel itself is stateless.
 func (b *FoldFlyBridge) Reset() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.clearMeshLocked()
-	b.clearSamplesLocked()
-	b.launch = godot.LaunchSnapshot{}
-	b.foldState = godot.FoldStateResult{}
-	b.fly = godot.FlyResult{}
+	b.invalidateAllLocked()
 	b.resets++
 	return jsonString(struct {
 		OK      bool  `json:"ok"`
@@ -339,33 +483,146 @@ func (b *FoldFlyBridge) Reset() string {
 }
 
 // Cancel aborts any pending presentation work. Kernel calls are synchronous,
-// so nothing is in flight; cached samples are dropped so a stale trajectory
-// can never be played after cancellation.
+// so nothing is in flight; cached samples are dropped and the response says
+// so explicitly instead of claiming to interrupt Go computation.
 func (b *FoldFlyBridge) Cancel() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.clearSamplesLocked()
 	return jsonString(struct {
-		OK       bool `json:"ok"`
-		Canceled bool `json:"cancelled"`
-		InFlight bool `json:"inFlight"`
-	}{OK: true, Canceled: true, InFlight: false})
+		OK                 bool `json:"ok"`
+		Canceled           bool `json:"cancelled"`
+		Synchronous        bool `json:"synchronous"`
+		InFlight           bool `json:"inFlight"`
+		SamplesInvalidated bool `json:"samplesInvalidated"`
+		MeshKept           bool `json:"meshKept"`
+	}{OK: true, Canceled: true, Synchronous: true, InFlight: false, SamplesInvalidated: true, MeshKept: b.meshSet})
 }
 
-func (b *FoldFlyBridge) clearMeshLocked() {
-	b.meshSet = false
-	b.meshVertsBuf = nil
-	b.meshNormalsBuf = nil
-	b.meshIndicesBuf = nil
-	b.meshFaceIDsBuf = nil
-	b.meshRev = ""
-	b.meshFaces = 0
-	b.meshVerts = 0
+// --- desktop session controller (native playable flow) --------------------
+
+type sessionEnvelope struct {
+	OK              bool              `json:"ok"`
+	State           desktop.StateView `json:"state"`
+	SaveDirty       bool              `json:"saveDirty"`
+	FlightID        string            `json:"flightId"`
+	SamplesRevision string            `json:"samplesRevision"`
+	SampleCount     int               `json:"sampleCount"`
+	GeometryDigest  string            `json:"samplesGeometryDigest,omitempty"`
+	Invalidated     bool              `json:"invalidated,omitempty"`
 }
 
-func (b *FoldFlyBridge) clearSamplesLocked() {
-	b.samples = nil
-	b.sampleCount = 0
+// SessionNew creates the native desktop session over a persisted key/value
+// snapshot (JSON object of string→string; empty means fresh storage). Any
+// previous bridge cache and session are dropped.
+func (b *FoldFlyBridge) SessionNew(storageJSON string) string {
+	return guard(func() string {
+		entries := map[string]string{}
+		if trimmed := trimSpace(storageJSON); trimmed != "" && trimmed != "{}" {
+			if len(trimmed) > 8<<20 {
+				return jsonInvalidated(fmt.Errorf("存档快照过大（%d 字节）", len(trimmed)))
+			}
+			if err := strictjson.Decode(trimmed, &entries); err != nil {
+				return jsonInvalidated(fmt.Errorf("存档快照 JSON 无效: %w", err))
+			}
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.invalidateAllLocked()
+		b.session = desktop.NewSession(game.NewMemStorageFrom(entries))
+		b.sessionFlightID = ""
+		return jsonString(sessionEnvelope{OK: true, State: b.session.View()})
+	})
+}
+
+// SessionAction applies one strict JSON scene action to the desktop session,
+// updates the bridge's sample/mesh caches to the new active flight identity
+// and returns the new state. A failed action invalidates cached buffers so a
+// stale trajectory/mesh can never be shown as the result of a failed step.
+func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
+	return guard(func() string {
+		var act desktop.Action
+		if err := strictjson.Decode(actionJSON, &act); err != nil {
+			b.mu.Lock()
+			b.invalidateAllLocked()
+			b.sessionFlightID = ""
+			b.mu.Unlock()
+			return jsonInvalidated(fmt.Errorf("界面动作 JSON 无效: %w", err))
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.session == nil {
+			return jsonInvalidated(fmt.Errorf("尚未创建桌面会话"))
+		}
+		out, err := b.session.Act(act)
+		if err != nil {
+			b.invalidateAllLocked()
+			b.sessionFlightID = ""
+			return jsonInvalidated(err)
+		}
+		if out.Flight != nil {
+			fv := out.Flight.View
+			samples := godot.SamplesFrom(out.Flight.Samples)
+			// A mesh from a different folded geometry must not survive next to
+			// this flight; the same geometry keeps its mesh token.
+			if b.meshSet && b.meshStateDigest != out.Flight.GeometryDigest {
+				b.clearMeshLocked()
+			}
+			b.clearSamplesLocked()
+			b.flightEpoch++
+			b.samples = samples
+			b.sampleCount = len(samples)
+			b.flightGeometryDigest = out.Flight.GeometryDigest
+			b.samplesToken = fmt.Sprintf("%s#s%d", out.Flight.ID, b.flightEpoch)
+			b.sessionFlightID = out.Flight.ID
+			b.launch = godot.LaunchSnapshot{
+				AngleDeg: fv.Angle, SpeedMps: fv.Speed, WindMps: fv.Wind, CrossMps: fv.Crosswind,
+				ModelID: "legacy-empirical-v7", Digest: out.Flight.RequestDigest,
+			}
+			b.fly = godot.FlyResult{
+				OK: true, BridgeVersion: godot.BridgeVersion, Model: "legacy-empirical-v7",
+				FlightModelVer: 7, FoldEngineVersion: 6,
+				PlaneID: fv.PlaneID, PlaneName: fv.PlaneName, PaperID: fv.PaperID,
+				GSM: fv.GSM, Grade: fv.Grade, Step: out.State.Step, TotalSteps: out.State.TotalSteps,
+				Distance: fv.Distance, Duration: fv.Duration, Height: fv.Height, Drift: fv.Drift, Landed: fv.Landed,
+				SampleCount: len(samples), SampleRowWidth: godot.SampleRowWidth,
+				RequestDigest: out.Flight.RequestDigest, GeometryDigest: out.Flight.GeometryDigest,
+				Aero: fv.Aero,
+			}
+		} else if out.ActiveFlightID == "" {
+			if b.sessionFlightID != "" || b.samplesToken != "" {
+				b.clearSamplesLocked()
+			}
+			b.sessionFlightID = ""
+		} else if out.ActiveFlightID != b.sessionFlightID {
+			// Identity mismatch (should not happen): never expose mismatched bytes.
+			b.clearSamplesLocked()
+			b.sessionFlightID = ""
+		}
+		env := sessionEnvelope{
+			OK: true, State: out.State, SaveDirty: out.Dirty,
+			FlightID: out.ActiveFlightID, SamplesRevision: b.samplesToken,
+			SampleCount: len(b.samples), GeometryDigest: b.flightGeometryDigest,
+		}
+		return jsonString(env)
+	})
+}
+
+// SessionStorage returns the session's current storage key/value snapshot as
+// JSON so the platform adapter can persist it atomically (only call when an
+// action reported saveDirty=true).
+func (b *FoldFlyBridge) SessionStorage() string {
+	return guard(func() string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.session == nil {
+			return jsonError(fmt.Errorf("尚未创建桌面会话"))
+		}
+		return jsonString(struct {
+			OK      bool              `json:"ok"`
+			Entries map[string]string `json:"entries"`
+		}{OK: true, Entries: b.session.StorageSnapshot()})
+	})
 }
 
 // RuntimeStats reports Go runtime memory after a forced GC so lifecycle
@@ -460,7 +717,7 @@ func (b *FoldFlyBridge) GetMeshSummary() builtin.PackedFloat64Array {
 	return out
 }
 
-// SetMeshRevision returns the revision string of the last uploaded mesh.
+// GetMeshRevision returns the content revision string of the last uploaded mesh.
 func (b *FoldFlyBridge) GetMeshRevision() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -496,23 +753,28 @@ func registerBridgeTypes() {
 		core.ClassDBBindMethod(t, "Ping", "ping", nil, nil)
 		core.ClassDBBindMethod(t, "BridgeInfo", "bridge_info", nil, nil)
 		core.ClassDBBindMethod(t, "Catalog", "catalog", nil, nil)
+		core.ClassDBBindMethod(t, "I18nCatalog", "i18n_catalog", []string{"lang"}, nil)
 		// fold + mesh
 		core.ClassDBBindMethod(t, "FoldState", "fold_state", []string{"request_json"}, nil)
 		core.ClassDBBindMethod(t, "FoldMesh", "fold_mesh", []string{"request_json"}, nil)
-		core.ClassDBBindMethod(t, "MeshVertices", "mesh_vertices", nil, nil)
-		core.ClassDBBindMethod(t, "MeshNormals", "mesh_normals", nil, nil)
-		core.ClassDBBindMethod(t, "MeshIndices", "mesh_indices", nil, nil)
-		core.ClassDBBindMethod(t, "MeshFaceIDs", "mesh_face_ids", nil, nil)
+		core.ClassDBBindMethod(t, "MeshVertices", "mesh_vertices", []string{"revision"}, nil)
+		core.ClassDBBindMethod(t, "MeshNormals", "mesh_normals", []string{"revision"}, nil)
+		core.ClassDBBindMethod(t, "MeshIndices", "mesh_indices", []string{"revision"}, nil)
+		core.ClassDBBindMethod(t, "MeshFaceIDs", "mesh_face_ids", []string{"revision"}, nil)
 		core.ClassDBBindMethod(t, "MeshMeta", "mesh_meta", nil, nil)
 		core.ClassDBBindMethod(t, "GetMeshRevision", "get_mesh_revision", nil, nil)
 		// flight + samples
 		core.ClassDBBindMethod(t, "Fly", "fly", []string{"request_json"}, nil)
 		core.ClassDBBindMethod(t, "SamplesMeta", "samples_meta", nil, nil)
-		core.ClassDBBindMethod(t, "SamplesChunk", "samples_chunk", []string{"offset", "count"}, nil)
+		core.ClassDBBindMethod(t, "SamplesChunk", "samples_chunk", []string{"offset", "count", "revision"}, nil)
 		// lifecycle
 		core.ClassDBBindMethod(t, "Reset", "reset", nil, nil)
 		core.ClassDBBindMethod(t, "Cancel", "cancel", nil, nil)
 		core.ClassDBBindMethod(t, "RuntimeStats", "runtime_stats", nil, nil)
+		// desktop session controller
+		core.ClassDBBindMethod(t, "SessionNew", "session_new", []string{"storage_json"}, nil)
+		core.ClassDBBindMethod(t, "SessionAction", "session_action", []string{"action_json"}, nil)
+		core.ClassDBBindMethod(t, "SessionStorage", "session_storage", nil, nil)
 		// legacy W1 probe / Windows shell
 		core.ClassDBBindMethod(t, "SetLaunch", "set_launch", []string{"angle_deg", "speed_mps", "wind_mps", "cross_mps", "trim0", "trim1", "trim2", "trim3", "model_id", "digest"}, nil)
 		core.ClassDBBindMethod(t, "GetLaunch", "get_launch", nil, nil)

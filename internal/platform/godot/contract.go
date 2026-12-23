@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 
 	"foldfly/internal/aero"
 	"foldfly/internal/flight"
@@ -15,6 +16,7 @@ import (
 	"foldfly/internal/model"
 	"foldfly/internal/paper"
 	"foldfly/internal/paperdata"
+	"foldfly/internal/strictjson"
 )
 
 // Bridge contract version reported by the native adapters. The Godot scene
@@ -22,7 +24,7 @@ import (
 // of silently degrading.
 const (
 	BridgeVersion   = "foldfly-bridge/v7"
-	ContractSchema  = 2
+	ContractSchema  = 3
 	SampleRowWidth  = 14
 	SampleFieldSpec = "t,px,py,pz,pitch,psi,phi,vx,vy,vz,alpha,beta,cl,cd"
 )
@@ -106,6 +108,7 @@ type RenderMesh struct {
 type FoldMeshResult struct {
 	OK            bool           `json:"ok"`
 	Rev           string         `json:"rev"`
+	Token         string         `json:"token,omitempty"`
 	Group         string         `json:"group"`
 	PlaneID       string         `json:"planeId"`
 	PaperID       string         `json:"paperId"`
@@ -162,6 +165,7 @@ type FlyResult struct {
 	SampleCount       int              `json:"sampleCount"`
 	SampleRowWidth    int              `json:"sampleRowWidth"`
 	RequestDigest     string           `json:"requestDigest"`
+	GeometryDigest    string           `json:"geometryDigest"`
 	Aero              model.Aero       `json:"aero"`
 	Launch            LaunchSnapshot   `json:"launch"`
 	Trim              paper.TrimConfig `json:"trim"`
@@ -260,7 +264,7 @@ func BuildCatalog() (Catalog, error) {
 			MinAngle: MinAngle, MaxAngle: MaxAngle,
 			MinSpeed: MinSpeed, MaxSpeed: MaxSpeed,
 			MaxWind: MaxWind, MaxCrosswind: MaxCrosswind,
-			MinGSM: 30, MaxGSM: 200,
+			MinGSM: 70, MaxGSM: 100,
 		},
 	}
 	for _, info := range index.Planes {
@@ -322,6 +326,9 @@ func ResolveFold(req FoldRequest) (ResolvedFold, error) {
 	}
 	if len(steps) != info.StepCount {
 		return ResolvedFold{}, fmt.Errorf("%s 折序步数 %d 与索引 %d 不一致", req.PlaneID, len(steps), info.StepCount)
+	}
+	if err := validateAdjustments(req.PlaneID, req.Adjustments); err != nil {
+		return ResolvedFold{}, err
 	}
 	if len(req.Adjustments) > 0 {
 		adj := make(fold.Adjustments, len(req.Adjustments))
@@ -598,7 +605,16 @@ func ValidateFlyRequest(req FlyRequest) error {
 	if !paper.IsGradeID(paper.GradeID(grade)) {
 		return fmt.Errorf("未知纸张材质: %q", grade)
 	}
+	if !game.ValidGSM(req.GSM) {
+		return fmt.Errorf("纸张克重仅支持 70/80/100 gsm: %v", req.GSM)
+	}
 	if _, err := paper.NewMaterialProfile(paper.GradeID(grade), req.GSM); err != nil {
+		return err
+	}
+	if _, err := fold.LoadPlaneIndex(); err != nil {
+		return err
+	}
+	if err := validateAdjustments(req.PlaneID, req.Adjustments); err != nil {
 		return err
 	}
 	for name, v := range map[string]float64{
@@ -706,6 +722,7 @@ func RunFly(req FlyRequest) (FlyResult, []SampleFrame, error) {
 		SampleCount:       len(samples),
 		SampleRowWidth:    SampleRowWidth,
 		RequestDigest:     digest,
+		GeometryDigest:    StateDigest(resolved.State),
 		Aero:              prepared.Aero,
 		Launch: LaunchSnapshot{
 			AngleDeg: req.Angle, SpeedMps: req.Speed, WindMps: req.Wind, CrossMps: req.Crosswind,
@@ -742,21 +759,71 @@ func BuildInfo() BridgeInfo {
 	}
 }
 
-// DecodeFoldRequest parses a JSON FoldRequest and rejects unknown/trailing
-// garbage so a malformed scene call fails loudly.
+// DecodeFoldRequest parses a JSON FoldRequest with the strict bridge contract
+// (internal/strictjson): exactly one JSON object, unknown fields rejected,
+// null rejected (omit optional fields), duplicate keys rejected, trailing
+// content rejected. Malformed scene calls fail loudly instead of silently
+// falling back to defaults.
 func DecodeFoldRequest(raw string) (FoldRequest, error) {
 	var req FoldRequest
-	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+	if err := strictjson.Decode(raw, &req); err != nil {
 		return FoldRequest{}, fmt.Errorf("折序请求 JSON 无效: %w", err)
 	}
 	return req, nil
 }
 
-// DecodeFlyRequest parses a JSON FlyRequest.
+// DecodeFlyRequest parses a JSON FlyRequest under the same strict contract as
+// DecodeFoldRequest.
 func DecodeFlyRequest(raw string) (FlyRequest, error) {
 	var req FlyRequest
-	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+	if err := strictjson.Decode(raw, &req); err != nil {
 		return FlyRequest{}, fmt.Errorf("飞行请求 JSON 无效: %w", err)
 	}
 	return req, nil
+}
+
+var adjustmentKeyRe = regexp.MustCompile(`^([0-9]+):([0-9]+)$`)
+
+// validateAdjustments enforces the crease-adjustment contract instead of
+// letting fold.AdjustProgram silently drop malformed entries: keys must name
+// an existing step/sub-operation in the plane program, offsets must be finite
+// and within fold.MaxCreaseOffset.
+func validateAdjustments(planeID string, adj map[string]OffsetInput) error {
+	if len(adj) == 0 {
+		return nil
+	}
+	steps, err := fold.LoadPlaneSteps(planeID)
+	if err != nil {
+		return err
+	}
+	for key, o := range adj {
+		m := adjustmentKeyRe.FindStringSubmatch(key)
+		if m == nil {
+			return fmt.Errorf("折痕偏移键 %q 必须形如 step:subOp", key)
+		}
+		stepIdx, subOp := 0, 0
+		if _, err := fmt.Sscanf(key, "%d:%d", &stepIdx, &subOp); err != nil {
+			return fmt.Errorf("折痕偏移键 %q 无效", key)
+		}
+		if stepIdx < 0 || stepIdx >= len(steps) {
+			return fmt.Errorf("折痕偏移 %q 步数越界（0–%d）", key, len(steps)-1)
+		}
+		st := steps[stepIdx]
+		opCount := 1
+		if !st.Unfold && len(st.Operations) > 0 {
+			opCount = len(st.Operations)
+		}
+		if subOp < 0 || subOp >= opCount {
+			return fmt.Errorf("折痕偏移 %q 子操作越界（0–%d）", key, opCount-1)
+		}
+		for _, v := range []float64{o.AX, o.AY, o.BX, o.BY} {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return fmt.Errorf("折痕偏移 %q 含非有限值", key)
+			}
+			if math.Abs(v) > fold.MaxCreaseOffset+1e-12 {
+				return fmt.Errorf("折痕偏移 %q 超出 ±%g 上限", key, fold.MaxCreaseOffset)
+			}
+		}
+	}
+	return nil
 }

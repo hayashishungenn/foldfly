@@ -391,3 +391,105 @@ func TestContractStressRepeatedRuns(t *testing.T) {
 		t.Fatalf("post-stress run drifted: %v", err)
 	}
 }
+
+func TestStrictJSONContractRejectsMalformedPayloads(t *testing.T) {
+	goodFold := `{"planeId":"dart","paperId":"a4"}`
+	if _, err := DecodeFoldRequest(goodFold); err != nil {
+		t.Fatalf("valid fold request rejected: %v", err)
+	}
+	if _, err := DecodeFlyRequest(`{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15}`); err != nil {
+		t.Fatalf("valid fly request rejected: %v", err)
+	}
+	badFolds := []struct {
+		raw, why string
+	}{
+		{``, "empty"},
+		{`   `, "blank"},
+		{`null`, "null object"},
+		{`[]`, "array"},
+		{`"dart"`, "scalar"},
+		{`{"planeId":"dart","paperId":"a4"} trailing`, "trailing garbage"},
+		{`{"planeId":"dart","paperId":"a4"}{"planeId":"dart"}`, "second object"},
+		{`{"planeId":"dart","paperId":"a4","unknown":1}`, "unknown field"},
+		{`{"planeId":"dart","paperId":"a4","upToStep":null}`, "null optional field"},
+		{`{"planeId":null,"paperId":"a4"}`, "null required field"},
+		{`{"planeId":"dart","paperId":"a4","adjustments":null}`, "null adjustments"},
+		{`{"planeId":"dart","paperId":"a4","planeId":"suzanne"}`, "duplicate top-level key"},
+		{`{"planeId":"dart","paperId":"a4","adjustments":{"2:0":{"ax":0.01,"ax":0.02}}}`, "duplicate nested key"},
+		{`{"planeId":"dart","paperId":"a4","upToStep":", "}`, "invalid"},
+		{`{"planeId":123,"paperId":"a4"}`, "wrong type"},
+		{`{"planeId":"dart","paperId":"a4","upToStep":2.5}`, "non-integer step"},
+		{`{"planeId":"dart","paperId":"a4","adjustments":{"bad":{"ax":0.01}}}`, "bad adjustment key"},
+		{`{"planeId":"dart","paperId":"a4","adjustments":{"9:0":{"ax":0.01}}}`, "adjustment step out of range"},
+		{`{"planeId":"dart","paperId":"a4","adjustments":{"2:5":{"ax":0.01}}}`, "adjustment subOp out of range"},
+		{`{"planeId":"dart","paperId":"a4","adjustments":{"2:0":{"ax":0.5}}}`, "adjustment over limit"},
+		{`{"planeId":"dart","paperId":"a4","adjustments":{"2:0":{"alpha":0.01}}}`, "unknown adjustment field"},
+	}
+	for _, c := range badFolds {
+		req, err := DecodeFoldRequest(c.raw)
+		if err == nil {
+			_, err = ResolveFold(req)
+		}
+		if err == nil {
+			t.Errorf("fold request accepted %s: %s", c.why, c.raw)
+		}
+	}
+	badFlies := []struct {
+		raw, why string
+	}{
+		{`null`, "null"},
+		{`{"planeId":"dart","paperId":"a4","gsm":80,"angle":20,"speed":15,"extra":true}`, "unknown field"},
+		{`{"planeId":"dart","paperId":"a4","gsm":80,"angle":20,"speed":15,"trim":{"dihedralLeft":5,"bogus":1}}`, "unknown trim field"},
+		{`{"planeId":"dart","paperId":"a4","gsm":80,"angle":20,"speed":15,"trim":null}`, "null trim"},
+		{`{"planeId":"dart","paperId":"a4","gsm":80,"angle":20,"speed":15,"wind":null}`, "null wind"},
+		{`{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","grade":"laser","angle":20,"speed":15}`, "duplicate grade"},
+		{`{"planeId":"dart","paperId":"a4","gsm":80,"angle":20,"speed":15,}`, "trailing comma"},
+		{`{"planeId":"dart","paperId":"a4","gsm":80,"angle":20,"speed":15} {}`, "second object"},
+	}
+	for _, c := range badFlies {
+		if _, err := DecodeFlyRequest(c.raw); err == nil {
+			t.Errorf("fly decode accepted %s: %s", c.why, c.raw)
+		}
+	}
+	// Valid adjustments still decode and apply.
+	req, err := DecodeFoldRequest(`{"planeId":"dart","paperId":"a4","adjustments":{"2:0":{"ax":0.008,"ay":0,"bx":0.008,"by":0}}}`)
+	if err != nil {
+		t.Fatalf("valid adjustment rejected: %v", err)
+	}
+	if _, _, _, err := FoldMeshFor(req); err != nil {
+		t.Fatalf("valid adjustment mesh failed: %v", err)
+	}
+}
+
+func TestFlyGSMContractMatchesGameplayWeights(t *testing.T) {
+	base := FlyRequest{PlaneID: "dart", PaperID: "a4", GSM: 80, Grade: "copy", Angle: 20, Speed: 15}
+	for _, gsm := range []float64{70, 80, 100} {
+		r := base
+		r.GSM = gsm
+		if _, _, err := RunFly(r); err != nil {
+			t.Errorf("gsm %v rejected: %v", gsm, err)
+		}
+	}
+	for _, gsm := range []float64{0, -1, 60, 75, 90, 120, math.NaN(), math.Inf(1)} {
+		r := base
+		r.GSM = gsm
+		if _, _, err := RunFly(r); err == nil {
+			t.Errorf("gsm %v accepted; gameplay contract allows 70/80/100 only", gsm)
+		}
+	}
+	// FlyResult carries the geometry digest the bridge uses to bind mesh ↔ flight.
+	res, _, err := RunFly(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := ResolveFold(FoldRequest{PlaneID: "dart", PaperID: "a4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.GeometryDigest == "" || res.GeometryDigest != StateDigest(resolved.State) {
+		t.Fatalf("geometry digest mismatch: %q vs %q", res.GeometryDigest, StateDigest(resolved.State))
+	}
+	if info := BuildInfo(); info.ContractSchema != 3 || info.BridgeVersion != BridgeVersion {
+		t.Fatalf("bridge info schema wrong: %+v", info)
+	}
+}

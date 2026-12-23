@@ -1,176 +1,1509 @@
 extends Node3D
-## FoldFly desktop entry scene.
-## W1: bridge probe. W2: procedural flight fields — an outdoor range
-## (grass, runway strip, target line, lake, windsock) and an indoor
-## endurance hall (explicit environment preset in the kernel, mirrored
-## here visually). Physics stays in Go; this scene only presents.
-## Set FOLDFLY_BRIDGE_PROBE=1 to run the W1 engine round-trip check.
+## 一纸冲天 FoldFly — native macOS desktop entry (Godot 4.8 scene layer).
+##
+## The scene owns only presentation and input. Every fold layer, folded 3D
+## mesh, flight trajectory, score, digest and persistence rule comes from the
+## Go kernel through the FoldFlyBridge GDExtension (schema 3). Screen flow:
+##   home (hangar) -> paper & material -> fold steps (2D layers) ->
+##   complete real mesh -> launch params -> flight playback -> result -> history
+## Playback interpolates authoritative samples for display only; pausing or
+## frame rate cannot alter scores. Persistence goes through SaveStore (atomic
+## write, backup recovery, cross-process lock) using the Go session's storage
+## snapshot (user:// by default, FOLDFLY_SAVE_DIR for isolated tests).
 
-var _bridge_ready := false
-var _field := "outdoor"
+const Tokens = preload("res://scripts/theme_tokens.gd")
+const SaveStore = preload("res://scripts/save_store.gd")
+const PaperCanvas = preload("res://scripts/paper_canvas.gd")
+const FlightView3D = preload("res://scripts/flight_view_3d.gd")
+
+const BRIDGE_VERSION := "foldfly-bridge/v7"
+const PLAY_SPEEDS := [1.0, 2.0, 4.0]
+const AUTO_STEP_SECONDS := 0.65
+
+# Plane gallery copy (history/story from docs/REFERENCES.md; UI text only).
+const PLANE_NOTES := {
+	"dart": {"tag": "入门折序 · 6 步", "story": "最经典的尖头纸飞机：六步折出细长机头，投掷角度与力度直接决定滑翔距离。"},
+	"suzanne": {"tag": "距离里程碑 69.14 m · 2012", "story": "John Collins 设计，Joe Ayoob 于 2012 年掷出 69.14 m；宽翼滑翔，100 gsm A4 更合适。"},
+	"mach5": {"tag": "距离里程碑 88.31 m · 2022", "story": "Boeing 工程师团队耗时约 500 小时设计，灵感来自 NASA X-43A；A4 100 gsm、约 40° 大力投掷。"},
+	"skyking": {"tag": "滞空里程碑 27.9 s · 2009", "story": "户田拓夫 Sky King：折法极简、极吃投掷技巧，80 gsm 轻抛爬升借上升气流。"},
+	"nakamura": {"tag": "锁机头 · 8 步", "story": "Nakamura Lock：机头锁定结构增加前缘配重与整体刚性，折序紧凑。"},
+	"zerofighter": {"tag": "滞空里程碑 29.2 s · 2010", "story": "户田拓夫 2010 年以 Zero Fighter 创造 29.2 s 滞空纪录（本作为工程近似折序）。"},
+	"blackburn": {"tag": "滑翔机 · 8 步", "story": "Ken Blackburn 风格滑翔机：宽弦机身与平直机翼，追求稳定低速滑翔。"},
+}
+
+var bridge: Object
+var store: RefCounted
+var catalog := {}
+var i18n := {}
+var state := {}
+var _session_meta := {}
+var _planes_by_id := {}
+var _papers_by_id := {}
+var _grades_by_id := {}
+
+var _root: Control
+var _panels := {}
+var _current_screen := ""
+var _error := ""
+var _status_text := ""
+var _status_tone := "info"
+
+# geometry sync caches
+var _fold_layers_report := {}
+var _launch_mesh_key := ""
+var _fold_mesh_key := ""
+var _launch_mesh_payload := {}
+
+# playback
+var _play_rows := PackedFloat64Array()
+var _play_revision := ""
+var _play_duration := 0.0
+var _play_time := 0.0
+var _playing := false
+var _play_speed := 1.0
+var _play_active := false
+var _settling := false
+var _updating_slider := false
+var _flight_title := ""
+
+# auto fold
+var _auto_running := false
+var _auto_timer: Timer
+
+# history clear confirmation + lock state
+var _clear_history_armed := false
+var _read_only := false
+var _save_failed := false
+var _lock_warning := ""
+var _save_count := 0
+
+# named node references
+var _notice_label: Label
+var _screen_tag: Label
+var _home_button: Button
+var _history_button: Button
+var _fold_canvas
+var _fold_mesh_view
+var _launch_view
+var _flight_view
+var _fold_title: Label
+var _fold_desc: Label
+var _fold_progress: Label
+var _fold_prev: Button
+var _fold_next: Button
+var _fold_auto: Button
+var _fold_reset: Button
+var _to_launch: Button
+var _back_to_paper: Button
+var _draft_banner: PanelContainer
+var _draft_label: Label
+var _draft_resume: Button
+var _draft_discard: Button
+var _plane_grid: GridContainer
+var _paper_buttons := {}
+var _weight_buttons := {}
+var _grade_buttons := {}
+var _paper_title: Label
+var _weight_hint: Label
+var _grade_hint: Label
+var _material_label: Label
+var _sheet_summary: Label
+var _begin_fold: Button
+var _back_from_paper: Button
+var _launch_title: Label
+var _launch_meta: Label
+var _back_to_fold: Button
+var _sliders := {}
+var _slider_values := {}
+var _throw_button: Button
+var _flight_status: Label
+var _flight_time: Label
+var _flight_distance: Label
+var _flight_height: Label
+var _flight_speed: Label
+var _pause_button: Button
+var _replay_button: Button
+var _speed_button: Button
+var _playback_slider: HSlider
+var _skip_button: Button
+var _cancel_flight_button: Button
+var _result_title: Label
+var _result_meta: Label
+var _result_distance: Label
+var _result_duration: Label
+var _result_height: Label
+var _result_drift: Label
+var _result_challenge_distance: Label
+var _result_challenge_duration: Label
+var _result_aero: Label
+var _play_again_button: Button
+var _replay_last_button: Button
+var _home_from_result: Button
+var _history_from_result: Button
+var _history_list: VBoxContainer
+var _history_empty: Label
+var _history_count: Label
+var _clear_history_button: Button
+var _back_from_history: Button
 
 func _ready() -> void:
-	_build_outdoor()
-	_bridge_ready = ClassDB.class_exists("FoldFlyBridge")
-	if not _bridge_ready:
-		for i in 30:
-			await get_tree().process_frame
-			if ClassDB.class_exists("FoldFlyBridge"):
-				_bridge_ready = true
-				break
-	print("FoldFly desktop boot, bridge=", _bridge_ready, " field=", _field)
-	if _bridge_ready and OS.get_environment("FOLDFLY_BRIDGE_PROBE") == "1":
+	get_window().title = "一纸冲天 FoldFly"
+	get_window().min_size = Vector2i(960, 620)
+	var ready_ok := ClassDB.class_exists("FoldFlyBridge")
+	print("FoldFly desktop boot, bridge=", ready_ok, " field=outdoor")
+	if not ready_ok:
+		return
+	bridge = ClassDB.instantiate("FoldFlyBridge")
+	bridge.name = "Bridge"
+	add_child(bridge)
+	_load_catalog()
+	_build_ui()
+	_init_session()
+	_auto_timer = Timer.new()
+	_auto_timer.wait_time = AUTO_STEP_SECONDS
+	_auto_timer.one_shot = false
+	_auto_timer.timeout.connect(_on_auto_tick)
+	add_child(_auto_timer)
+	if OS.get_environment("FOLDFLY_BRIDGE_PROBE") == "1":
 		_probe_bridge()
 
+func _exit_tree() -> void:
+	if _auto_timer != null:
+		_auto_timer.stop()
+	if store != null:
+		store.release_lock()
+
+func _load_catalog() -> void:
+	catalog = _json(bridge.catalog())
+	if catalog.has("error") and not catalog.has("planes"):
+		_error = str(catalog.get("error", "目录加载失败"))
+	for p in catalog.get("planes", []):
+		_planes_by_id[str(p.get("id", ""))] = p
+	for p in catalog.get("papers", []):
+		_papers_by_id[str(p.get("id", ""))] = p
+	for g in catalog.get("grades", []):
+		_grades_by_id[str(g.get("id", ""))] = g
+	var i18n_res := _json(bridge.i18n_catalog("zh"))
+	if i18n_res.get("ok", false):
+		i18n = i18n_res.get("dictionary", {})
+
+func _init_session() -> void:
+	store = SaveStore.new()
+	var lock_ok: bool = store.acquire_lock()
+	_read_only = not lock_ok
+	_lock_warning = "" if lock_ok else str(store.lock_error)
+	var loaded: Dictionary = store.load_entries()
+	var entries: Dictionary = loaded.get("entries", {})
+	var storage_notice := str(loaded.get("notice", ""))
+	var storage_tone := str(loaded.get("notice_tone", "info"))
+	var res := _json(bridge.session_new(JSON.stringify(entries)))
+	if not res.get("ok", false):
+		_error = str(res.get("error", "会话初始化失败"))
+		_set_status(_error, "bad")
+		return
+	state = res.get("state", {})
+	_session_meta = {}
+	_apply_state(false)
+	if storage_notice != "":
+		_set_status(storage_notice, storage_tone)
+	elif _read_only:
+		_set_status(_lock_warning + "；已只读载入存档，不会覆盖对方数据", "warn")
+
+# =========================================================================
+# UI construction
+# =========================================================================
+
+func _mk_lbl(node_name: String, text: String, size: int = 16, color: Color = Tokens.INK, mono: bool = false, wrap: bool = true) -> Label:
+	var l: Label = Tokens.label(text, size, color, mono)
+	l.name = node_name
+	if not wrap:
+		l.autowrap_mode = TextServer.AUTOWRAP_OFF
+	return l
+
+func _mk_btn(node_name: String, text: String, variation: String = "") -> Button:
+	var b: Button = Tokens.button(text, variation)
+	b.name = node_name
+	return b
+
+func _vbox(node_name: String = "", sep: int = 10) -> VBoxContainer:
+	var v := VBoxContainer.new()
+	if node_name != "":
+		v.name = node_name
+	v.add_theme_constant_override("separation", sep)
+	return v
+
+func _hbox(node_name: String = "", sep: int = 10) -> HBoxContainer:
+	var h := HBoxContainer.new()
+	if node_name != "":
+		h.name = node_name
+	h.add_theme_constant_override("separation", sep)
+	return h
+
+func _spacer() -> Control:
+	var c := Control.new()
+	c.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	c.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return c
+
+func _panel(node_name: String, variation: String = "SoftCard") -> PanelContainer:
+	var p := PanelContainer.new()
+	p.name = node_name
+	p.theme_type_variation = variation
+	return p
+
+func _build_ui() -> void:
+	var layer := CanvasLayer.new()
+	layer.name = "UI"
+	add_child(layer)
+	_root = Control.new()
+	_root.name = "Root"
+	_root.theme = Tokens.make_theme()
+	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(_root)
+	var bg := PaperBackground.new()
+	bg.name = "Background"
+	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(bg)
+	var margin := MarginContainer.new()
+	margin.name = "PageMargin"
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	margin.add_theme_constant_override("margin_left", 26)
+	margin.add_theme_constant_override("margin_right", 26)
+	margin.add_theme_constant_override("margin_top", 14)
+	margin.add_theme_constant_override("margin_bottom", 10)
+	_root.add_child(margin)
+	var page := _vbox("Page", 10)
+	margin.add_child(page)
+	page.add_child(_build_topbar())
+	var rule := ColorRect.new()
+	rule.name = "Rule"
+	rule.color = Tokens.INK
+	rule.custom_minimum_size = Vector2(0, 2)
+	page.add_child(rule)
+	var host := Control.new()
+	host.name = "PanelHost"
+	host.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	host.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	page.add_child(host)
+	_panels["home"] = _build_home_panel()
+	_panels["paper"] = _build_paper_panel()
+	_panels["fold"] = _build_fold_panel()
+	_panels["launch"] = _build_launch_panel()
+	_panels["flight"] = _build_flight_panel()
+	_panels["result"] = _build_result_panel()
+	_panels["history"] = _build_history_panel()
+	for key in _panels:
+		var p: Control = _panels[key]
+		host.add_child(p)
+		p.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		p.visible = false
+	_notice_label = _mk_lbl("NoticeLabel", "", 14, Tokens.PENCIL, false, false)
+	_notice_label.custom_minimum_size = Vector2(0, 22)
+	_notice_label.clip_text = true
+	page.add_child(_notice_label)
+
+func _build_topbar() -> Control:
+	var bar := _hbox("TopBar", 12)
+	var stamp := _mk_lbl("Stamp", "一纸冲天", 15, Tokens.MARK_RED, false, false)
+	stamp.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	bar.add_child(stamp)
+	var title := _mk_lbl("BrandTitle", "FoldFly", 30, Tokens.INK, false, false)
+	bar.add_child(title)
+	var sub := _mk_lbl("BrandSub", "作业本 × 航空图鉴", 13, Tokens.PENCIL, false, false)
+	sub.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	bar.add_child(sub)
+	bar.add_child(_spacer())
+	_screen_tag = _mk_lbl("ScreenTag", "", 14, Tokens.PENCIL, false, false)
+	_screen_tag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	bar.add_child(_screen_tag)
+	_history_button = _mk_btn("HistoryButton", "飞行记录")
+	_history_button.pressed.connect(_on_top_history)
+	bar.add_child(_history_button)
+	_home_button = _mk_btn("HomeButton", "返回机库")
+	_home_button.pressed.connect(_on_top_home)
+	bar.add_child(_home_button)
+	return bar
+
+func _build_home_panel() -> Control:
+	var v := _vbox("HomePanel", 10)
+	var head := _vbox("HomeHead", 2)
+	head.add_child(_mk_lbl("HomeTitle", "选一架经典机型", 24, Tokens.INK))
+	head.add_child(_mk_lbl("HomeSub", "按历史经典折序，从真实纸张折起——成绩由 Go 几何气动内核计算，不受帧率影响。", 14, Tokens.PENCIL))
+	v.add_child(head)
+	_draft_banner = _panel("DraftBanner", "SoftCard")
+	var dh := _hbox("DraftRow", 10)
+	_draft_label = _mk_lbl("DraftLabel", "", 14, Tokens.INK, false, false)
+	_draft_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	dh.add_child(_draft_label)
+	_draft_resume = _mk_btn("ResumeDraftButton", "继续上次折叠", "PrimaryButton")
+	_draft_resume.pressed.connect(_on_resume_draft)
+	dh.add_child(_draft_resume)
+	_draft_discard = _mk_btn("DiscardDraftButton", "丢弃草稿", "AccentButton")
+	_draft_discard.pressed.connect(_on_discard_draft)
+	dh.add_child(_draft_discard)
+	_draft_banner.add_child(dh)
+	v.add_child(_draft_banner)
+	var scroll := ScrollContainer.new()
+	scroll.name = "HomeScroll"
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_plane_grid = GridContainer.new()
+	_plane_grid.name = "PlaneGrid"
+	_plane_grid.columns = 3
+	_plane_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_plane_grid.add_theme_constant_override("h_separation", 12)
+	_plane_grid.add_theme_constant_override("v_separation", 12)
+	scroll.add_child(_plane_grid)
+	v.add_child(scroll)
+	var order := ["dart", "suzanne", "mach5", "skyking", "nakamura", "zerofighter", "blackburn"]
+	for id in order:
+		var info: Dictionary = _planes_by_id.get(id, {})
+		var note: Dictionary = PLANE_NOTES.get(id, {"tag": "", "story": ""})
+		var card := _panel("PlaneCard_" + id, "Card")
+		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var cv := _vbox("CardBody_" + id, 6)
+		cv.add_child(_mk_lbl("PlaneName_" + id, str(info.get("name", id)), 19, Tokens.INK))
+		cv.add_child(_mk_lbl("PlaneTag_" + id, str(note.get("tag", "")), 13, Tokens.GOLD, false, false))
+		var story := _mk_lbl("PlaneStory_" + id, str(note.get("story", "")), 13, Tokens.PENCIL)
+		story.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		cv.add_child(story)
+		cv.add_child(_mk_lbl("PlaneSteps_" + id, "折序 " + str(int(info.get("stepCount", 0))) + " 步 · 由 Go 内核重放", 12, Tokens.PENCIL, true, false))
+		var btn := _mk_btn("PlaneButton_" + id, "选这架 · 选纸 →", "PrimaryButton")
+		btn.pressed.connect(_on_plane_pressed.bind(id))
+		cv.add_child(btn)
+		card.add_child(cv)
+		_plane_grid.add_child(card)
+	return v
+
+func _build_paper_panel() -> Control:
+	var v := _vbox("PaperPanel", 8)
+	var head := _hbox("PaperHead", 12)
+	_back_from_paper = _mk_btn("BackToHomeFromPaper", "← 返回机库")
+	_back_from_paper.pressed.connect(func(): _act({"type": "back_home"}))
+	head.add_child(_back_from_paper)
+	_paper_title = _mk_lbl("PaperTitle", "选纸与材质", 24, Tokens.INK, false, false)
+	_paper_title.clip_text = true
+	_paper_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(_paper_title)
+	head.add_child(_spacer())
+	head.add_child(_mk_lbl("PaperStepHint", "① 选纸  →  ② 折纸  →  ③ 试飞", 13, Tokens.PENCIL, false, false))
+	v.add_child(head)
+	var body_scroll := ScrollContainer.new()
+	body_scroll.name = "PaperScroll"
+	body_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	body_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	body_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var body := _hbox("PaperBody", 16)
+	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	body_scroll.add_child(body)
+	var left := _vbox("PaperChoices", 6)
+	left.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	left.add_child(_mk_lbl("PaperSpecLabel", "纸张规格", 16, Tokens.INK))
+	var pgrid := GridContainer.new()
+	pgrid.name = "PaperGrid"
+	pgrid.columns = 4
+	pgrid.add_theme_constant_override("h_separation", 8)
+	pgrid.add_theme_constant_override("v_separation", 8)
+	var paper_order := ["a4", "letter", "square", "a5", "b5", "a3", "a6"]
+	for id in paper_order:
+		var p: Dictionary = _papers_by_id.get(id, {})
+		var mm := "%.0f × %.0f cm" % [float(p.get("width", 0.0)) * 100.0, float(p.get("height", 0.0)) * 100.0]
+		var btn := _mk_btn("PaperButton_" + id, str(p.get("name", id)) + "  " + mm)
+		btn.theme_type_variation = "ChipButton"
+		btn.toggle_mode = true
+		btn.pressed.connect(_on_paper_pressed.bind(id))
+		_paper_buttons[id] = btn
+		pgrid.add_child(btn)
+	left.add_child(pgrid)
+	left.add_child(_mk_lbl("WeightLabel", "纸重（gsm）", 16, Tokens.INK))
+	var wh := _hbox("WeightRow", 8)
+	for w in [70, 80, 100]:
+		var btn := _mk_btn("WeightButton_" + str(w), str(w) + " gsm")
+		btn.theme_type_variation = "ChipButton"
+		btn.toggle_mode = true
+		btn.custom_minimum_size = Vector2(110, 44)
+		btn.pressed.connect(_on_weight_pressed.bind(float(w)))
+		_weight_buttons[w] = btn
+		wh.add_child(btn)
+	left.add_child(wh)
+	_weight_hint = _mk_lbl("WeightHint", "", 13, Tokens.PENCIL)
+	left.add_child(_weight_hint)
+	left.add_child(_mk_lbl("GradeLabel", "纸材质", 16, Tokens.INK))
+	var ggrid := GridContainer.new()
+	ggrid.name = "GradeGrid"
+	ggrid.columns = 4
+	ggrid.add_theme_constant_override("h_separation", 8)
+	ggrid.add_theme_constant_override("v_separation", 8)
+	var grade_order := ["copy", "laser", "coated", "origami", "news", "kraft", "writing", "tissue"]
+	for gid in grade_order:
+		var g: Dictionary = _grades_by_id.get(gid, {})
+		var btn := _mk_btn("GradeButton_" + gid, str(g.get("name", gid)))
+		btn.theme_type_variation = "ChipButton"
+		btn.toggle_mode = true
+		btn.pressed.connect(_on_grade_pressed.bind(gid))
+		_grade_buttons[gid] = btn
+		ggrid.add_child(btn)
+	left.add_child(ggrid)
+	_grade_hint = _mk_lbl("GradeHint", "", 13, Tokens.PENCIL)
+	left.add_child(_grade_hint)
+	_material_label = _mk_lbl("MaterialLabel", "", 13, Tokens.INK, true)
+	_material_label.custom_minimum_size = Vector2(0, 44)
+	left.add_child(_material_label)
+	left.add_child(_spacer())
+	var actions := _hbox("PaperActions", 12)
+	_begin_fold = _mk_btn("BeginFoldButton", "开始折纸 →", "PrimaryButton")
+	_begin_fold.custom_minimum_size = Vector2(190, 46)
+	_begin_fold.pressed.connect(_on_begin_fold)
+	actions.add_child(_begin_fold)
+	actions.add_child(_mk_lbl("PaperSaveHint", "折纸进度自动保存为草稿（当前版本 v6/f7 隔离）", 12, Tokens.PENCIL, false, false))
+	left.add_child(actions)
+	body.add_child(left)
+	var side := _panel("PaperPreviewCard", "SoftCard")
+	side.custom_minimum_size = Vector2(280, 0)
+	var sv := _vbox("PaperPreviewBody", 8)
+	sv.add_child(_mk_lbl("SheetPreviewLabel", "当前纸张", 15, Tokens.INK))
+	_sheet_summary = _mk_lbl("SheetSummary", "", 26, Tokens.INK, true)
+	sv.add_child(_sheet_summary)
+	sv.add_child(_mk_lbl("SheetNote", "真实尺寸以米进入折叠与气动提取；成绩只来自 Go 内核。", 12, Tokens.PENCIL))
+	sv.add_child(_mk_lbl("SheetLegend", "谷折：墨蓝虚线　山折：朱红点线", 12, Tokens.PENCIL))
+	side.add_child(sv)
+	body.add_child(side)
+	v.add_child(body_scroll)
+	return v
+
+func _build_fold_panel() -> Control:
+	var v := _vbox("FoldPanel", 8)
+	var head := _hbox("FoldHead", 12)
+	_back_to_paper = _mk_btn("BackToPaperButton", "← 返回选纸")
+	_back_to_paper.pressed.connect(func(): _act({"type": "back_to_paper"}))
+	head.add_child(_back_to_paper)
+	var titles := _vbox("FoldTitles", 2)
+	titles.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_fold_title = _mk_lbl("FoldStepTitle", "", 22, Tokens.INK, false, false)
+	_fold_title.clip_text = true
+	_fold_desc = _mk_lbl("FoldStepDesc", "", 14, Tokens.PENCIL)
+	titles.add_child(_fold_title)
+	titles.add_child(_fold_desc)
+	head.add_child(titles)
+	_fold_progress = _mk_lbl("FoldProgress", "", 15, Tokens.INK, true, false)
+	_fold_progress.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	head.add_child(_fold_progress)
+	v.add_child(head)
+	var host := _panel("FoldStage", "SoftCard")
+	host.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var stack := Control.new()
+	stack.name = "FoldStageStack"
+	stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	stack.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_fold_canvas = PaperCanvas.new()
+	_fold_canvas.name = "FoldCanvas"
+	stack.add_child(_fold_canvas)
+	_fold_canvas.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_fold_mesh_view = FlightView3D.new()
+	_fold_mesh_view.name = "FoldMeshPreview"
+	stack.add_child(_fold_mesh_view)
+	_fold_mesh_view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	host.add_child(stack)
+	v.add_child(host)
+	var controls := _hbox("FoldControls", 10)
+	_fold_prev = _mk_btn("FoldPrevButton", "← 上一步")
+	_fold_prev.pressed.connect(_on_fold_prev)
+	controls.add_child(_fold_prev)
+	_fold_next = _mk_btn("FoldNextButton", "下一步 →", "PrimaryButton")
+	_fold_next.pressed.connect(_on_fold_next)
+	controls.add_child(_fold_next)
+	_fold_auto = _mk_btn("FoldAutoButton", "自动演示")
+	_fold_auto.pressed.connect(_on_fold_auto)
+	controls.add_child(_fold_auto)
+	_fold_reset = _mk_btn("FoldResetButton", "重置", "AccentButton")
+	_fold_reset.pressed.connect(_on_fold_reset)
+	controls.add_child(_fold_reset)
+	controls.add_child(_spacer())
+	_to_launch = _mk_btn("ToLaunchButton", "完成折纸 · 去发射台 →", "PrimaryButton")
+	_to_launch.pressed.connect(_on_to_launch)
+	controls.add_child(_to_launch)
+	v.add_child(controls)
+	v.add_child(_mk_lbl("FoldLegend", "每步画面来自 Go 内核重放的真实 2D 图层；完成全部步骤后展示由这些面片生成的真实 3D 网格。方向键/空格也可操作。", 12, Tokens.PENCIL))
+	return v
+
+func _build_launch_panel() -> Control:
+	var v := _vbox("LaunchPanel", 8)
+	var head := _hbox("LaunchHead", 12)
+	_back_to_fold = _mk_btn("BackToFoldButton", "← 返回折纸")
+	_back_to_fold.pressed.connect(func(): _act({"type": "back_to_fold"}))
+	head.add_child(_back_to_fold)
+	_launch_title = _mk_lbl("LaunchTitle", "", 22, Tokens.INK, false, false)
+	_launch_title.clip_text = true
+	head.add_child(_launch_title)
+	head.add_child(_spacer())
+	_launch_meta = _mk_lbl("LaunchMeta", "", 13, Tokens.PENCIL, true, false)
+	_launch_meta.clip_text = true
+	head.add_child(_launch_meta)
+	v.add_child(head)
+	var body := _hbox("LaunchBody", 14)
+	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var stage := _panel("LaunchStage", "SoftCard")
+	stage.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	stage.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_launch_view = FlightView3D.new()
+	_launch_view.name = "LaunchView"
+	stage.add_child(_launch_view)
+	body.add_child(stage)
+	var side := _vbox("LaunchSide", 6)
+	side.custom_minimum_size = Vector2(320, 0)
+	side.add_child(_mk_lbl("ThrowParamsTitle", "投掷参数", 18, Tokens.INK))
+	var specs := [
+		{"id": "Angle", "label": "投掷角度", "min": 0.0, "max": 75.0, "step": 1.0, "unit": "°"},
+		{"id": "Speed", "label": "投掷力度", "min": 6.0, "max": 28.0, "step": 1.0, "unit": " m/s"},
+		{"id": "Wind", "label": "风（顺风为正）", "min": -4.0, "max": 4.0, "step": 1.0, "unit": " m/s"},
+		{"id": "Crosswind", "label": "侧风（右为正）", "min": -4.0, "max": 4.0, "step": 1.0, "unit": " m/s"},
+	]
+	for spec in specs:
+		var row := _hbox("Row_" + str(spec["id"]), 8)
+		var lab := _mk_lbl("Label_" + str(spec["id"]), str(spec["label"]), 15, Tokens.INK, false, false)
+		lab.custom_minimum_size = Vector2(150, 0)
+		row.add_child(lab)
+		var slider := HSlider.new()
+		slider.name = str(spec["id"]) + "Slider"
+		slider.min_value = float(spec["min"])
+		slider.max_value = float(spec["max"])
+		slider.step = float(spec["step"])
+		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		slider.custom_minimum_size = Vector2(100, 44)
+		slider.value_changed.connect(_on_slider_changed.bind(str(spec["id"])))
+		row.add_child(slider)
+		var val := _mk_lbl("Value_" + str(spec["id"]), "", 15, Tokens.INK, true, false)
+		val.custom_minimum_size = Vector2(78, 0)
+		val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		row.add_child(val)
+		_sliders[str(spec["id"])] = slider
+		_slider_values[str(spec["id"])] = {"label": val, "unit": str(spec["unit"])}
+		side.add_child(row)
+	side.add_child(_mk_lbl("ThrowRangeHint", "边界：角度 0–75° · 力度 6–28 m/s · 风与侧风 ±4 m/s。越界值由内核拒绝。", 12, Tokens.PENCIL))
+	side.add_child(_spacer())
+	_throw_button = _mk_btn("ThrowButton", "投掷纸飞机 →", "PrimaryButton")
+	_throw_button.custom_minimum_size = Vector2(0, 52)
+	_throw_button.pressed.connect(_on_throw)
+	side.add_child(_throw_button)
+	side.add_child(_mk_lbl("ThrowNote", "投掷结果、样本与摘要完全由 Go 内核计算；画面只回放固定样本。", 12, Tokens.PENCIL))
+	body.add_child(side)
+	v.add_child(body)
+	return v
+
+func _build_flight_panel() -> Control:
+	var v := _vbox("FlightPanel", 8)
+	var head := _hbox("FlightHead", 12)
+	_flight_status = _mk_lbl("FlightStatus", "飞行中 · 观察它的姿态与轨迹", 22, Tokens.INK, false, false)
+	_flight_status.clip_text = true
+	_flight_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	head.add_child(_flight_status)
+	var metrics := _hbox("FlightMetrics", 16)
+	_flight_time = _mk_lbl("FlightTimeLabel", "t 0.00 s", 15, Tokens.INK, true, false)
+	_flight_distance = _mk_lbl("FlightDistanceLabel", "距离 0.0 m", 15, Tokens.INK, true, false)
+	_flight_height = _mk_lbl("FlightHeightLabel", "高度 1.5 m", 15, Tokens.INK, true, false)
+	_flight_speed = _mk_lbl("FlightSpeedLabel", "速度 0.0 m/s", 15, Tokens.INK, true, false)
+	for m in [_flight_time, _flight_distance, _flight_height, _flight_speed]:
+		metrics.add_child(m)
+	head.add_child(metrics)
+	v.add_child(head)
+	var stage := _panel("FlightStage", "SoftCard")
+	stage.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_flight_view = FlightView3D.new()
+	_flight_view.name = "FlightView"
+	stage.add_child(_flight_view)
+	v.add_child(stage)
+	var controls := _hbox("FlightControls", 10)
+	_pause_button = _mk_btn("PauseButton", "暂停")
+	_pause_button.pressed.connect(_on_pause_pressed)
+	controls.add_child(_pause_button)
+	_replay_button = _mk_btn("ReplayButton", "重播")
+	_replay_button.pressed.connect(_on_replay_pressed)
+	controls.add_child(_replay_button)
+	_speed_button = _mk_btn("SpeedButton", "倍速 1×")
+	_speed_button.pressed.connect(_on_speed_pressed)
+	controls.add_child(_speed_button)
+	_playback_slider = HSlider.new()
+	_playback_slider.name = "PlaybackSlider"
+	_playback_slider.min_value = 0.0
+	_playback_slider.max_value = 100.0
+	_playback_slider.step = 0.1
+	_playback_slider.value = 0.0
+	_playback_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_playback_slider.custom_minimum_size = Vector2(120, 44)
+	_playback_slider.value_changed.connect(_on_playback_slider_changed)
+	controls.add_child(_playback_slider)
+	_skip_button = _mk_btn("SkipButton", "跳过到结果 →", "PrimaryButton")
+	_skip_button.pressed.connect(_on_skip_pressed)
+	controls.add_child(_skip_button)
+	_cancel_flight_button = _mk_btn("CancelFlightButton", "返回发射台", "AccentButton")
+	_cancel_flight_button.pressed.connect(_on_cancel_flight)
+	controls.add_child(_cancel_flight_button)
+	v.add_child(controls)
+	v.add_child(_mk_lbl("FlightHint", "轨迹与姿态按 Go 内核固定样本插值回放；暂停、倍速或拖动进度都不会改变成绩。未落地前取消不计入历史。", 12, Tokens.PENCIL))
+	return v
+
+func _build_result_panel() -> Control:
+	var v := _vbox("ResultPanel", 10)
+	_result_title = _mk_lbl("ResultTitle", "试飞完成", 26, Tokens.INK)
+	v.add_child(_result_title)
+	_result_meta = _mk_lbl("ResultMeta", "", 14, Tokens.PENCIL, true)
+	v.add_child(_result_meta)
+	var card := _panel("ResultCard", "Card")
+	var cv := _vbox("ResultCardBody", 10)
+	var metrics := _hbox("ResultMetrics", 24)
+	for spec in [["距离", "ResultDistance", "m"], ["滞空", "ResultDuration", "s"], ["最高高度", "ResultHeight", "m"]]:
+		var col := _vbox("Metric_" + str(spec[1]), 0)
+		col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		col.add_child(_mk_lbl("MetricLabel_" + str(spec[1]), str(spec[0]), 14, Tokens.PENCIL, false, false))
+		var row := _hbox("MetricRow_" + str(spec[1]), 6)
+		var num := _mk_lbl(str(spec[1]), "—", 40, Tokens.INK, true, false)
+		row.add_child(num)
+		var unit := _mk_lbl("Unit_" + str(spec[1]), str(spec[2]), 16, Tokens.PENCIL, true, false)
+		unit.size_flags_vertical = Control.SIZE_SHRINK_END
+		row.add_child(unit)
+		col.add_child(row)
+		metrics.add_child(col)
+		if spec[1] == "ResultDistance":
+			_result_distance = num
+		elif spec[1] == "ResultDuration":
+			_result_duration = num
+		else:
+			_result_height = num
+	cv.add_child(metrics)
+	_result_drift = _mk_lbl("ResultDrift", "", 14, Tokens.PENCIL, true)
+	cv.add_child(_result_drift)
+	var rule := ColorRect.new()
+	rule.color = Tokens.LINE
+	rule.custom_minimum_size = Vector2(0, 2)
+	cv.add_child(rule)
+	_result_challenge_distance = _mk_lbl("ResultChallengeDistance", "", 15, Tokens.INK)
+	cv.add_child(_result_challenge_distance)
+	_result_challenge_duration = _mk_lbl("ResultChallengeDuration", "", 15, Tokens.INK)
+	cv.add_child(_result_challenge_duration)
+	_result_aero = _mk_lbl("ResultAero", "", 13, Tokens.PENCIL, true)
+	cv.add_child(_result_aero)
+	card.add_child(cv)
+	v.add_child(card)
+	var actions := _hbox("ResultActions", 10)
+	_play_again_button = _mk_btn("PlayAgainButton", "再来一次 →", "PrimaryButton")
+	_play_again_button.pressed.connect(_on_play_again)
+	actions.add_child(_play_again_button)
+	_replay_last_button = _mk_btn("ReplayLastButton", "重播本次")
+	_replay_last_button.pressed.connect(_on_replay_last)
+	actions.add_child(_replay_last_button)
+	_home_from_result = _mk_btn("HomeFromResultButton", "返回机库")
+	_home_from_result.pressed.connect(func(): _act({"type": "back_home"}))
+	actions.add_child(_home_from_result)
+	_history_from_result = _mk_btn("HistoryFromResultButton", "查看飞行记录")
+	_history_from_result.pressed.connect(func(): _act({"type": "open_history"}))
+	actions.add_child(_history_from_result)
+	v.add_child(actions)
+	v.add_child(_spacer())
+	return v
+
+func _build_history_panel() -> Control:
+	var v := _vbox("HistoryPanel", 10)
+	var head := _hbox("HistoryHead", 12)
+	_back_from_history = _mk_btn("BackFromHistoryButton", "← 返回机库")
+	_back_from_history.pressed.connect(func(): _act({"type": "back_home"}))
+	head.add_child(_back_from_history)
+	head.add_child(_mk_lbl("HistoryTitle", "飞行记录", 24, Tokens.INK, false, false))
+	_history_count = _mk_lbl("HistoryCount", "", 14, Tokens.PENCIL, true, false)
+	head.add_child(_history_count)
+	head.add_child(_spacer())
+	_clear_history_button = _mk_btn("ClearHistoryButton", "清空历史", "AccentButton")
+	_clear_history_button.pressed.connect(_on_clear_history)
+	head.add_child(_clear_history_button)
+	v.add_child(head)
+	var scroll := ScrollContainer.new()
+	scroll.name = "HistoryScroll"
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_history_list = _vbox("HistoryList", 8)
+	_history_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(_history_list)
+	v.add_child(scroll)
+	_history_empty = _mk_lbl("HistoryEmpty", "还没有飞行记录。完成一次试飞后，成绩与轨迹会保存在这里。", 16, Tokens.PENCIL)
+	_history_empty.visible = false
+	v.add_child(_history_empty)
+	v.add_child(_mk_lbl("HistoryNote", "历史保存在当前版本键 foldfly-flight-history-v1-f6-a7；旧版本记录只读保留，不混入当前列表。", 12, Tokens.PENCIL))
+	return v
+
+# =========================================================================
+# Session action plumbing
+# =========================================================================
+
+func _json(raw: String) -> Dictionary:
+	var parsed = JSON.parse_string(raw)
+	if typeof(parsed) != TYPE_DICTIONARY:
+		return {"ok": false, "error": "无法解析内核返回数据"}
+	return parsed
+
+func _act(action: Dictionary, from_playback: bool = false) -> Dictionary:
+	if bridge == null:
+		return {"ok": false, "error": "桥未就绪"}
+	var res := _json(str(bridge.session_action(JSON.stringify(action))))
+	if not res.get("ok", false):
+		_error = str(res.get("error", "操作失败"))
+		_status_text = _error
+		_status_tone = "bad"
+		_render_notice()
+		# Bridge caches are invalidated on a failed action; rebuild the current
+		# geometry from the unchanged Go session state.
+		if state.get("screen", "") == "fold":
+			_refresh_fold_geometry()
+		elif state.get("screen", "") == "launch":
+			_launch_mesh_key = ""
+			_refresh_launch_geometry()
+		return res
+	_error = ""
+	_session_meta = res
+	state = res.get("state", {})
+	var dirty: bool = bool(res.get("saveDirty", false))
+	if dirty:
+		_persist_save()
+	_apply_state(true)
+	return res
+
+func _persist_save() -> void:
+	if store == null:
+		return
+	if _read_only:
+		if not _save_failed:
+			_save_failed = true
+			_status_text = _lock_warning + "；只读模式，本次改动未写入存档"
+			_status_tone = "warn"
+			_render_notice()
+		return
+	var storage_res := _json(str(bridge.session_storage()))
+	if not storage_res.get("ok", false):
+		_save_failed = true
+		_status_text = "读取会话存档快照失败：" + str(storage_res.get("error", ""))
+		_status_tone = "bad"
+		_render_notice()
+		return
+	var entries: Dictionary = storage_res.get("entries", {})
+	var save_res: Dictionary = store.save_entries(entries)
+	if not bool(save_res.get("ok", false)):
+		_save_failed = true
+		_status_text = "存档写入失败（原存档未被覆盖）：" + str(save_res.get("error", ""))
+		_status_tone = "bad"
+		_render_notice()
+	else:
+		_save_failed = false
+		_save_count += 1
+
+func _set_status(text: String, tone: String) -> void:
+	_status_text = text
+	_status_tone = tone
+	_render_notice()
+
+func _render_notice() -> void:
+	if _notice_label == null:
+		return
+	_notice_label.text = _status_text
+	var color: Color = Tokens.PENCIL
+	if _status_tone == "bad" or _status_tone == "warn":
+		color = Tokens.MARK_RED
+	elif _status_tone == "good":
+		color = Tokens.GRASS.darkened(0.25)
+	_notice_label.add_theme_color_override("font_color", color)
+
+# =========================================================================
+# State -> UI
+# =========================================================================
+
+func _apply_state(_animate_enter: bool) -> void:
+	if state.is_empty():
+		return
+	var screen: String = str(state.get("screen", "home"))
+	if _error == "":
+		var notice: String = str(state.get("notice", ""))
+		if notice != "":
+			_set_status(notice, str(state.get("noticeTone", "info")))
+		else:
+			_status_text = ""
+			_status_tone = "info"
+			_render_notice()
+	else:
+		_render_notice()
+	var changed: bool = screen != _current_screen
+	_current_screen = screen
+	for key in _panels:
+		_panels[key].visible = (key == screen)
+	_screen_tag.text = {
+		"home": "机库", "paper": "选纸", "fold": "折纸",
+		"launch": "发射台", "flight": "试飞", "result": "结算", "history": "飞行记录",
+	}.get(screen, "")
+	_home_button.disabled = (screen == "home")
+	_home_button.visible = screen != "flight"
+	_history_button.disabled = (screen == "history")
+	_history_button.visible = screen != "flight" and screen != "history"
+	match screen:
+		"home":
+			_update_home()
+		"paper":
+			_update_paper()
+		"fold":
+			if changed:
+				_clear_history_armed = false
+			_update_fold()
+			_refresh_fold_geometry()
+		"launch":
+			_update_launch()
+			_refresh_launch_geometry()
+		"flight":
+			_update_flight_header()
+			_enter_flight_playback(changed)
+		"result":
+			_stop_playback()
+			_update_result()
+		"history":
+			_clear_history_armed = false
+			_update_history()
+
+func _update_home() -> void:
+	var draft: Dictionary = state.get("draft", {})
+	var has_draft: bool = bool(draft.get("exists", false))
+	_draft_banner.visible = has_draft
+	if has_draft:
+		_draft_label.text = "上次折到：%s · %s %d gsm · 第 %d / %d 步" % [
+			str(draft.get("planeName", draft.get("planeId", ""))),
+			str(draft.get("paperId", "")).to_upper(), int(draft.get("gsm", 0)),
+			int(draft.get("step", 0)), int(draft.get("totalSteps", 0)),
+		]
+
+func _update_paper() -> void:
+	_paper_title.text = "选纸与材质 · " + str(state.get("planeName", ""))
+	for id in _paper_buttons:
+		(_paper_buttons[id] as Button).set_pressed_no_signal(id == str(state.get("paperId", "")))
+	for w in _weight_buttons:
+		(_weight_buttons[w] as Button).set_pressed_no_signal(float(w) == float(state.get("gsm", 0)))
+	for gid in _grade_buttons:
+		(_grade_buttons[gid] as Button).set_pressed_no_signal(gid == str(state.get("grade", "")))
+	var gsm := int(round(float(state.get("gsm", 0))))
+	var weight_hints := {
+		70: "轻薄草稿纸 · 翼载荷低，适合微速轻抛",
+		80: "日常打印纸 · 户田拓夫 Sky King 滞空纪录同款克重",
+		100: "加厚铜版/激光纸 · 挺括抗弯，Suzanne 与 Mach 5 距离纪录同款克重",
+	}
+	_weight_hint.text = str(weight_hints.get(gsm, ""))
+	_grade_hint.text = str(state.get("gradeHint", ""))
+	var mat: Dictionary = state.get("material", {})
+	_material_label.text = "厚度 %.0f µm · 挺度 MD %.2f / CD %.2f mN·m · 各向异性 %.2f\n最小折痕半径 %.2f mm · 折痕利落度 %.0f%% · 紧度 %.0f kg/m³（经验参数库估算）" % [
+		float(mat.get("thicknessUm", 0)), float(mat.get("bendingMdMnM", 0)), float(mat.get("bendingCdMnM", 0)),
+		float(mat.get("anisotropy", 0)), float(mat.get("minRadiusMm", 0)), float(mat.get("crispnessPct", 0)), float(mat.get("bulkDensity", 0)),
+	]
+	_sheet_summary.text = "%s\n%.1f × %.1f cm" % [str(state.get("paperName", "")), float(state.get("paperWidth", 0.0)) * 100.0, float(state.get("paperHeight", 0.0)) * 100.0]
+	_begin_fold.disabled = false
+
+func _update_fold() -> void:
+	var total := int(state.get("totalSteps", 0))
+	var step := int(state.get("step", 0))
+	var complete: bool = bool(state.get("foldComplete", false))
+	var cs = state.get("currentStep", null)
+	_fold_canvas.visible = not complete
+	_fold_mesh_view.visible = complete
+	if complete:
+		_fold_title.text = "折叠完成 · 已生成真实 3D 网格"
+		_fold_desc.text = "全部 %d 步已完成。下方网格由 Go 内核的折叠面片生成，可直接前往发射台试飞。" % total
+		_fold_progress.text = "已完成 %d / %d 步" % [step, total]
+	else:
+		if typeof(cs) == TYPE_DICTIONARY:
+			_fold_title.text = "第 %d 步 · %s" % [int(cs.get("index", step)) + 1, str(cs.get("title", ""))]
+			_fold_desc.text = str(cs.get("description", ""))
+		else:
+			_fold_title.text = "准备折纸"
+			_fold_desc.text = ""
+		_fold_progress.text = "已折 %d / %d 步" % [step, total]
+	_fold_prev.disabled = not bool(state.get("hasPrev", false))
+	_fold_next.disabled = not bool(state.get("hasNext", false))
+	_fold_next.visible = not complete
+	_fold_auto.disabled = complete or not bool(state.get("hasNext", false))
+	_fold_auto.text = "停止演示" if _auto_running else "自动演示"
+	_fold_reset.disabled = step == 0 and complete == false
+	_to_launch.visible = complete
+	_to_launch.disabled = not complete
+
+func _fold_request_json() -> Dictionary:
+	var req := {"planeId": str(state.get("planeId", "")), "paperId": str(state.get("paperId", "")), "upToStep": int(state.get("step", 0))}
+	var adj = state.get("adjustments", null)
+	if typeof(adj) == TYPE_DICTIONARY and adj.size() > 0:
+		req["adjustments"] = adj
+	return req
+
+func _refresh_fold_geometry() -> void:
+	if bridge == null or state.is_empty():
+		return
+	var step := int(state.get("step", 0))
+	var complete: bool = bool(state.get("foldComplete", false))
+	var cs = state.get("currentStep", null)
+	if step < int(state.get("totalSteps", 0)):
+		var res := _json(str(bridge.fold_state(JSON.stringify(_fold_request_json()))))
+		if res.get("ok", false):
+			var crease := {}
+			if typeof(cs) == TYPE_DICTIONARY and bool(cs.get("hasLine", false)):
+				crease = {"hasLine": true, "lineA": cs.get("lineA", [0.5, 0.0]), "lineB": cs.get("lineB", [0.5, 1.0]), "kind": str(cs.get("kind", "valley"))}
+			var caption := "已折 %d / %d 步 · 2D 图层来自 Go fold.Replay" % [step, int(state.get("totalSteps", 0))]
+			_fold_canvas.set_fold_data(res.get("layers", []), res.get("groups", []), float(state.get("paperWidth", 0.21)), float(state.get("paperHeight", 0.297)), crease, caption)
+			_fold_layers_report = _fold_canvas.summary()
+			_fold_layers_report["digest"] = str(res.get("digest", ""))
+		else:
+			_set_status("折序图层加载失败：" + str(res.get("error", "")), "bad")
+	if complete:
+		_sync_mesh_view(_fold_mesh_view, true)
+
+func _refresh_launch_geometry() -> void:
+	if bridge == null or state.is_empty():
+		return
+	_launch_view.clear_flight()
+	_sync_mesh_view(_launch_view, false)
+	_launch_view.showcase()
+
+func _sync_mesh_view(view, is_fold: bool) -> void:
+	var key := "%s|%s|%d|%s" % [str(state.get("planeId", "")), str(state.get("paperId", "")), int(state.get("step", 0)), JSON.stringify(state.get("adjustments", {}))]
+	if is_fold and key == _fold_mesh_key and view.mesh_token() != "":
+		return
+	if not is_fold and key == _launch_mesh_key and view.mesh_token() != "":
+		return
+	var req := {"planeId": str(state.get("planeId", "")), "paperId": str(state.get("paperId", ""))}
+	var adj = state.get("adjustments", null)
+	if typeof(adj) == TYPE_DICTIONARY and adj.size() > 0:
+		req["adjustments"] = adj
+	var meta := _json(str(bridge.fold_mesh(JSON.stringify(req))))
+	if not meta.get("ok", false):
+		_set_status("真实网格加载失败：" + str(meta.get("error", "")), "bad")
+		return
+	var token: String = str(meta.get("token", ""))
+	var verts: PackedByteArray = bridge.mesh_vertices(token)
+	var normals: PackedByteArray = bridge.mesh_normals(token)
+	var indices: PackedByteArray = bridge.mesh_indices(token)
+	if verts.size() == 0 or indices.size() == 0:
+		_set_status("网格缓冲令牌失效（revision 不匹配）", "bad")
+		return
+	var payload := {
+		"verts": verts.to_float64_array(), "normals": normals.to_float64_array(),
+		"indices": indices.to_int32_array(), "token": token, "key": key,
+	}
+	if not is_fold:
+		_launch_mesh_payload = payload
+	var res: Dictionary = view.apply_mesh(payload["verts"], payload["normals"], payload["indices"], token)
+	if not bool(res.get("ok", true)) and res.has("error"):
+		_set_status("网格构建失败：" + str(res.get("error", "")), "bad")
+		return
+	if is_fold:
+		_fold_mesh_key = key
+	else:
+		_launch_mesh_key = key
+
+func _update_launch() -> void:
+	_launch_title.text = "发射台 · " + str(state.get("planeName", ""))
+	_launch_meta.text = "%s · %d gsm · %s" % [str(state.get("paperName", "")), int(round(float(state.get("gsm", 0)))), str(state.get("gradeName", ""))]
+	var t: Dictionary = state.get("throw", {})
+	var values := {
+		"Angle": float(t.get("angle", 20.0)), "Speed": float(t.get("speed", 12.0)),
+		"Wind": float(t.get("wind", 0.0)), "Crosswind": float(t.get("crosswind", 0.0)),
+	}
+	for k in _sliders:
+		_updating_slider = true
+		(_sliders[k] as HSlider).set_value_no_signal(values[k])
+		_updating_slider = false
+		_update_slider_label(k, values[k])
+	_throw_button.disabled = false
+
+func _update_slider_label(k: String, v: float) -> void:
+	var info: Dictionary = _slider_values.get(k, {})
+	var lab: Label = info.get("label", null)
+	if lab == null:
+		return
+	var unit: String = str(info.get("unit", ""))
+	if k == "Angle":
+		lab.text = "%d%s" % [int(round(v)), unit]
+	elif k == "Speed":
+		lab.text = "%.0f%s" % [v, unit]
+	else:
+		lab.text = ("%+.0f%s" % [v, unit]) if v != 0.0 else ("0" + unit)
+
+func _update_flight_header() -> void:
+	var lf = state.get("lastFlight", null)
+	if typeof(lf) == TYPE_DICTIONARY:
+		_flight_title = "%s · %s %d gsm" % [str(lf.get("planeName", "")), str(lf.get("paperName", "")), int(round(float(lf.get("gsm", 0))))]
+		_flight_status.text = "飞行中 · " + _flight_title
+
+func _update_result() -> void:
+	var lf = state.get("lastFlight", null)
+	if typeof(lf) != TYPE_DICTIONARY:
+		return
+	var landed: bool = bool(lf.get("landed", false))
+	_result_title.text = "试飞完成 · 调整参数，再挑战一次" if landed else "模拟达到时限 · 未计入纪录"
+	_result_meta.text = "%s · %s %d gsm · %s · 角度 %.0f° · 力度 %.0f m/s · 风 %+.0f · 侧风 %+.0f" % [
+		str(lf.get("planeName", "")), str(lf.get("paperName", "")), int(round(float(lf.get("gsm", 0)))),
+		str(lf.get("gradeName", "")), float(lf.get("angle", 0)), float(lf.get("speed", 0)),
+		float(lf.get("wind", 0)), float(lf.get("crosswind", 0)),
+	]
+	_result_distance.text = "%.1f" % float(lf.get("distance", 0.0))
+	_result_duration.text = "%.1f" % float(lf.get("duration", 0.0))
+	_result_height.text = "%.1f" % float(lf.get("height", 0.0))
+	_result_drift.text = "侧向漂移 %.2f m · 样本 %d · 请求摘要 %s" % [
+		float(lf.get("drift", 0.0)), int(lf.get("sampleCount", 0)), str(lf.get("requestDigest", "")).substr(0, 16),
+	]
+	_result_challenge_distance.text = _challenge_text("距离", lf.get("challengeDistance", {}))
+	_result_challenge_duration.text = _challenge_text("滞空", lf.get("challengeDuration", {}))
+	var aero: Dictionary = lf.get("aero", {})
+	var cg: Dictionary = aero.get("cg", {})
+	_result_aero.text = "提取气动：质量 %.2f g · 翼展 %.1f cm · 翼面积 %.1f cm² · 展弦比 %.2f · 重心 %.1f cm" % [
+		float(aero.get("mass", 0.0)) * 1000.0, float(aero.get("span", 0.0)) * 100.0,
+		float(aero.get("wingArea", 0.0)) * 10000.0, float(aero.get("aspectRatio", 0.0)),
+		float(cg.get("x", 0.0)) * 100.0,
+	]
+	_replay_last_button.disabled = int(lf.get("sampleCount", 0)) == 0
+
+func _challenge_text(label: String, ch: Dictionary) -> String:
+	if ch.is_empty():
+		return ""
+	var unit := str(ch.get("unit", ""))
+	var value := float(ch.get("value", 0.0))
+	var target := float(ch.get("target", 0.0))
+	var world := float(ch.get("worldRecord", 0.0))
+	var verdict := ""
+	if bool(ch.get("worldRecordBeaten", false)):
+		verdict = "  ★ 超过世界纪录！"
+	elif bool(ch.get("beaten", false)):
+		verdict = "  ★ 超过历史里程碑！"
+	else:
+		verdict = "  距历史里程碑还差 %.1f %s" % [maxf(0.0, target - value), unit]
+	return "%s：本次 %.1f %s · 历史里程碑 %.2f %s · 世界纪录 %.2f %s%s" % [label, value, unit, target, unit, world, unit, verdict]
+
+func _update_history() -> void:
+	for child in _history_list.get_children():
+		child.queue_free()
+	var hist: Array = state.get("history", [])
+	_history_count.text = "%d 条" % hist.size()
+	_history_empty.visible = hist.is_empty()
+	_clear_history_button.disabled = hist.is_empty()
+	_clear_history_button.text = "再次点击确认清空" if _clear_history_armed else "清空历史"
+	for i in range(hist.size()):
+		var h: Dictionary = hist[i]
+		var row := _panel("HistoryRow_%d" % i, "SoftCard")
+		var hb := _hbox("HistoryRowBox_%d" % i, 12)
+		var info := _vbox("HistoryInfo_%d" % i, 2)
+		info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var title := "%s · %s %d gsm · %s" % [
+			str(h.get("planeName", "")), str(h.get("paperName", "")), int(round(float(h.get("gsm", 0)))), str(h.get("gradeName", "")),
+		]
+		info.add_child(_mk_lbl("HistoryTitle_%d" % i, title, 17, Tokens.INK, false, false))
+		var stats := "距离 %.1f m · 滞空 %.1f s · 最高 %.1f m · 漂移 %.2f m" % [
+			float(h.get("distance", 0.0)), float(h.get("duration", 0.0)), float(h.get("height", 0.0)), float(h.get("drift", 0.0)),
+		]
+		info.add_child(_mk_lbl("HistoryStats_%d" % i, stats, 15, Tokens.INK, true, false))
+		info.add_child(_mk_lbl("HistoryTime_%d" % i, str(h.get("createdAt", "")), 12, Tokens.PENCIL, true, false))
+		hb.add_child(info)
+		var replay := _mk_btn("HistoryReplay_%d" % i, "重播")
+		replay.pressed.connect(_on_history_replay.bind(str(h.get("id", ""))))
+		hb.add_child(replay)
+		row.add_child(hb)
+		_history_list.add_child(row)
+
+# =========================================================================
+# Input handlers (bound to real Controls)
+# =========================================================================
+
+func _on_top_home() -> void:
+	_stop_auto()
+	_act({"type": "back_home"})
+
+func _on_top_history() -> void:
+	_stop_auto()
+	_act({"type": "open_history"})
+
+func _on_plane_pressed(id: String) -> void:
+	_stop_auto()
+	_act({"type": "open_plane", "planeId": id})
+
+func _on_paper_pressed(id: String) -> void:
+	_act({"type": "select_paper", "paperId": id})
+
+func _on_weight_pressed(w: float) -> void:
+	_act({"type": "select_paper", "gsm": w})
+
+func _on_grade_pressed(gid: String) -> void:
+	_act({"type": "select_paper", "grade": gid})
+
+func _on_begin_fold() -> void:
+	_stop_auto()
+	_act({"type": "begin_fold"})
+
+func _on_resume_draft() -> void:
+	_stop_auto()
+	_act({"type": "resume_draft"})
+
+func _on_discard_draft() -> void:
+	_stop_auto()
+	_act({"type": "discard_draft"})
+
+func _on_fold_prev() -> void:
+	_stop_auto()
+	_act({"type": "fold_prev"})
+
+func _on_fold_next() -> void:
+	_stop_auto()
+	_act({"type": "fold_next"})
+
+func _on_fold_reset() -> void:
+	_stop_auto()
+	_act({"type": "fold_reset"})
+
+func _on_fold_auto() -> void:
+	if _auto_running:
+		_stop_auto()
+		return
+	if _current_screen != "fold" or bool(state.get("foldComplete", false)):
+		return
+	_auto_running = true
+	_fold_auto.text = "停止演示"
+	if _auto_timer != null:
+		_auto_timer.start(AUTO_STEP_SECONDS)
+
+func _stop_auto() -> void:
+	if _auto_timer != null:
+		_auto_timer.stop()
+	if _auto_running:
+		_auto_running = false
+		if _fold_auto != null:
+			_fold_auto.text = "自动演示"
+
+func _on_auto_tick() -> void:
+	if not _auto_running or _current_screen != "fold":
+		_stop_auto()
+		return
+	if bool(state.get("foldComplete", false)):
+		_stop_auto()
+		return
+	_act({"type": "fold_next"})
+	if bool(state.get("foldComplete", false)):
+		_stop_auto()
+
+func _on_to_launch() -> void:
+	_stop_auto()
+	_act({"type": "to_launch"})
+
+func _on_slider_changed(value: float, which: String) -> void:
+	if _updating_slider:
+		return
+	_update_slider_label(which, value)
+	var field := which.to_lower()
+	var action := {"type": "set_throw"}
+	action[field] = value
+	var res := _act(action)
+	if not res.get("ok", false):
+		var t: Dictionary = state.get("throw", {})
+		var current := float(t.get(field, value))
+		_updating_slider = true
+		(_sliders[which] as HSlider).set_value_no_signal(current)
+		_updating_slider = false
+		_update_slider_label(which, current)
+
+func _on_throw() -> void:
+	_stop_auto()
+	_act({"type": "throw"})
+
+func _on_pause_pressed() -> void:
+	if not _play_active:
+		return
+	if _play_time >= _play_duration - 1e-9:
+		_play_time = 0.0
+		_playing = true
+	else:
+		_playing = not _playing
+	_pause_button.text = "暂停" if _playing else "继续"
+	_refresh_flight_pose()
+
+func _on_replay_pressed() -> void:
+	if not _play_active:
+		return
+	_play_time = 0.0
+	_playing = true
+	_pause_button.text = "暂停"
+	_refresh_flight_pose()
+
+func _on_speed_pressed() -> void:
+	var idx := PLAY_SPEEDS.find(_play_speed)
+	idx = (idx + 1) % PLAY_SPEEDS.size()
+	_play_speed = float(PLAY_SPEEDS[idx])
+	_speed_button.text = "倍速 %d×" % int(_play_speed)
+
+func _on_playback_slider_changed(value: float) -> void:
+	if _updating_slider or _current_screen != "flight" or not _play_active:
+		return
+	_playing = false
+	_play_time = clampf(value / 100.0, 0.0, 1.0) * _play_duration
+	_pause_button.text = "继续"
+	_refresh_flight_pose()
+
+func _on_skip_pressed() -> void:
+	_stop_playback()
+	_act({"type": "settle"})
+
+func _on_cancel_flight() -> void:
+	_stop_playback()
+	_act({"type": "cancel_flight"})
+
+func _on_play_again() -> void:
+	_stop_playback()
+	_act({"type": "play_again"})
+
+func _on_replay_last() -> void:
+	_stop_playback()
+	_act({"type": "replay_last"})
+
+func _on_history_replay(id: String) -> void:
+	_stop_playback()
+	_act({"type": "replay_history", "id": id})
+
+func _on_clear_history() -> void:
+	if not _clear_history_armed:
+		_clear_history_armed = true
+		_clear_history_button.text = "再次点击确认清空"
+		return
+	_clear_history_armed = false
+	_act({"type": "clear_history"})
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not (event is InputEventKey):
+		return
+	var key := event as InputEventKey
+	if not key.pressed or key.echo:
+		return
+	match key.keycode:
+		KEY_ESCAPE:
+			match _current_screen:
+				"paper": _act({"type": "back_home"})
+				"fold": _on_top_home()
+				"launch": _act({"type": "back_to_fold"})
+				"flight": _on_cancel_flight()
+				"history": _act({"type": "back_home"})
+				"result": _on_top_home()
+		KEY_LEFT:
+			if _current_screen == "fold" and not _fold_prev.disabled:
+				_on_fold_prev()
+		KEY_RIGHT:
+			if _current_screen == "fold" and not _fold_next.disabled:
+				_on_fold_next()
+		KEY_SPACE:
+			match _current_screen:
+				"fold":
+					if not _fold_next.disabled:
+						_on_fold_next()
+				"launch":
+					_on_throw()
+				"flight":
+					_on_pause_pressed()
+
+# =========================================================================
+# Playback
+# =========================================================================
+
+func _enter_flight_playback(_screen_changed: bool) -> void:
+	var lf = state.get("lastFlight", null)
+	var rev: String = str(_session_meta.get("samplesRevision", ""))
+	if typeof(lf) != TYPE_DICTIONARY or rev == "":
+		_play_active = false
+		_set_status("没有可回放的权威飞行样本", "bad")
+		return
+	var smeta := _json(str(bridge.samples_meta()))
+	if not smeta.get("ok", false) or str(smeta.get("revision", "")) != rev:
+		_play_active = false
+		_set_status("飞行样本令牌不匹配，已拒绝回放旧轨迹", "bad")
+		return
+	var count := int(smeta.get("count", 0))
+	var width := int(smeta.get("rowWidth", 14))
+	var bytes: PackedByteArray = bridge.samples_chunk(0, count, rev)
+	if bytes.size() != count * width * 8 or count == 0:
+		_play_active = false
+		_set_status("飞行样本读取失败（字节数不符）", "bad")
+		return
+	_play_rows = bytes.to_float64_array()
+	_play_revision = rev
+	_play_duration = maxf(0.01, float(lf.get("duration", 0.0)))
+	# Share the already-uploaded real folded mesh with the flight stage; the
+	# token was minted for the same folded geometry (the session bridge keeps
+	# it while the geometry digest matches), so no extra kernel call is needed.
+	if not _launch_mesh_payload.is_empty():
+		_flight_view.apply_mesh(_launch_mesh_payload["verts"], _launch_mesh_payload["normals"], _launch_mesh_payload["indices"], str(_launch_mesh_payload["token"]))
+	_flight_view.set_flight(_play_rows, width, rev, _play_duration)
+	_play_time = 0.0
+	_playing = true
+	_play_active = true
+	_pause_button.text = "暂停"
+	_pause_button.disabled = false
+	_replay_button.disabled = false
+	_skip_button.disabled = false
+	_cancel_flight_button.disabled = false
+	_playback_slider.editable = true
+	_refresh_flight_pose()
+
+func _stop_playback() -> void:
+	_playing = false
+	_play_active = false
+	_settling = false
+
+func _refresh_flight_pose() -> void:
+	if not _play_active:
+		return
+	var pose: Dictionary = _flight_view.set_time(_play_time)
+	if pose.is_empty():
+		return
+	_flight_time.text = "t %.2f s" % _play_time
+	_flight_distance.text = "距离 %.1f m" % float(pose["pos"].x)
+	_flight_height.text = "高度 %.1f m" % float(pose["pos"].y)
+	_flight_speed.text = "速度 %.1f m/s" % float(pose["speed"])
+	_updating_slider = true
+	_playback_slider.set_value_no_signal(0.0 if _play_duration <= 0.0 else clampf(_play_time / _play_duration, 0.0, 1.0) * 100.0)
+	_updating_slider = false
+	if _play_time >= _play_duration - 1e-6 and not _playing:
+		_flight_status.text = "回放结束 · 点击“跳过到结果”查看结算"
+	else:
+		_flight_status.text = ("飞行中 · " if _playing else "已暂停 · ") + _flight_title
+
+func _process(delta: float) -> void:
+	if _current_screen != "flight" or not _play_active or not _playing or _settling:
+		return
+	_play_time = minf(_play_duration, _play_time + delta * _play_speed)
+	_refresh_flight_pose()
+	if _play_time >= _play_duration - 1e-9:
+		_playing = false
+		_pause_button.text = "继续"
+		_settling = true
+		var res := _act({"type": "settle"}, true)
+		_settling = false
+		if res.get("ok", false):
+			_stop_playback()
+
+# =========================================================================
+# Debug / test introspection
+# =========================================================================
+
+func get_state() -> Dictionary:
+	return state.duplicate(true)
+
+func get_screen() -> String:
+	return _current_screen
+
+func get_debug_snapshot() -> Dictionary:
+	var fold_summary := {}
+	if _fold_canvas != null:
+		fold_summary = _fold_canvas.summary()
+	var launch_mesh := {}
+	if _launch_view != null:
+		launch_mesh = _launch_view.mesh_summary()
+	var fold_mesh := {}
+	if _fold_mesh_view != null:
+		fold_mesh = _fold_mesh_view.mesh_summary()
+	var flight_mesh := {}
+	if _flight_view != null:
+		flight_mesh = _flight_view.mesh_summary()
+	var pose := {}
+	if _flight_view != null:
+		pose = _flight_view.current_pose()
+	var plane_pos := Vector3.ZERO
+	var plane_fwd := Vector3.RIGHT
+	if _flight_view != null:
+		plane_pos = _flight_view.plane_world_position()
+		plane_fwd = _flight_view.plane_forward()
+	var visible_panels: Array = []
+	for k in _panels:
+		if _panels[k].visible:
+			visible_panels.append(k)
+	return {
+		"screen": _current_screen,
+		"error": _error,
+		"status": _status_text,
+		"status_tone": _status_tone,
+		"read_only": _read_only,
+		"lock_warning": _lock_warning,
+		"save_count": _save_count,
+		"save_failed": _save_failed,
+		"visible_panels": visible_panels,
+		"fold_canvas": fold_summary,
+		"fold_layers_report": _fold_layers_report,
+		"fold_mesh": fold_mesh,
+		"launch_mesh": launch_mesh,
+		"flight_mesh": flight_mesh,
+		"flight_pose": pose,
+		"plane_position": [plane_pos.x, plane_pos.y, plane_pos.z],
+		"plane_forward": [plane_fwd.x, plane_fwd.y, plane_fwd.z],
+		"play_active": _play_active,
+		"playing": _playing,
+		"play_time": _play_time,
+		"play_duration": _play_duration,
+		"play_revision": _play_revision,
+		"play_speed": _play_speed,
+		"auto_running": _auto_running,
+		"state": state.duplicate(true),
+	}
+
+func get_playback_view() -> Control:
+	return _flight_view
+
+func get_node_named(node_name: String) -> Node:
+	return find_child(node_name, true, false)
+
+# =========================================================================
+# Paper background (作业本方格纸)
+# =========================================================================
+class PaperBackground extends Control:
+	const TokensInner = preload("res://scripts/theme_tokens.gd")
+	func _draw() -> void:
+		draw_rect(Rect2(Vector2.ZERO, size), TokensInner.PAPER, true)
+		var step := 28.0
+		var col := Color(TokensInner.GRID_LINE, 0.42)
+		var x := 0.0
+		while x <= size.x:
+			draw_line(Vector2(x, 0), Vector2(x, size.y), col, 1.0)
+			x += step
+		var y := 0.0
+		while y <= size.y:
+			draw_line(Vector2(0, y), Vector2(size.x, y), col, 1.0)
+			y += step
+
+# =========================================================================
+# Legacy W1 boot probe (also exercised by exported bundle smoke tests)
+# =========================================================================
 func _probe_bridge() -> void:
-	var bridge = ClassDB.instantiate("FoldFlyBridge")
-	var ping: String = bridge.ping()
-	bridge.set_launch(20.0, 12.0, 1.5, -0.5, 0.1, 0.2, 0.3, 0.4, "legacy-empirical-v7", "digest0")
-	var packed: PackedFloat64Array = bridge.get_launch()
+	var probe = ClassDB.instantiate("FoldFlyBridge")
+	var ping: String = probe.ping()
+	probe.set_launch(20.0, 12.0, 1.5, -0.5, 0.1, 0.2, 0.3, 0.4, "legacy-empirical-v7", "digest0")
+	var packed: PackedFloat64Array = probe.get_launch()
 	print("FoldFly bridge ping=", ping, " launch=", packed)
-	bridge.set_mesh_summary("s3|lay1|face2|v7", 2, 7)
-	bridge.set_sample_count(239)
-	print("FoldFly bridge mesh=", bridge.get_mesh_summary(), " samples=", bridge.get_sample_count())
-	var exact = JSON.parse_string(bridge.get_launch_exact())
+	probe.set_mesh_summary("s3|lay1|face2|v7", 2, 7)
+	probe.set_sample_count(239)
+	print("FoldFly bridge mesh=", probe.get_mesh_summary(), " samples=", probe.get_sample_count())
+	var exact = JSON.parse_string(probe.get_launch_exact())
 	if exact is Dictionary and exact.get("ok", false):
 		print("FoldFly bridge launch_exact=", JSON.stringify(exact["launch"]))
-	# Schema 2 contract: real folded mesh + authoritative flight from the Go kernel.
-	if bridge.has_method("bridge_info"):
-		var info = JSON.parse_string(bridge.bridge_info())
-		var mesh = JSON.parse_string(bridge.fold_mesh('{"planeId":"dart","paperId":"a4"}'))
-		var fly = JSON.parse_string(bridge.fly('{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15,"wind":0,"crosswind":0}'))
+	if probe.has_method("bridge_info"):
+		var info = JSON.parse_string(probe.bridge_info())
+		var mesh = JSON.parse_string(probe.fold_mesh('{"planeId":"dart","paperId":"a4"}'))
+		var fly = JSON.parse_string(probe.fly('{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15,"wind":0,"crosswind":0}'))
 		if info is Dictionary and mesh is Dictionary and fly is Dictionary:
 			print("FoldFly bridge contract schema=", info.get("contractSchema", 0), " version=", info.get("bridgeVersion", ""),
 				" flight_model=", info.get("flightModelVersion", 0), " fold_engine=", info.get("foldEngineVersion", 0),
 				" planes=", info.get("planeCount", 0))
-			print("FoldFly kernel dart mesh rev=", mesh.get("rev", ""), " faces=", mesh.get("faces", 0),
+			var mtok: String = mesh.get("token", "")
+			print("FoldFly kernel dart mesh rev=", mesh.get("rev", ""), " token=", mtok, " faces=", mesh.get("faces", 0),
 				" verts=", mesh.get("vertices", 0), " tris=", mesh.get("triangles", 0),
-				" bytes=", bridge.mesh_vertices().size(), "/", bridge.mesh_indices().size())
+				" bytes=", probe.mesh_vertices(mtok).size(), "/", probe.mesh_indices(mtok).size())
+			var smeta = JSON.parse_string(probe.samples_meta())
+			var srev: String = ""
+			if smeta is Dictionary and smeta.get("ok", false):
+				srev = smeta.get("revision", "")
 			print("FoldFly kernel dart fly ok=", fly.get("ok", false), " distance=", fly.get("distance", 0.0),
 				" duration=", fly.get("duration", 0.0), " height=", fly.get("height", 0.0),
-				" samples=", fly.get("sampleCount", 0), " digest=", str(fly.get("requestDigest", "")).substr(0, 16),
-				" chunks=", bridge.samples_chunk(0, int(fly.get("sampleCount", 0))).size())
-	bridge.free()
-
-# --- shared presentation helpers (display only) -------------------------
-
-func _mat(color: Color, roughness := 0.9) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.roughness = roughness
-	return m
-
-func _box(parent: Node, size: Vector3, pos: Vector3, color: Color) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = size
-	bm.material = _mat(color)
-	mi.mesh = bm
-	mi.position = pos
-	parent.add_child(mi)
-	return mi
-
-func _build_outdoor() -> void:
-	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-50, -30, 0)
-	sun.light_energy = 1.2
-	sun.shadow_enabled = true
-	add_child(sun)
-
-	var cam := Camera3D.new()
-	cam.look_at_from_position(Vector3(-6, 5, 16), Vector3(14, 1.5, 0), Vector3.UP)
-	cam.fov = 55.0
-	cam.current = true
-	add_child(cam)
-
-	var field := Node3D.new()
-	field.name = "OutdoorField"
-	add_child(field)
-
-	# Grass ground (200m range lane along +X matches LAUNCH +x convention).
-	var ground := MeshInstance3D.new()
-	var gplane := PlaneMesh.new()
-	gplane.size = Vector2(240, 120)
-	gplane.material = _mat(Color(0.35, 0.55, 0.30))
-	ground.mesh = gplane
-	ground.position = Vector3(100, 0, 0)
-	field.add_child(ground)
-
-	# Runway strip with centerline dashes.
-	_box(field, Vector3(120, 0.03, 4), Vector3(50, 0.02, 0), Color(0.42, 0.42, 0.44))
-	for i in range(0, 12):
-		_box(field, Vector3(4, 0.05, 0.35), Vector3(-2.0 + i * 10.0, 0.04, 0), Color(0.95, 0.95, 0.92))
-
-	# Target lines at 8..22 m kernel convention (annotation only).
-	for d in [8.0, 14.0, 22.0]:
-		_box(field, Vector3(0.3, 0.06, 6), Vector3(d, 0.03, 0), Color(0.85, 0.25, 0.18))
-
-	# Lake to the side (+Z per kernel lateral convention).
-	var lake := MeshInstance3D.new()
-	var lplane := PlaneMesh.new()
-	lplane.size = Vector2(120, 30)
-	var lmat := _mat(Color(0.25, 0.45, 0.65), 0.15)
-	lplane.material = lmat
-	lake.mesh = lplane
-	lake.position = Vector3(70, 0.01, 45)
-	field.add_child(lake)
-
-	# Windsock pole + cone at the launch end.
-	_box(field, Vector3(0.15, 5, 0.15), Vector3(2, 2.5, -4), Color(0.8, 0.8, 0.8))
-	var sock := MeshInstance3D.new()
-	var cone := CylinderMesh.new()
-	cone.top_radius = 0.08
-	cone.bottom_radius = 0.35
-	cone.height = 2.2
-	cone.material = _mat(Color(0.95, 0.45, 0.15))
-	sock.mesh = cone
-	sock.position = Vector3(3.2, 4.8, -4)
-	sock.rotation_degrees = Vector3(0, 0, 90)
-	field.add_child(sock)
-
-	# Simple distant blocks (skyline; replaced by CC0 assets in W2 asset pass).
-	for i in 8:
-		var h := 4.0 + float(i % 3) * 2.5
-		_box(field, Vector3(6, h, 6), Vector3(30.0 + i * 16.0, h * 0.5, -38), Color(0.55, 0.58, 0.62))
-
-	var we := WorldEnvironment.new()
-	var env := Environment.new()
-	env.background_mode = Environment.BG_SKY
-	var sky := Sky.new()
-	sky.sky_material = ProceduralSkyMaterial.new()
-	env.sky = sky
-	we.environment = env
-	add_child(we)
-
-func _build_indoor() -> Node3D:
-	# Indoor endurance hall: floor, walls, ceiling, and a visible thermal
-	# column marker. The rising-air profile itself lives in the kernel
-	# environment preset; this is presentation only.
-	var hall := Node3D.new()
-	hall.name = "IndoorHall"
-	add_child(hall)
-	_box(hall, Vector3(80, 0.1, 40), Vector3(30, 0, 0), Color(0.62, 0.55, 0.42))
-	_box(hall, Vector3(0.3, 10, 40), Vector3(-9, 5, 0), Color(0.75, 0.72, 0.68))
-	_box(hall, Vector3(0.3, 10, 40), Vector3(69, 5, 0), Color(0.75, 0.72, 0.68))
-	_box(hall, Vector3(80, 0.3, 40), Vector3(30, 10, 0), Color(0.85, 0.83, 0.80))
-	for i in 4:
-		_box(hall, Vector3(0.4, 10, 0.4), Vector3(6.0 + i * 18.0, 5, -19), Color(0.6, 0.6, 0.62))
-		_box(hall, Vector3(0.4, 10, 0.4), Vector3(6.0 + i * 18.0, 5, 19), Color(0.6, 0.6, 0.62))
-	# Thermal column marker (translucent cylinder, display only).
-	var col := MeshInstance3D.new()
-	var cm := CylinderMesh.new()
-	cm.top_radius = 4.0
-	cm.bottom_radius = 5.0
-	cm.height = 10.0
-	var cmat := StandardMaterial3D.new()
-	cmat.albedo_color = Color(1.0, 0.8, 0.4, 0.25)
-	cmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	cm.material = cmat
-	col.mesh = cm
-	col.position = Vector3(35, 5, 0)
-	hall.add_child(col)
-	var lamp := OmniLight3D.new()
-	lamp.position = Vector3(30, 9, 0)
-	lamp.light_energy = 0.6
-	hall.add_child(lamp)
-	return hall
+				"samples=", fly.get("sampleCount", 0), " digest=", str(fly.get("requestDigest", "")).substr(0, 16),
+				" chunks=", probe.samples_chunk(0, int(fly.get("sampleCount", 0)), srev).size(),
+				" stale_read=", probe.samples_chunk(0, 1, "stale").size())
+	probe.free()

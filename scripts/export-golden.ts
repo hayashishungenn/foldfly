@@ -7,6 +7,7 @@ import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {execSync} from 'node:child_process';
+import os from 'node:os';
 import polygonClipping from 'polygon-clipping';
 import {replay, FOLD_ENGINE_VERSION} from '../src/fold/engine';
 import {planes} from '../src/fold/planes';
@@ -27,11 +28,64 @@ import {traceTopology, TOPOLOGY_VERSION} from '../src/fold/topology';
 import {GHOST_VERSION} from '../src/game/ghost';
 
 const root = process.cwd();
-const out = path.join(root, 'tests', 'golden', 'v6');
+// Frozen fixtures live in tests/golden/v6 and are read-only. Generation always
+// goes to an isolated staging directory first; publishing back to the frozen
+// directory requires --publish and byte-identical verification on the
+// recording platform (win32 + node v26.13.1, see MANIFEST.toolchain).
+const frozenDir = path.join(root, 'tests', 'golden', 'v6');
+const outArg = process.argv.find((a) => a.startsWith('--out='));
+const publish = process.argv.includes('--publish');
+const out = path.resolve(outArg ? outArg.slice('--out='.length) : process.env.GOLDEN_OUT_DIR || path.join(os.tmpdir(), `foldfly-golden-stage-${process.pid}`));
+const RECORDING_NODE = 'v26.13.1';
+const isRecordingPlatform = process.platform === 'win32' && process.version === RECORDING_NODE;
 const ids = Object.keys(planes) as any[];
 const planeIds = ids;
 const files: {path: string; bytes: number; sha256: string}[] = [];
 const LEGACY_FIELDS = ['t', 'x', 'y', 'pitch', 'z', 'psi', 'phi', 'vx', 'vy', 'vz', 'alpha', 'beta', 'airSpeed', 'q', 'cl', 'cd', 'ax', 'ay', 'az'] as const;
+
+// Cross-platform trajectory gate: compare every sample and every projected
+// field to the frozen full projections at the same 1e-8 band used by the Go
+// fixed-sample test. Used when the exact V8 hash differs on a non-recording
+// platform; never replaces the exact hash on the recording platform.
+function compareTrajectoryFold(frozen: any, staged: {spec: any; summary: any; projections: any[]}): {ok: boolean; maxDiff: number; sample: number; field: string; samples: number; fields: number; message: string} {
+  const fail = (message: string) => ({ok: false, maxDiff: Infinity, sample: -1, field: '', samples: 0, fields: 0, message});
+  if (!frozen || !Array.isArray(frozen.projections)) return fail('frozen trajectory has no projections');
+  if (frozen.spec?.id !== staged.spec?.id || frozen.spec?.n !== staged.spec?.n || frozen.spec?.angle !== staged.spec?.angle ||
+      frozen.spec?.speed !== staged.spec?.speed || frozen.spec?.gsm !== staged.spec?.gsm) return fail('trajectory spec differs');
+  if (frozen.projections.length !== staged.projections.length || staged.projections.length !== staged.spec.n) {
+    return fail(`sample count ${staged.projections.length} != frozen ${frozen.projections.length} (spec ${staged.spec.n})`);
+  }
+  let maxDiff = 0, worstSample = -1, worstField = '';
+  for (let i = 0; i < frozen.projections.length; i++) {
+    const a = frozen.projections[i], b = staged.projections[i];
+    for (const field of LEGACY_FIELDS) {
+      const va = a[field], vb = b[field];
+      if (typeof va !== 'number' || typeof vb !== 'number' || !Number.isFinite(va) || !Number.isFinite(vb)) {
+        return fail(`non-finite/missing field ${field} at sample ${i}`);
+      }
+      const d = Math.abs(va - vb);
+      if (d > maxDiff) { maxDiff = d; worstSample = i; worstField = field; }
+      if (d > 1e-8) return {...fail(`field ${field} sample ${i} diff ${d} > 1e-8`), maxDiff, sample: i, field};
+    }
+  }
+  for (const key of ['distance', 'duration', 'height']) {
+    const va = frozen.summary?.[key], vb = staged.summary?.[key];
+    if (typeof va !== 'number' || typeof vb !== 'number' || !Number.isFinite(va) || !Number.isFinite(vb)) return fail(`missing summary ${key}`);
+    const d = Math.abs(va - vb);
+    if (d > maxDiff) { maxDiff = d; worstSample = -1; worstField = `summary.${key}`; }
+    if (d > 1e-8) return fail(`summary.${key} diff ${d} > 1e-8`);
+  }
+  if (frozen.summary?.landed !== staged.summary?.landed) return fail('landed flag differs');
+  const fa = frozen.summary?.drift, fb = staged.summary?.drift;
+  if ((fa === null || fa === undefined) !== (fb === null || fb === undefined)) return fail('drift presence differs');
+  if (typeof fa === 'number' && typeof fb === 'number') {
+    if (!Number.isFinite(fb)) return fail('staged drift non-finite');
+    const d = Math.abs(fa - fb);
+    if (d > maxDiff) { maxDiff = d; worstSample = -1; worstField = 'summary.drift'; }
+    if (d > 1e-8) return fail(`summary.drift diff ${d} > 1e-8`);
+  }
+  return {ok: true, maxDiff, sample: worstSample, field: worstField, samples: frozen.projections.length, fields: LEGACY_FIELDS.length, message: 'ok'};
+}
 
 function sha(text: string | Buffer): string {
   return createHash('sha256').update(text).digest('hex');
@@ -224,9 +278,21 @@ function main(): void {
     const flight: any = simulate(extract(state, spec.gsm), {angle: spec.angle, speed: spec.speed, wind: 0});
     if (flight.samples.length !== spec.n) throw new Error(`trajectory sample count mismatch: ${spec.id}`);
     const projected = flight.samples.map((s: any) => Object.fromEntries(LEGACY_FIELDS.map((key) => [key, s[key]])));
+    const summary = {distance: flight.distance, duration: flight.duration, height: flight.height, landed: flight.landed, drift: flight.drift ?? null};
     const hash = sha(JSON.stringify(projected));
-    if (hash !== spec.hash) throw new Error(`trajectory hash mismatch: ${spec.id} ${hash}`);
-    writeJson(`trajectories/${spec.id}.json`, {spec, summary: {distance: flight.distance, duration: flight.duration, height: flight.height, landed: flight.landed, drift: flight.drift ?? null}, projections: projected, sha256: hash});
+    if (hash !== spec.hash) {
+      if (isRecordingPlatform) throw new Error(`trajectory hash mismatch: ${spec.id} ${hash}`);
+      // Non-recording V8: the exact serialized hash is platform-pinned, but the
+      // trajectory physics must still match the frozen full projections field
+      // by field at 1e-8 before this staged output can be accepted.
+      const frozenFile = path.join(frozenDir, 'trajectories', `${spec.id}.json`);
+      if (!fs.existsSync(frozenFile)) throw new Error(`trajectory hash mismatch without frozen projections: ${spec.id} ${hash}`);
+      const frozen = JSON.parse(fs.readFileSync(frozenFile, 'utf8'));
+      const gate = compareTrajectoryFold(frozen, {spec, summary, projections: projected});
+      if (!gate.ok) throw new Error(`trajectory field gate failed: ${spec.id}: ${gate.message}`);
+      console.log(`[v8-platform-drift] ${spec.id}: exact sha ${hash} != frozen ${spec.hash}; field gate PASS maxDiff=${gate.maxDiff} worst=${gate.sample}.${gate.field} (${gate.fields} fields x ${gate.samples} samples)`);
+    }
+    writeJson(`trajectories/${spec.id}.json`, {spec, summary, projections: projected, sha256: hash});
     trajIndex.push({...spec, actualSha256: hash, verified: true});
   }
   writeJson('trajectories/index.json', trajIndex);
@@ -376,10 +442,12 @@ function main(): void {
   let toolchain: {node: string; npm: string; go: string};
   const manifestFile = path.join(out, 'MANIFEST.json');
   // Golden bytes must not depend on the current branch, HEAD or worktree dirt.
-  // Once captured, preserve the original capture metadata across reloads.
-  if (fs.existsSync(manifestFile)) {
+  // Once captured, preserve the original capture metadata across reloads by
+  // reading it from the frozen fixture (staging output never has a manifest yet).
+  const previousManifest = fs.existsSync(path.join(frozenDir, 'MANIFEST.json')) ? path.join(frozenDir, 'MANIFEST.json') : manifestFile;
+  if (fs.existsSync(previousManifest)) {
     try {
-      const previous = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+      const previous = JSON.parse(fs.readFileSync(previousManifest, 'utf8'));
       if (previous.git) git = previous.git;
       if (previous.toolchain) toolchain = previous.toolchain;
     } catch { /* fall through to fresh capture metadata */ }
@@ -411,7 +479,32 @@ function main(): void {
   fs.chmodSync(manifestFile, 0o444);
   fs.writeFileSync(manifestShaFile, sha(manifestText) + '  MANIFEST.json\n', 'utf8');
   fs.chmodSync(manifestShaFile, 0o444);
+  // Publish only after every check above passed AND the staged output is
+  // byte-identical to the frozen fixture on the recording platform. Never
+  // overwrite the frozen fixture from a drifted/other platform implicitly.
+  if (publish) {
+    if (!isRecordingPlatform) {
+      throw new Error(`--publish refused: recording platform is win32 + node ${RECORDING_NODE}, this is ${process.platform} + ${process.version}; staged output kept at ${out}`);
+    }
+    const frozenManifestPath = path.join(frozenDir, 'MANIFEST.json');
+    if (!fs.existsSync(frozenManifestPath) || fs.readFileSync(frozenManifestPath, 'utf8') !== manifestText) {
+      throw new Error(`--publish refused: staged manifest differs from frozen; staged output kept at ${out}`);
+    }
+    for (const file of files) {
+      const src = path.join(out, file.path);
+      const dst = path.join(frozenDir, file.path);
+      if (fs.existsSync(dst)) {
+        if (fs.readFileSync(dst).equals(fs.readFileSync(src))) continue;
+        fs.chmodSync(dst, 0o644);
+      }
+      fs.mkdirSync(path.dirname(dst), {recursive: true});
+      fs.copyFileSync(src, dst);
+      fs.chmodSync(dst, 0o444);
+    }
+    console.log(`G1 golden publish: staged output verified byte-identical and published to ${frozenDir}`);
+  }
   console.log(`G1 golden export complete: ${files.length} files, ${points} empirical points, manifest sha256 ${sha(manifestText)}`);
+  console.log(`GOLDEN_OUT=${out}`);
 }
 
 main();
