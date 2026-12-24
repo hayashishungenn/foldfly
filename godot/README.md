@@ -32,7 +32,7 @@ make godot-import-macos          # 安全导入入口（已有缓存备份/失�
 make godot-fresh-import-repro-macos  # 隔离 temp 目录复现 F4：首次 134、二次 0
 make godot-probe-macos           # 桥合约（345 断言 / 100 轮 / 性能 / Go 堆）
 make godot-probe-main-macos      # 主场景启动探针（FOLDFLY_BRIDGE_PROBE=1）
-make godot-storage-test-macos    # 真实多进程存储/锁/回滚/持久化真相/每日挑战/持久 marker 恢复测试（377 断言）
+make godot-storage-test-macos    # 真实多进程存储/锁/回滚/持久化真相/每日挑战/持久 marker/覆盖同步恢复测试（411 断言）
 make godot-playthrough-macos     # 无头场景全流程（963 断言，FOLDFLY_REDUCE_MOTION=1）
 make godot-test-macos            # 以上探针 + 场景测试
 make godot-export-macos          # build/desktop-macos/FoldFly.app（ad-hoc 签名）
@@ -91,6 +91,9 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.3.
   `bytes.Equal` 相等）→ 清除标记。发布前任何失败主档/备份保持原样并清理标记（含备份轮换/归档的回滚）；
   发布后目录同步失败返回 `OK=true,Published=true` 并带警告；发布后回读/字节/标记清理失败返回
   `OK=false,Published=true,MainChanged=true,Status=unconfirmed,Frozen=true`，标记保留，重启后仍冻结。
+  marker 替换后 `marker_dir_sync` 失败时，只有“已确认清理 marker（删除+目录同步+不存在确认）且主/备份字节与预检一致”
+  才返回普通 `failed`；清理/同步失败会尝试恢复 marker 证据、冻结当前 Store/Session 并禁止后续写，重启读取同一 marker 保持冻结；
+  `dir_sync + verify_final` 复合失败仍为 unconfirmed 冻结（Warning 与 Error 同时保留）。
   主档损坏/为空时从备份恢复并告警，下次成功保存把损坏主档归档为 `foldfly_save.corrupt-*`（归档失败中止保存、保留主档）。
 - 持久待确认标记：`Open` 读取标记（损坏/符号链接/超大 fail-closed 冻结）；`Recover` 要求 entries 摘要与原始
   `rawSHA256` 均匹配才清除标记解锁；`AcceptCurrent` 接受可解析的当前主档并把标记归档为
@@ -122,6 +125,7 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.3.
 - 已知 F4：全新 `.godot` 的首次无头 `--import` 在编辑器退出时信号 11（exit 134），最小复现指向
   godot-go v0.3.75 `ClassDBRegisterClass` 与 Godot 4.8 headless 编辑器退出交互；导入产物有效，第二次导入退出 0，
   运行与导出应用稳定。详见 `docs/2026-12-24-FoldFly-macOS阶段2执行记录.md`。
+- 阶段 6（待确认标记事务整改）详情见 `docs/2026-12-24-FoldFly-macOS阶段6执行记录.md`。
 - 阶段 3 详情与证据见 `docs/2026-12-24-FoldFly-macOS阶段3执行记录.md`；
   阶段 4（事务真相修复 + 每日挑战）见 `docs/2026-12-24-FoldFly-macOS阶段4执行记录.md`。
 - 阶段 4 观察到 1 次无头 playthrough 中 Go 运行时 `fatal error: invalid pointer found on stack`

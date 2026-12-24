@@ -274,6 +274,10 @@ func (s *Store) hook(stage string) error {
 }
 
 // SetHook installs or clears the test-only fault hook under the store mutex.
+// Fault hooks run while the Store mutex is held; they MUST NOT call methods on
+// the same Store (Save/Recover/Load/Close/SetHook/...), which would self-deadlock
+// because sync.Mutex is not reentrant. Hooks are for file/ports/fault injection
+// only and are nil in production.
 func (s *Store) SetHook(h FaultHook) {
 	s.mu.Lock()
 	s.Hook = h
@@ -806,16 +810,47 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	// explicit verify/accept/restore decision; a pre-publish failure removes
 	// the marker so the untouched main/backup are not falsely frozen.
 	markerWritten := false
+	var markerRaw []byte
+	sameAsPreflight := func() bool {
+		return sameFileBytes(mainPath, mainExists, mainRaw) && sameFileBytes(backupPath, bakExists, bakRaw)
+	}
 	preFail := func(msg string) SaveResult {
 		if markerWritten {
-			if cerr := s.clearPendingMarkerLocked(); cerr != nil {
-				msg += "；待确认标记清理失败（仍写入冻结）: " + cerr.Error()
-				res.Status = SaveStatusFrozen
-				res.NeedsRecovery = true
-				res.Frozen = true
-				res.EntriesDigest = entriesDigest(entries)
-				s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: res.EntriesDigest, rawSHA256: sha256Hex(raw), fromMarker: true}
+			cleaned, detail := s.removePendingMarkerConfirmedLocked(markerRaw)
+			unchanged := sameAsPreflight()
+			if cleaned && s.markerAbsentLocked() && unchanged {
+				markerWritten = false
+				res.Status = SaveStatusFailed
+				res.Published = false
+				res.MainChanged = false
+				res.Frozen = false
+				res.NeedsRecovery = false
+				res.Error = msg
+				s.fillHashes(&res, mainPath, backupPath)
+				return res
 			}
+			// Not a clean, verified pre-publish failure: keep the durable marker
+			// (reinstall as evidence if cleanup removed it) and freeze memory.
+			if s.markerAbsentLocked() {
+				_ = s.reinstallPendingMarkerLocked(markerRaw)
+			}
+			reason := detail
+			if !unchanged {
+				if reason != "" {
+					reason += "；"
+				}
+				reason += "主存档或备份字节与写入前不一致"
+			}
+			if reason != "" {
+				msg += "；预发布失败未能确认清理/回滚（写入冻结）: " + reason
+			}
+			res.Status = SaveStatusFrozen
+			res.Published = false
+			res.MainChanged = false
+			res.NeedsRecovery = true
+			res.Frozen = true
+			res.EntriesDigest = entriesDigest(entries)
+			s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: res.EntriesDigest, rawSHA256: sha256Hex(raw), fromMarker: true}
 			markerWritten = false
 		}
 		res.Error = msg
@@ -832,9 +867,69 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	if bakExists {
 		marker.PrevBackupSHA256 = sha256Hex(bakRaw)
 	}
-	if merr := s.writePendingMarkerLocked(marker); merr != nil {
+	installed, mraw, merr := s.writePendingMarkerLocked(marker)
+	markerRaw = mraw
+	if merr != nil {
 		cleanupTmp()
-		res.Error = "待确认保存标记写入失败，主存档与备份未修改: " + merr.Error()
+		if !installed {
+			if s.markerAbsentLocked() {
+				res.Status = SaveStatusFailed
+				res.Published = false
+				res.MainChanged = false
+				res.Frozen = false
+				res.NeedsRecovery = false
+				res.Error = "待确认保存标记写入失败，主存档与备份未修改: " + merr.Error()
+				s.fillHashes(&res, mainPath, backupPath)
+				return res
+			}
+			// A marker path exists although this attempt did not install it:
+			// never delete unknown evidence; freeze conservatively.
+			s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: entriesDigest(entries), rawSHA256: sha256Hex(raw), fromMarker: true}
+			res.Status = SaveStatusFrozen
+			res.Published = false
+			res.MainChanged = false
+			res.NeedsRecovery = true
+			res.Frozen = true
+			res.EntriesDigest = entriesDigest(entries)
+			res.Error = "待确认保存标记写入失败但磁盘存在标记，写入已冻结（主存档与备份未修改）: " + merr.Error()
+			s.fillHashes(&res, mainPath, backupPath)
+			return res
+		}
+		// The marker was replaced onto disk, then dir sync failed. Attempt a
+		// confirmed cleanup; return an ordinary pre-publish failure ONLY if the
+		// marker is provably gone and main/backup bytes are unchanged.
+		cleaned, detail := s.removePendingMarkerConfirmedLocked(mraw)
+		unchanged := sameAsPreflight()
+		if cleaned && s.markerAbsentLocked() && unchanged {
+			res.Status = SaveStatusFailed
+			res.Published = false
+			res.MainChanged = false
+			res.Frozen = false
+			res.NeedsRecovery = false
+			res.Error = "待确认保存标记目录同步失败，已确认清理标记且主存档与备份未修改: " + merr.Error()
+			s.fillHashes(&res, mainPath, backupPath)
+			return res
+		}
+		if s.markerAbsentLocked() {
+			_ = s.reinstallPendingMarkerLocked(mraw)
+		}
+		reason := detail
+		if cleaned && !unchanged {
+			reason = "预检后主存档或备份字节发生变化"
+		}
+		s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: entriesDigest(entries), rawSHA256: sha256Hex(raw), fromMarker: true}
+		res.Status = SaveStatusFrozen
+		res.Published = false
+		res.MainChanged = false
+		res.Confirmed = false
+		res.NeedsRecovery = true
+		res.Frozen = true
+		res.EntriesDigest = entriesDigest(entries)
+		res.Error = "待确认保存标记目录同步失败且无法确认清理，写入已冻结（主存档与备份未修改，标记证据保留）: " + merr.Error()
+		if reason != "" {
+			res.Error += "；" + reason
+		}
+		s.fillHashes(&res, mainPath, backupPath)
 		return res
 	}
 	markerWritten = true
@@ -967,10 +1062,14 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	if !entriesEqual(finalParsed.Entries, entries) {
 		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读 entries 与预期不一致（备份保留上一有效版本）")
 	}
-	// Confirmed bytes: clear the durable marker. If cleanup fails the publish
-	// stays unconfirmed/frozen so the next start cannot silently bypass it.
-	if cerr := s.clearPendingMarkerLocked(); cerr != nil {
-		return s.markUnconfirmed(&res, entries, raw, "主存档已写入并核对一致，但待确认标记清理失败（写入冻结，故障证据保留）: "+cerr.Error())
+	// Confirmed bytes: clear the durable marker with proof of deletion. A
+	// cleanup/sync failure restores the marker bytes as evidence and keeps the
+	// publish unconfirmed/frozen so the next start cannot bypass it silently.
+	if cleaned, detail := s.removePendingMarkerConfirmedLocked(markerRaw); !cleaned {
+		if s.markerAbsentLocked() {
+			_ = s.reinstallPendingMarkerLocked(markerRaw)
+		}
+		return s.markUnconfirmed(&res, entries, raw, "主存档已写入并核对一致，但待确认标记清理失败（写入冻结，故障证据保留）: "+detail)
 	}
 	res.OK = true
 	res.Status = SaveStatusSaved
@@ -1051,8 +1150,12 @@ func (s *Store) Recover() RecoverResult {
 		res.Error = fmt.Sprintf("主存档字节与待确认写入不一致（期望 %s，实际 %s）；业务内容可能相同但元数据/尾随字节不同，继续保持写入冻结，原备份保留", s.pending.rawSHA256, res.MainSHA256)
 		return res
 	}
-	if cerr := s.clearPendingMarkerLocked(); cerr != nil {
-		res.Error = "主档摘要已一致，但归档/删除待确认标记失败，继续保持写入冻结: " + cerr.Error()
+	mRaw := s.pendingMarkerRawLocked()
+	if cleaned, detail := s.removePendingMarkerConfirmedLocked(mRaw); !cleaned {
+		if s.markerAbsentLocked() {
+			_ = s.reinstallPendingMarkerLocked(mRaw)
+		}
+		res.Error = "主档摘要已一致，但清理待确认标记失败，继续保持写入冻结: " + detail
 		return res
 	}
 	s.pending = nil
@@ -1063,6 +1166,19 @@ func (s *Store) Recover() RecoverResult {
 	res.Frozen = false
 	res.Notice = "已重新加载主存档并核对摘要一致，写入已恢复"
 	return res
+}
+
+// sameFileBytes reports whether path has exactly the expected existence and
+// byte content, read through safeRead (bounded, no-follow).
+func sameFileBytes(path string, exists bool, orig []byte) bool {
+	ex, raw, unsafe, err := safeRead(path, MaxLoadBytes)
+	if unsafe != "" || err != nil || ex != exists {
+		return false
+	}
+	if !exists {
+		return true
+	}
+	return bytes.Equal(raw, orig)
 }
 
 func (s *Store) fillHashes(res *SaveResult, mainPath, backupPath string) {

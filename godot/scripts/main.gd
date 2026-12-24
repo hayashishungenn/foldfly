@@ -944,10 +944,14 @@ func _reset_store_choice() -> void:
 		_restore_backup_button.text = "恢复已验证备份"
 
 func _on_reload_store() -> void:
+	if _read_only:
+		return
 	_reset_store_choice()
 	_act({"type": "reload_store"})
 
 func _on_accept_store() -> void:
+	if _read_only:
+		return
 	if _store_choice_armed != "accept":
 		_store_choice_armed = "accept"
 		_accept_store_button.text = "再次点击确认接受当前主档"
@@ -957,6 +961,8 @@ func _on_accept_store() -> void:
 	_act({"type": "accept_store"})
 
 func _on_restore_backup() -> void:
+	if _read_only:
+		return
 	if _store_choice_armed != "restore":
 		_store_choice_armed = "restore"
 		_restore_backup_button.text = "再次点击确认恢复备份"
@@ -1085,10 +1091,13 @@ func _render_notice() -> void:
 		_frozen_badge.visible = _persist_frozen
 	if _reload_store_button != null:
 		_reload_store_button.visible = _persist_frozen
+		_reload_store_button.disabled = _read_only
 	if _accept_store_button != null:
 		_accept_store_button.visible = _persist_frozen
+		_accept_store_button.disabled = _read_only
 	if _restore_backup_button != null:
 		_restore_backup_button.visible = _persist_frozen
+		_restore_backup_button.disabled = _read_only
 	if not _persist_frozen and _store_choice_armed != "":
 		_reset_store_choice()
 
@@ -1105,6 +1114,8 @@ func _apply_state(_animate_enter: bool) -> void:
 	_state_notice_tone = str(state.get("noticeTone", "info"))
 	_render_notice()
 	var changed: bool = screen != _current_screen
+	if changed and _store_choice_armed != "":
+		_reset_store_choice()
 	_current_screen = screen
 	if screen != "fold":
 		_stop_auto()

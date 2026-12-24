@@ -38,6 +38,8 @@ package main
 import "C"
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -582,6 +584,18 @@ func persistOutcomeFromSave(res desktopstore.SaveResult) desktop.PersistOutcome 
 	return out
 }
 
+func digestOfEntries(entries map[string]string) string {
+	if entries == nil {
+		return ""
+	}
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func persistOutcomeFromRecover(res desktopstore.RecoverResult) desktop.PersistOutcome {
 	out := desktop.PersistOutcome{
 		RecoveredEntries: res.Entries,
@@ -592,14 +606,15 @@ func persistOutcomeFromRecover(res desktopstore.RecoverResult) desktop.PersistOu
 		BackupSHA256:     res.BackupSHA256,
 		EntriesDigest:    res.EntriesDigest,
 	}
-	contradiction := res.Frozen || res.NeedsRecovery || res.Error != "" || res.EntriesDigest == "" || res.MainSHA256 == ""
+	contradiction := res.Frozen || res.NeedsRecovery || res.Error != "" || res.EntriesDigest == "" || res.MainSHA256 == "" || res.ExpectedMainSHA256 == "" || res.Entries == nil || digestOfEntries(res.Entries) != res.EntriesDigest
 	switch {
-	case res.OK && res.Recovered && !contradiction && res.ExpectedEntriesDigest != "" && res.EntriesDigest == res.ExpectedEntriesDigest:
+	case res.OK && res.Recovered && !contradiction && res.MatchesPending && res.ExpectedEntriesDigest != "" && res.EntriesDigest == res.ExpectedEntriesDigest:
 		out.Status = "recovered"
 		out.OK = true
 		out.Recovered = true
 		out.Confirmed = true
-	case res.OK && !res.Recovered && !res.Frozen && !res.NeedsRecovery && res.Error == "" && res.EntriesDigest != "":
+	case res.OK && !res.Recovered && !res.Frozen && !res.NeedsRecovery && res.Error == "" && res.EntriesDigest != "" &&
+		!res.MatchesPending && res.ExpectedEntriesDigest == "" && res.ExpectedMainSHA256 == "":
 		// A clean reload with no pending publish: explicitly "no_recovery",
 		// never disguised as saved/confirmed and never able to lift a freeze.
 		out.Status = "no_recovery"
@@ -643,7 +658,9 @@ func persistOutcomeFromRecoveryChoice(res desktopstore.RecoverResult) desktop.Pe
 		BackupSHA256:     res.BackupSHA256,
 		EntriesDigest:    res.EntriesDigest,
 	}
-	if res.OK && res.Recovered && (res.Accepted || res.Restored) && !res.Frozen && !res.NeedsRecovery && res.Error == "" && res.EntriesDigest != "" {
+	if res.OK && res.Recovered && (res.Accepted != res.Restored) && (res.Accepted || res.Restored) &&
+		!res.Frozen && !res.NeedsRecovery && res.Error == "" && res.EntriesDigest != "" && res.MainSHA256 != "" &&
+		res.Entries != nil && digestOfEntries(res.Entries) == res.EntriesDigest {
 		out.Status = "recovered"
 		out.OK = true
 		out.Recovered = true

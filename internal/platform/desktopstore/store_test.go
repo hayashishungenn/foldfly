@@ -1125,3 +1125,334 @@ func TestPendingMarkerWriteFailuresAndCorruptMarker(t *testing.T) {
 		}
 	})
 }
+
+func TestMarkerDirSyncFailureTruthAndCompositeFailures(t *testing.T) {
+	setup := func(t *testing.T) (*Store, string, string, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		if r := s.Save(map[string]string{"v": "2"}); !r.OK {
+			t.Fatal(r)
+		}
+		return s, dir, filepath.Join(dir, SaveName), filepath.Join(dir, BackupName), filepath.Join(dir, PendingName)
+	}
+	t.Run("marker_dir_sync_fail_cleanup_success_is_plain_failure", func(t *testing.T) {
+		s, dir, mainPath, bakPath, markerPath := setup(t)
+		mainHash, bakHash := mustHash(t, mainPath), mustHash(t, bakPath)
+		s.SetHook(func(stage string) error {
+			if stage == "marker_dir_sync" {
+				return errors.New("injected-marker-dir-sync")
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "3"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusFailed || r.Published || r.MainChanged || r.Frozen || r.NeedsRecovery {
+			t.Fatalf("cleanup success must be plain pre-publish failure: %+v", r)
+		}
+		if !strings.Contains(r.Error, "已确认清理标记") {
+			t.Fatalf("error should state confirmed cleanup: %q", r.Error)
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker should be absent after confirmed cleanup: %v", err)
+		}
+		if mustHash(t, mainPath) != mainHash || mustHash(t, bakPath) != bakHash {
+			t.Fatal("cleanup-success failure modified main/backup")
+		}
+		if left := tempLeftovers(t, dir); len(left) != 0 {
+			t.Fatalf("cleanup-success failure left temp files: %v", left)
+		}
+		// Current instance and restart agree: not frozen, marker absent.
+		if r2 := s.Save(map[string]string{"v": "3"}); !r2.OK || !r2.Confirmed {
+			t.Fatalf("save after confirmed cleanup failure should work: %+v", r2)
+		}
+		s.Close()
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.OK || l.Frozen || l.NeedsRecovery || l.Entries["v"] != "3" {
+			t.Fatalf("restart after cleanup-success failure must not freeze: %+v", l)
+		}
+		s2.Close()
+	})
+	t.Run("marker_dir_sync_fail_cleanup_sync_fail_freezes_with_marker", func(t *testing.T) {
+		s, dir, mainPath, bakPath, markerPath := setup(t)
+		mainHash, bakHash := mustHash(t, mainPath), mustHash(t, bakPath)
+		s.SetHook(func(stage string) error {
+			switch stage {
+			case "marker_dir_sync", "marker_clear_dir_sync":
+				return errors.New("injected-" + stage)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "3"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusFrozen || r.Published || r.MainChanged || !r.Frozen || !r.NeedsRecovery {
+			t.Fatalf("cleanup sync failure must freeze: %+v", r)
+		}
+		if !strings.Contains(r.Error, "写入已冻结") || !strings.Contains(r.Error, "标记证据") {
+			t.Fatalf("frozen error must explain evidence retention: %q", r.Error)
+		}
+		if r.EntriesDigest == "" {
+			t.Fatalf("frozen result needs expected digest: %+v", r)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("marker evidence must remain on disk after cleanup sync failure: %v", err)
+		}
+		if mustHash(t, mainPath) != mainHash || mustHash(t, bakPath) != bakHash {
+			t.Fatal("cleanup sync failure modified main/backup")
+		}
+		pending, digest := s.PendingInfo()
+		if !pending || digest != r.EntriesDigest {
+			t.Fatalf("in-memory pending must match disk marker: pending=%v digest=%s want=%s", pending, digest, r.EntriesDigest)
+		}
+		if r2 := s.Save(map[string]string{"v": "4"}); r2.OK || r2.Status != SaveStatusFrozen {
+			t.Fatalf("subsequent save must be refused frozen: %+v", r2)
+		}
+		if mustHash(t, mainPath) != mainHash || mustHash(t, bakPath) != bakHash {
+			t.Fatal("frozen refusal modified main/backup")
+		}
+		s.Close()
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.OK || !l.Frozen || !l.NeedsRecovery || l.PendingDigest != r.EntriesDigest || l.PendingState != PendingStateStuck || l.Entries["v"] != "2" {
+			t.Fatalf("restart after cleanup sync failure must agree frozen+pending: %+v", l)
+		}
+		acc := s2.AcceptCurrent()
+		if !acc.OK || !acc.Accepted || acc.Frozen || acc.Entries["v"] != "2" {
+			t.Fatalf("explicit accept should recover evidence-frozen store: %+v", acc)
+		}
+		s2.Close()
+	})
+	t.Run("marker_dir_sync_fail_cleanup_remove_fail_freezes_with_marker", func(t *testing.T) {
+		s, dir, mainPath, bakPath, markerPath := setup(t)
+		mainHash, bakHash := mustHash(t, mainPath), mustHash(t, bakPath)
+		s.SetHook(func(stage string) error {
+			switch stage {
+			case "marker_dir_sync", "marker_clear":
+				return errors.New("injected-" + stage)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "3"})
+		s.SetHook(nil)
+		if r.Status != SaveStatusFrozen || !r.Frozen || !r.NeedsRecovery || !strings.Contains(r.Error, "写入已冻结") {
+			t.Fatalf("cleanup remove failure must freeze: %+v", r)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("marker must remain when cleanup remove fails: %v", err)
+		}
+		if mustHash(t, mainPath) != mainHash || mustHash(t, bakPath) != bakHash {
+			t.Fatal("cleanup remove failure modified main/backup")
+		}
+		s.Close()
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.Frozen || l.PendingDigest != r.EntriesDigest || l.PendingState != PendingStateStuck {
+			t.Fatalf("restart must agree frozen after cleanup remove failure: %+v", l)
+		}
+		s2.Close()
+	})
+	t.Run("dir_sync_plus_verify_final_composite_failure", func(t *testing.T) {
+		s, _, mainPath, bakPath, markerPath := setup(t)
+		s.SetHook(func(stage string) error {
+			switch stage {
+			case "dir_sync", "verify_final":
+				return errors.New("injected-" + stage)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "3"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusUnconfirmed || !r.Published || !r.MainChanged || r.Confirmed || !r.Frozen || !r.NeedsRecovery {
+			t.Fatalf("dir_sync+verify_final must be unconfirmed frozen: %+v", r)
+		}
+		if !strings.Contains(r.Warning, "目录同步失败") || !strings.Contains(r.Error, "回读校验失败") {
+			t.Fatalf("composite failure must keep both warning and error: warning=%q error=%q", r.Warning, r.Error)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("composite failure marker missing: %v", err)
+		}
+		if !strings.Contains(mustRead(t, mainPath), `"v":"3"`) || !strings.Contains(mustRead(t, bakPath), `"v":"2"`) {
+			t.Fatal("composite failure published main/backup content wrong")
+		}
+		if r2 := s.Save(map[string]string{"v": "4"}); r2.Status != SaveStatusFrozen {
+			t.Fatalf("save after composite failure must be frozen: %+v", r2)
+		}
+		rec := s.Recover()
+		if !rec.OK || !rec.Recovered || rec.Frozen || rec.Entries["v"] != "3" {
+			t.Fatalf("recover after composite failure should unlock verified publish: %+v", rec)
+		}
+		if r3 := s.Save(map[string]string{"v": "4"}); !r3.OK || !r3.Confirmed {
+			t.Fatalf("save after composite recovery failed: %+v", r3)
+		}
+		s.Close()
+	})
+	t.Run("archive_collision_over_999_never_overwrites_evidence", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		at := time.Unix(1798100000, 0).UTC()
+		s.Now = func() time.Time { return at }
+		stamp := at.Unix()
+		prefix := "foldfly_save.pending-resolved"
+		for i := 0; i < 1000; i++ {
+			name := fmt.Sprintf("%s-%d.json", prefix, stamp)
+			if i > 0 {
+				name = fmt.Sprintf("%s-%d-%d.json", prefix, stamp, i)
+			}
+			writeFile(t, filepath.Join(dir, name), fmt.Sprintf("evidence-%d", i))
+		}
+		markerPath := filepath.Join(dir, PendingName)
+		writeFile(t, markerPath, `{"marker":"raw"}`)
+		archived, err := s.archivePendingMarkerLocked(prefix)
+		if err != nil {
+			t.Fatalf("archive fallback failed: %v", err)
+		}
+		if archived == fmt.Sprintf("%s-%d-999.json", prefix, stamp) {
+			t.Fatalf("archive overwrote last colliding evidence file: %s", archived)
+		}
+		if !strings.Contains(archived, "-u") {
+			t.Fatalf("expected unique -u fallback name, got %s", archived)
+		}
+		if mustRead(t, filepath.Join(dir, fmt.Sprintf("%s-%d-999.json", prefix, stamp))) != "evidence-999" {
+			t.Fatal("colliding evidence file 999 was overwritten")
+		}
+		if mustRead(t, filepath.Join(dir, archived)) != `{"marker":"raw"}` {
+			t.Fatal("marker bytes not preserved in fallback archive")
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker path should be renamed away: %v", err)
+		}
+		s.Close()
+	})
+	t.Run("restore_backup_failure_removes_redundant_conflict_copy", func(t *testing.T) {
+		s, dir, mainPath, bakPath, _ := setup(t)
+		mainHash, bakHash := mustHash(t, mainPath), mustHash(t, bakPath)
+		s.pending = &pendingPublish{entriesDigest: "d", rawSHA256: "h", fromMarker: true}
+		s.SetHook(func(stage string) error {
+			if stage == "restore_rename" {
+				return errors.New("injected-restore-rename")
+			}
+			return nil
+		})
+		res := s.RestoreBackup()
+		s.SetHook(nil)
+		if res.OK || res.Restored || !res.Frozen || !res.NeedsRecovery || !strings.Contains(res.Error, "恢复替换主存档失败") {
+			t.Fatalf("restore rename failure must stay frozen: %+v", res)
+		}
+		if mustHash(t, mainPath) != mainHash || mustHash(t, bakPath) != bakHash {
+			t.Fatal("failed restore modified main/backup")
+		}
+		if s.pending == nil {
+			t.Fatal("failed restore cleared pending state")
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "foldfly_save.conflict-") {
+				t.Fatalf("failed restore left redundant conflict copy: %s", e.Name())
+			}
+		}
+		s.Close()
+	})
+}
+
+// Stage 6 extension: real directory-sync failure while clearing the marker
+// after a confirmed publish (or verified recovery) must restore marker
+// evidence and keep/freeze state consistently across restart.
+func TestMarkerClearDirSyncFailureKeepsEvidenceAndFreeze(t *testing.T) {
+	t.Run("confirmed_publish_clear_sync_fail", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		if r := s.Save(map[string]string{"v": "2"}); !r.OK {
+			t.Fatal(r)
+		}
+		mainPath := filepath.Join(dir, SaveName)
+		markerPath := filepath.Join(dir, PendingName)
+		s.SetHook(func(stage string) error {
+			if stage == "marker_clear_dir_sync" {
+				return errors.New("injected-clear-sync")
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "3"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusUnconfirmed || !r.Published || !r.Frozen || !r.NeedsRecovery || !strings.Contains(r.Error, "标记清理失败") {
+			t.Fatalf("clear-sync failure after confirmed publish must be unconfirmed/frozen: %+v", r)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("marker evidence must be restored after clear-sync failure: %v", err)
+		}
+		if !strings.Contains(mustRead(t, mainPath), `"v":"3"`) {
+			t.Fatal("confirmed main content missing")
+		}
+		if r2 := s.Save(map[string]string{"v": "4"}); r2.Status != SaveStatusFrozen {
+			t.Fatalf("save after clear-sync failure must stay frozen: %+v", r2)
+		}
+		s.Close()
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.OK || !l.Frozen || l.PendingState != PendingStateReady || l.Entries["v"] != "3" {
+			t.Fatalf("restart after clear-sync failure must be frozen verified: %+v", l)
+		}
+		rec := s2.Recover()
+		if !rec.OK || !rec.Recovered || rec.Frozen || rec.Entries["v"] != "3" {
+			t.Fatalf("recover after clear-sync failure should unlock: %+v", rec)
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker should be gone after clean recovery: %v", err)
+		}
+		s2.Close()
+	})
+	t.Run("recover_clear_sync_fail_keeps_freeze_and_marker", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.SetHook(func(stage string) error {
+			if stage == "marker_clear_dir_sync" {
+				return errors.New("injected-clear-sync")
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.Status != SaveStatusUnconfirmed || !r.Frozen {
+			t.Fatalf("setup unconfirmed failed: %+v", r)
+		}
+		markerPath := filepath.Join(dir, PendingName)
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("setup marker missing: %v", err)
+		}
+		s.SetHook(func(stage string) error {
+			if stage == "marker_clear_dir_sync" {
+				return errors.New("injected-clear-sync")
+			}
+			return nil
+		})
+		rec := s.Recover()
+		s.SetHook(nil)
+		if rec.OK || rec.Recovered || !rec.Frozen || !rec.NeedsRecovery || !strings.Contains(rec.Error, "清理待确认标记失败") {
+			t.Fatalf("recover clear-sync failure must stay frozen: %+v", rec)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("recover clear-sync failure must keep marker evidence: %v", err)
+		}
+		if r2 := s.Save(map[string]string{"v": "3"}); r2.Status != SaveStatusFrozen {
+			t.Fatalf("save after failed recover clear must stay frozen: %+v", r2)
+		}
+		rec2 := s.Recover()
+		if !rec2.OK || !rec2.Recovered || rec2.Frozen || rec2.Entries["v"] != "2" {
+			t.Fatalf("second recover after fault cleared should unlock: %+v", rec2)
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker should be gone after second recover: %v", err)
+		}
+		s.Close()
+	})
+}

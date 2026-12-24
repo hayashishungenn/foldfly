@@ -1602,6 +1602,11 @@ func TestPersistOutcomeContradictionsAreConservative(t *testing.T) {
 			if got.Error == "" && got.Status != "frozen" {
 				t.Fatalf("contradiction must explain itself: %+v", got)
 			}
+			if tc.name == "unknown_status_frozen" || tc.name == "unknown_status_plain" {
+				if !strings.Contains(got.Error, "weird") {
+					t.Fatalf("unknown status message must preserve original status name: %q", got.Error)
+				}
+			}
 		})
 	}
 
@@ -1706,13 +1711,13 @@ func TestStartPersistFrozenAndExplicitRecoveryChoices(t *testing.T) {
 	s.SetStoreRecovery(func() PersistOutcome {
 		choiceCalls++
 		if acceptOK {
-			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, Notice: "已接受经校验的当前主档并重新加载，写入冻结已解除"}
+			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, EntriesDigest: storageEntriesDigest(map[string]string{}), MainSHA256: "main-hash", Notice: "已接受经校验的当前主档并重新加载，写入冻结已解除"}
 		}
 		return PersistOutcome{Status: "unconfirmed", OK: false, NeedsRecovery: true, Frozen: true, Error: "当前主档无法解析，拒绝接受"}
 	}, func() PersistOutcome {
 		choiceCalls++
 		if restoreOK {
-			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, Notice: "已恢复已验证备份到主档并重新加载，写入冻结已解除"}
+			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, EntriesDigest: storageEntriesDigest(map[string]string{}), MainSHA256: "main-hash", Notice: "已恢复已验证备份到主档并重新加载，写入冻结已解除"}
 		}
 		return PersistOutcome{Status: "unconfirmed", OK: false, NeedsRecovery: true, Frozen: true, Error: "备份损坏"}
 	})
@@ -1744,10 +1749,121 @@ func TestStartPersistFrozenAndExplicitRecoveryChoices(t *testing.T) {
 	s2.StartPersistFrozen("d2", "冻结")
 	acceptOK = true
 	s2.SetStoreRecovery(func() PersistOutcome {
-		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, Notice: "已接受经校验的当前主档并重新加载，写入冻结已解除"}
+		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, EntriesDigest: storageEntriesDigest(map[string]string{}), MainSHA256: "main-hash", Notice: "已接受经校验的当前主档并重新加载，写入冻结已解除"}
 	}, nil)
 	outAcc, err := s2.Act(Action{Type: "accept_store"})
 	if err != nil || outAcc.PersistFrozen || outAcc.State.Screen != ScreenHome || !strings.Contains(outAcc.State.Notice, "接受经校验的当前主档") {
 		t.Fatalf("accept choice failed: out=%+v err=%v", outAcc.Persist, err)
+	}
+}
+
+// Stage 6 P2-2: explicit recovery choices must reject wrong/empty digests,
+// missing main hash, and contradictory accept/restore flags.
+func TestRecoverByChoiceDigestDefense(t *testing.T) {
+	base := PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{"a": "1"}, EntriesDigest: storageEntriesDigest(map[string]string{"a": "1"}), MainSHA256: "main-hash", Notice: "ok"}
+	cases := []struct {
+		name string
+		mod  func(p *PersistOutcome)
+	}{
+		{"wrong_digest", func(p *PersistOutcome) { p.EntriesDigest = "wrong" }},
+		{"empty_digest", func(p *PersistOutcome) { p.EntriesDigest = "" }},
+		{"digest_of_other_entries", func(p *PersistOutcome) { p.EntriesDigest = storageEntriesDigest(map[string]string{"a": "2"}) }},
+		{"empty_main_sha", func(p *PersistOutcome) { p.MainSHA256 = "" }},
+		{"nil_entries", func(p *PersistOutcome) { p.RecoveredEntries = nil }},
+		{"not_recovered_flag", func(p *PersistOutcome) { p.Recovered = false }},
+		{"ok_false", func(p *PersistOutcome) { p.OK = false }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSession(nil)
+			s.StartPersistFrozen("expected", "冻结")
+			cbCalls := 0
+			s.SetStoreRecovery(func() PersistOutcome {
+				cbCalls++
+				p := base
+				tc.mod(&p)
+				return p
+			}, nil)
+			out, err := s.Act(Action{Type: "accept_store"})
+			if err == nil || !out.PersistFrozen || out.Persist.Status != "unconfirmed" || cbCalls != 1 {
+				t.Fatalf("%s must be rejected and stay frozen: out=%+v err=%v", tc.name, out.Persist, err)
+			}
+			if strings.Contains(out.State.Notice, "已接受") || strings.Contains(out.State.Notice, "已恢复") {
+				t.Fatalf("%s unexpectedly applied notice: %q", tc.name, out.State.Notice)
+			}
+			if _, err := s.Act(Action{Type: "restore_backup_store"}); err == nil {
+				t.Fatalf("%s: restore with nil callback must fail frozen", tc.name)
+			}
+		})
+	}
+	// Sanity: the base outcome with correct digest/main hash does unlock.
+	s := NewSession(nil)
+	s.StartPersistFrozen("expected", "冻结")
+	s.SetStoreRecovery(func() PersistOutcome { return base }, nil)
+	out, err := s.Act(Action{Type: "accept_store"})
+	if err != nil || out.PersistFrozen || out.Persist.Status != "recovered" || len(s.StorageSnapshot()) != 1 {
+		t.Fatalf("valid choice should unlock: out=%+v err=%v", out.Persist, err)
+	}
+}
+
+// Stage 6 P1: a rolled-back transaction whose persistence outcome is frozen
+// (marker dir-sync failed and cleanup could not be confirmed) must leave the
+// session frozen so non-dirty/next-write behavior agrees with the Store.
+func TestFailedPersistWithFrozenOutcomeFreezesSession(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	mode := "ok"
+	calls := 0
+	var pendingEntries map[string]string
+	s.SetPersist(func(entries map[string]string) PersistOutcome {
+		calls++
+		if mode == "ok" {
+			return PersistOutcome{Status: "saved", OK: true, Published: true, Confirmed: true}
+		}
+		pendingEntries = map[string]string{}
+		for k, v := range entries {
+			pendingEntries[k] = v
+		}
+		return PersistOutcome{Status: "frozen", NeedsRecovery: true, Frozen: true, EntriesDigest: storageEntriesDigest(entries), Error: "待确认保存标记目录同步失败且无法确认清理，写入已冻结"}
+	}, nil)
+	s.SetStoreRecovery(func() PersistOutcome {
+		// Stub: accept old main entries (stored snapshot) as verified.
+		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, EntriesDigest: storageEntriesDigest(map[string]string{}), MainSHA256: "m", Notice: "已接受经校验的当前主档并重新加载，写入冻结已解除"}
+	}, nil)
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	before := fingerprint(t, s)
+	mode = "frozen"
+	c1 := calls
+	out, err := s.Act(Action{Type: "fold_next"})
+	if err == nil || !strings.Contains(err.Error(), "已回滚") || !out.PersistFrozen || out.Persist.Status != "frozen" || out.State.Step != 0 {
+		t.Fatalf("frozen persist failure must roll back state but freeze session: out=%+v err=%v", out.Persist, err)
+	}
+	if calls != c1+1 || storageEntriesDigest(pendingEntries) != out.Persist.EntriesDigest {
+		t.Fatalf("unexpected persist call/digest: calls=%d digest=%s", calls, out.Persist.EntriesDigest)
+	}
+	if fingerprint(t, s) != before {
+		t.Fatalf("frozen persist failure mutated in-memory state")
+	}
+	// Non-dirty action keeps advertising frozen state.
+	outNav, err := s.Act(Action{Type: "open_history"})
+	if err != nil || !outNav.PersistFrozen || outNav.Persist.Status != "frozen" || outNav.State.Screen != ScreenHistory {
+		t.Fatalf("non-dirty action must keep frozen session advertising frozen: out=%+v err=%v", outNav.Persist, err)
+	}
+	// Next dirty action is refused without calling persist again.
+	c2 := calls
+	if _, err := s.Act(Action{Type: "open_plane", PlaneID: "dart"}); err != nil {
+		t.Fatalf("open plane non-dirty while frozen failed: %v", err)
+	}
+	if _, err := s.Act(Action{Type: "begin_fold"}); err == nil || !strings.Contains(err.Error(), "冻结") {
+		t.Fatalf("dirty action after frozen persist failure must be refused frozen: %v", err)
+	}
+	if calls != c2 {
+		t.Fatalf("frozen rejection retried persist: calls=%d want %d", calls, c2)
+	}
+	// Explicit recovery choice still works and lifts the freeze.
+	outAcc := mustAct(t, s, Action{Type: "accept_store"})
+	if outAcc.PersistFrozen || outAcc.Persist.Status != "recovered" || outAcc.State.Screen != ScreenHome || len(s.StorageSnapshot()) != 0 {
+		t.Fatalf("accept after frozen persist failure failed: out=%+v", outAcc.Persist)
 	}
 }

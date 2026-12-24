@@ -407,7 +407,7 @@ func TestPendingMarkerCrashWindowsAcrossProcesses(t *testing.T) {
 	}
 	crash := func(t *testing.T, dir, stage string) {
 		t.Helper()
-		cmd := startHelper(t, helperSpec{mode: "crash_at", dir: dir, result: filepath.Join(ctlDir(t), stage+".json"), writer: "W", stage: stage})
+		cmd := startHelper(t, helperSpec{mode: "crash_at", dir: dir, result: filepath.Join(t.TempDir(), stage+".json"), writer: "W", stage: stage})
 		err := cmd.Wait()
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 99 {
@@ -458,9 +458,6 @@ func TestPendingMarkerCrashWindowsAcrossProcesses(t *testing.T) {
 		acc := s.AcceptCurrent()
 		if !acc.OK || !acc.Accepted || acc.Frozen || acc.Entries["v"] != "2" {
 			t.Fatalf("accept current after marker->prepublish crash failed: %+v", acc)
-		}
-		if os.Getenv("ZZ") == "1" {
-			t.Log("unreachable")
 		}
 		s.Close()
 	})
@@ -536,7 +533,7 @@ func TestPendingMarkerExternalOverwriteRecoveryChoices(t *testing.T) {
 			t.Fatal(r)
 		}
 		s.Close()
-		cmd := startHelper(t, helperSpec{mode: "crash_at", dir: dir, result: filepath.Join(ctlDir(t), "crash.json"), writer: "W", stage: "post_publish"})
+		cmd := startHelper(t, helperSpec{mode: "crash_at", dir: dir, result: filepath.Join(t.TempDir(), "crash.json"), writer: "W", stage: "post_publish"})
 		if err := cmd.Wait(); err == nil {
 			t.Fatal("helper should exit 99")
 		}
@@ -559,42 +556,30 @@ func TestPendingMarkerExternalOverwriteRecoveryChoices(t *testing.T) {
 		if rec := s.Recover(); rec.OK || rec.Recovered || !rec.Frozen {
 			t.Fatalf("Recover must refuse external content: %+v", rec)
 		}
-		if acc := s.AcceptCurrent(); !acc.OK || !acc.Accepted {
-			t.Fatalf("AcceptCurrent on valid external main failed: %+v", acc)
-		}
-		// Fresh crash state for RestoreBackup (AcceptCurrent above cleared marker).
-		s.Close()
-		dir2, extHash2 := seedAndCrash(t)
-		bakHash2 := mustHash(t, filepath.Join(dir2, BackupName))
-		s2 := newStore(t, dir2)
-		if l2 := s2.Load(); !l2.Frozen || l2.PendingState != PendingStateStuck {
-			t.Fatalf("setup restore frozen failed: %+v", l2)
-		}
-		rest := s2.RestoreBackup()
-		if !rest.OK || !rest.Restored || !rest.Recovered || rest.Frozen || rest.NeedsRecovery || rest.Entries["v"] != "2" || rest.MainSHA256 != bakHash2 || rest.BackupSHA256 != bakHash2 {
+		rest := s.RestoreBackup()
+		if !rest.OK || !rest.Restored || !rest.Recovered || rest.Frozen || rest.NeedsRecovery || rest.Entries["v"] != "2" || rest.MainSHA256 != bakHash || rest.BackupSHA256 != bakHash {
 			t.Fatalf("RestoreBackup failed: %+v", rest)
 		}
-		if mustHash(t, filepath.Join(dir2, SaveName)) != bakHash2 || mustHash(t, filepath.Join(dir2, BackupName)) != bakHash2 {
-			t.Fatalf("restored main/backup hashes wrong: main=%s bak=%s want=%s", mustHash(t, filepath.Join(dir2, SaveName)), mustHash(t, filepath.Join(dir2, BackupName)), bakHash2)
+		if mustHash(t, filepath.Join(dir, SaveName)) != bakHash || mustHash(t, filepath.Join(dir, BackupName)) != bakHash {
+			t.Fatalf("restored main/backup hashes wrong: main=%s bak=%s want=%s", mustHash(t, filepath.Join(dir, SaveName)), mustHash(t, filepath.Join(dir, BackupName)), bakHash)
 		}
-		if _, err := os.Stat(filepath.Join(dir2, PendingName)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(dir, PendingName)); !os.IsNotExist(err) {
 			t.Fatalf("marker still present after restore: %v", err)
 		}
 		// Conflict evidence file preserves the exact external main bytes.
 		foundConflict := false
-		entries, _ := os.ReadDir(dir2)
+		entries, _ := os.ReadDir(dir)
 		for _, e := range entries {
 			if strings.Contains(e.Name(), "foldfly_save.conflict-") {
-				raw := mustRead(t, filepath.Join(dir2, e.Name()))
-				if sha256Hex([]byte(raw)) == extHash2 {
+				raw := mustRead(t, filepath.Join(dir, e.Name()))
+				if sha256Hex([]byte(raw)) == extHash {
 					foundConflict = true
 				}
 			}
 		}
 		if !foundConflict {
-			t.Fatalf("conflict archive with external bytes %s not found", extHash2)
+			t.Fatalf("conflict archive with external bytes %s not found", extHash)
 		}
-		// Old evidence marker archived too.
 		foundResolved := false
 		for _, e := range entries {
 			if strings.Contains(e.Name(), "foldfly_save.pending-restored-") {
@@ -604,17 +589,13 @@ func TestPendingMarkerExternalOverwriteRecoveryChoices(t *testing.T) {
 		if !foundResolved {
 			t.Fatal("resolved marker evidence not archived after restore")
 		}
-		if r := s2.Save(map[string]string{"after": "restore"}); !r.OK || !r.Confirmed {
+		if r := s.Save(map[string]string{"after": "restore"}); !r.OK || !r.Confirmed {
 			t.Fatalf("save after RestoreBackup failed: %+v", r)
 		}
-		if l3 := s2.Load(); l3.Frozen || l3.Entries["after"] != "restore" {
+		if l3 := s.Load(); l3.Frozen || l3.Entries["after"] != "restore" {
 			t.Fatalf("post-restore save not visible: %+v", l3)
 		}
-		s2.Close()
-		_ = extHash
-		_ = bakHash
-		// AcceptCurrent branch checks archived marker and unchanged main/backup.
-		_ = dir
+		s.Close()
 	})
 	t.Run("accept_current_keeps_valid_external_main", func(t *testing.T) {
 		dir, extHash := seedAndCrash(t)
@@ -670,13 +651,4 @@ func TestPendingMarkerExternalOverwriteRecoveryChoices(t *testing.T) {
 		}
 		s.Close()
 	})
-}
-
-func ctlDir(t *testing.T) string {
-	t.Helper()
-	// t.TempDir() is unique per call; reuse one subdir per helper result file
-	// by deriving from a stable per-test directory path created lazily.
-	d := filepath.Join(os.TempDir(), fmt.Sprintf("foldfly-ctl-%d", os.Getpid()))
-	_ = os.MkdirAll(d, 0o700)
-	return d
 }

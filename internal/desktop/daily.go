@@ -395,6 +395,9 @@ func validateDailyRecordFields(rec historyRecord) error {
 	if err != nil {
 		return fmt.Errorf("每日挑战记录飞行成绩无法按合同计分: %w", err)
 	}
+	if math.IsNaN(recomputed) || math.IsInf(recomputed, 0) || math.IsNaN(rec.DailyScore) || math.IsInf(rec.DailyScore, 0) {
+		return fmt.Errorf("每日挑战记录分数或合同重算值非有限")
+	}
 	tol := 1e-9 * math.Max(1, math.Abs(recomputed))
 	if math.Abs(rec.DailyScore-recomputed) > tol {
 		return fmt.Errorf("每日挑战记录分数与原始飞行不一致（存储 %.12g，合同重算 %.12g）", rec.DailyScore, recomputed)

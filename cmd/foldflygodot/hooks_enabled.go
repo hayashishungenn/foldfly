@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -50,10 +51,15 @@ func (b *FoldFlyBridge) StoreSetFault(stage string) string {
 				return nil
 			})
 		default:
-			st := stage
+			want := map[string]bool{}
+			for _, part := range strings.Split(stage, "+") {
+				if part != "" {
+					want[part] = true
+				}
+			}
 			b.store.SetHook(func(got string) error {
-				if got == st {
-					return fmt.Errorf("injected-%s", st)
+				if want[got] {
+					return fmt.Errorf("injected-%s", got)
 				}
 				return nil
 			})

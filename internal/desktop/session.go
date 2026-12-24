@@ -1715,6 +1715,7 @@ func (s *Session) StartPersistFrozen(expectedDigest, message string) {
 }
 
 func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
+	originalStatus := res.Status
 	if res.Status == "" {
 		switch {
 		case res.OK && res.Confirmed && !res.Frozen && !res.NeedsRecovery && res.Error == "":
@@ -1840,21 +1841,21 @@ func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
 			res.NeedsRecovery = true
 			res.Frozen = true
 			if res.Error == "" {
-				res.Error = fmt.Sprintf("未知持久化状态 %q 且标记已发布，按未确认冻结处理", res.Status)
+				res.Error = fmt.Sprintf("未知持久化状态 %q 且标记已发布，按未确认冻结处理", originalStatus)
 			}
 		} else if res.Frozen || res.NeedsRecovery {
 			res.Status = "frozen"
 			res.NeedsRecovery = true
 			res.Frozen = true
 			if res.Error == "" {
-				res.Error = fmt.Sprintf("未知持久化状态 %q 且带冻结标记，保守保持写入冻结", res.Status)
+				res.Error = fmt.Sprintf("未知持久化状态 %q 且带冻结标记，保守保持写入冻结", originalStatus)
 			}
 		} else {
 			res.Status = "failed"
 			res.Published = false
 			res.MainChanged = false
 			if res.Error == "" {
-				res.Error = "未知持久化状态，按失败处理"
+				res.Error = fmt.Sprintf("未知持久化状态 %q，按失败处理", originalStatus)
 			}
 		}
 	}
@@ -1940,7 +1941,19 @@ func (s *Session) Act(a Action) (Outcome, error) {
 				msg = "只读模式：" + msg
 			}
 			s.restore(snap)
-			return Outcome{State: s.view(), Persist: res, PersistFrozen: s.persistFrozen},
+			out := Outcome{State: s.view(), Persist: res, PersistFrozen: s.persistFrozen}
+			if res.Frozen || res.NeedsRecovery {
+				// The transaction state rolled back, but the store reported a
+				// frozen/pending condition (e.g. durable marker dir-sync failed
+				// and cleanup could not be confirmed). Keep the session frozen
+				// so UI state and subsequent writes agree with the store.
+				s.persistFrozen = true
+				s.persistExpected = res.EntriesDigest
+				s.persistInfo = res
+				out.State = s.view()
+				out.PersistFrozen = true
+			}
+			return out,
 				fmt.Errorf("存档保存失败，操作已回滚: %s", msg)
 		}
 	}
@@ -1992,7 +2005,8 @@ func (s *Session) recoverByChoice(kind string) (Outcome, error) {
 		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID()}, fmt.Errorf("当前存储不支持%s", label)
 	}
 	res := normalizePersistOutcome(fn())
-	if res.Status == "recovered" && res.OK && res.Recovered && !res.NeedsRecovery && !res.Frozen && res.Error == "" && res.RecoveredEntries != nil {
+	if res.Status == "recovered" && res.OK && res.Recovered && !res.NeedsRecovery && !res.Frozen && res.Error == "" &&
+		res.RecoveredEntries != nil && res.EntriesDigest != "" && storageEntriesDigest(res.RecoveredEntries) == res.EntriesDigest && res.MainSHA256 != "" {
 		s.store = game.NewMemStorageFrom(res.RecoveredEntries)
 		s.history = nil
 		s.legacyRaw = nil

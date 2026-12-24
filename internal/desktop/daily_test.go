@@ -750,3 +750,39 @@ func TestDailyRecordBoundaryToleranceCrosswindAndLegacyCompat(t *testing.T) {
 		t.Fatal("free-flight history load created a daily PB")
 	}
 }
+
+// Stage 6 P2-3: validateDailyRecordFields explicitly rejects non-finite scores
+// (NaN/Inf), even when called directly without the strict-JSON decode layer.
+func TestValidateDailyRecordFieldsRejectsNonFinite(t *testing.T) {
+	ch := daily.ForDate("2026-12-26")
+	base := historyRecord{
+		DailyDate: "2026-12-26", DailyEvent: "distance", DailyRulesVersion: daily.RulesVersion,
+		Wind: ch.Wind.Head, Crosswind: ch.Wind.Cross, Landed: true,
+		Distance: 22.324483488496742, Duration: 2.9891840696575267, Drift: -5.201225486238768,
+		DailyScore: 22.324483488496742, DailyNewBest: true,
+	}
+	if err := validateDailyRecordFields(base); err != nil {
+		t.Fatalf("valid base record rejected: %v", err)
+	}
+	cases := []struct {
+		name string
+		mod  func(r *historyRecord)
+	}{
+		{"nan_score", func(r *historyRecord) { r.DailyScore = math.NaN() }},
+		{"pos_inf_score", func(r *historyRecord) { r.DailyScore = math.Inf(1) }},
+		{"neg_inf_score", func(r *historyRecord) { r.DailyScore = math.Inf(-1) }},
+		{"neg_score", func(r *historyRecord) { r.DailyScore = -0.0001 }},
+		{"nan_distance", func(r *historyRecord) { r.Distance = math.NaN() }},
+		{"inf_duration", func(r *historyRecord) { r.Duration = math.Inf(1) }},
+		{"nan_drift", func(r *historyRecord) { r.Drift = math.NaN() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := base
+			tc.mod(&rec)
+			if err := validateDailyRecordFields(rec); err == nil {
+				t.Fatalf("%s must be rejected", tc.name)
+			}
+		})
+	}
+}
