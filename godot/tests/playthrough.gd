@@ -9,6 +9,7 @@ extends SceneTree
 ## No foreground window is opened and no screen is captured.
 
 const MAIN_SCENE := "res://scenes/main.tscn"
+const Tokens = preload("res://scripts/theme_tokens.gd")
 const DART_DISTANCE := 14.005611015808642
 const DART_DURATION := 2.405608508139446
 const DART_HEIGHT := 3.237054191591182
@@ -121,6 +122,12 @@ func _run() -> void:
 	await _test_classic_planes()
 	await _test_all_planes_fold_and_mesh()
 	await _test_keyboard_and_invalid_actions()
+	await _test_flight_error_recovery_ui()
+	await _test_history_mesh_identity_ui()
+	await _test_fold_drag_undo_redo_ui()
+	await _test_fold_animation_and_auto_cancel_ui()
+	await _test_launch_trim_preview_charge_ui()
+	await _test_accessibility_focus_contrast_layout()
 	await _test_hundred_rounds()
 	await _test_corrupt_and_lock_main_level()
 	await _close_main()
@@ -243,8 +250,10 @@ func _test_dart_full_flow() -> void:
 	# Auto demo advances real steps through its Timer.
 	await _press("FoldAutoButton")
 	_check(bool(_snap().get("auto_running", false)) == true, "auto demo running")
-	await create_timer(0.85).timeout
-	_check(int(_st().get("step", 0)) >= 2, "auto demo advanced at least one step (step=%d)" % int(_st().get("step", 0)))
+	var auto_before := "%d:%d" % [int(_st().get("step", 0)), int(_st().get("subOp", 0))]
+	await create_timer(1.15).timeout
+	var auto_after := "%d:%d" % [int(_st().get("step", 0)), int(_st().get("subOp", 0))]
+	_check(auto_after != auto_before, "auto demo advanced at least one sub-operation (%s -> %s)" % [auto_before, auto_after])
 	await _press("FoldAutoButton")
 	_check(bool(_snap().get("auto_running", false)) == false, "auto demo stopped by button")
 	# Reset then complete via real clicks.
@@ -600,6 +609,146 @@ func _test_keyboard_and_invalid_actions() -> void:
 	await _press("CancelFlightButton")
 	await _close_main()
 
+
+func _drive_current_main(plane: String, paper: String, gsm: String, grade: String, angle: float, speed: float) -> void:
+	await _press("PlaneButton_" + plane)
+	await _press("PaperButton_" + paper)
+	await _press("WeightButton_" + gsm)
+	await _press("GradeButton_" + grade)
+	await _press("BeginFoldButton")
+	await _continue_fold_to_completion()
+	await _press("ToLaunchButton")
+	await _set_slider("AngleSlider", angle)
+	await _set_slider("SpeedSlider", speed)
+
+func _reset_save_to_empty() -> void:
+	await _close_main()
+	var save_path := save_dir.path_join("foldfly_save.json")
+	var doc := {"schema": 1, "savedAt": "2026-12-24T03:00:00Z", "entries": {}}
+	var w := FileAccess.open(save_path, FileAccess.WRITE)
+	w.store_string(JSON.stringify(doc))
+	w.flush()
+	w.close()
+	await _fresh_main()
+
+func _test_flight_error_recovery_ui() -> void:
+	await _reset_save_to_empty()
+	await _drive_current_main("dart", "a4", "80", "copy", 20.0, 15.0)
+	await _press("ThrowButton")
+	var snap := _snap()
+	var old_rev: String = str(snap.get("play_revision", ""))
+	var old_mesh_token: String = str(snap.get("flight_mesh", {}).get("token", ""))
+	_check(bool(snap.get("play_active", false)) == true and int(snap.get("flight_mesh", {}).get("vertices", 0)) == 58, "flight error setup active with mesh")
+	# An invalid action during flight: transaction rolls back in Go AND the scene
+	# must stop playback, drop local rows and clear the displayed mesh.
+	var bad: Dictionary = main._act({"type": "set_throw", "angle": 999.0})
+	_check(bad.get("ok", true) == false, "invalid action during flight rejected")
+	snap = _snap()
+	_check(bool(snap.get("play_active", true)) == false and bool(snap.get("playing", true)) == false, "failed action stops local playback")
+	_check(int(snap.get("play_rows_count", main._play_rows.size())) == 0 and main._play_rows.size() == 0, "failed action clears local playback rows")
+	_check(int(snap.get("flight_mesh", {}).get("vertices", 1)) == 0 and str(snap.get("flight_mesh", {}).get("token", "x")) == "", "failed action clears displayed flight mesh")
+	_check((snap.get("flight_pose", {}) as Dictionary).is_empty(), "failed action clears displayed pose")
+	_check(_status_text_contains("发射台") and str(snap.get("status_tone", "")) == "bad", "failed action shows truthful error")
+	_check(main.bridge.samples_chunk(0, 1, old_rev).size() == 0, "failed action kills bridge sample token")
+	_check(main.bridge.mesh_vertices(old_mesh_token).size() == 0, "failed action kills bridge mesh token")
+	_check(str(main.bridge.samples_meta()).contains('"ok":false'), "bridge samples_meta invalid after failed flight action")
+	# Replay from the scene must re-read authoritative samples + exact mesh.
+	await _press("ReplayButton")
+	snap = _snap()
+	var new_rev: String = str(snap.get("play_revision", ""))
+	_check(_st().get("screen", "") == "flight" and bool(snap.get("play_active", false)) == true, "replay button recovers flight after error")
+	_check(new_rev != "" and new_rev != old_rev, "recovery issues a fresh sample token: " + new_rev)
+	_check(int(snap.get("flight_mesh", {}).get("vertices", 0)) == 58 and str(snap.get("flight_mesh", {}).get("token", "")) != "", "recovery rebuilds the exact flight mesh")
+	_check(main.bridge.samples_chunk(0, 76, new_rev).size() == 76 * 14 * 8, "recovered samples bytes readable with new token")
+	var smeta: Dictionary = JSON.parse_string(str(main.bridge.samples_meta()))
+	_check(smeta.get("ok", false) == true and smeta.get("revision", "") == new_rev, "bridge samples_meta matches recovered token")
+	await _press("PauseButton")
+	await _set_slider("PlaybackSlider", 0.0)
+	var p0: Vector3 = (_snap().get("flight_pose", {}) as Dictionary).get("pos", Vector3.ZERO)
+	_near(p0.x, 0.0, 1e-6, "recovered pose starts at launch x=0")
+	_near(p0.y, 1.5, 1e-6, "recovered pose starts at launch y=1.5")
+	await _press("SkipButton")
+	_check(_st().get("screen", "") == "result" and int(_st().get("history", []).size()) == 1, "settle after recovery records exactly one flight")
+	_near(float(_st().get("lastFlight", {}).get("distance", 0.0)), DART_DISTANCE, 1e-8, "recovered flight result matches frozen baseline")
+	await _close_main()
+
+func _test_history_mesh_identity_ui() -> void:
+	await _reset_save_to_empty()
+	# Flight A: dart (58 mesh vertices).
+	await _drive_current_main("dart", "a4", "80", "copy", 20.0, 15.0)
+	await _press("ThrowButton")
+	await _press("PauseButton")
+	await _set_slider("PlaybackSlider", 50.0)
+	var dart_mid: Vector3 = (_snap().get("flight_pose", {}) as Dictionary).get("pos", Vector3.ZERO)
+	_check(dart_mid.x > 1.0 and dart_mid.y > 0.5, "dart replay mid pose advanced")
+	await _press("SkipButton")
+	var dart_dist := float(_st().get("lastFlight", {}).get("distance", 0.0))
+	_check(_st().get("screen", "") == "result" and int(_st().get("history", []).size()) == 1, "dart history recorded")
+	# Flight B: suzanne (different mesh + geometry).
+	await _press("HomeFromResultButton")
+	await _drive_current_main("suzanne", "a4", "100", "copy", 28.0, 20.0)
+	await _press("ThrowButton")
+	await _press("PauseButton")
+	var suz_verts := int(_snap().get("flight_mesh", {}).get("vertices", 0))
+	var suz_token := str(_snap().get("flight_mesh", {}).get("token", ""))
+	_check(suz_verts > 0 and suz_verts != 58, "suzanne mesh differs from dart: %d verts" % suz_verts)
+	await _press("SkipButton")
+	_check(int(_st().get("history", []).size()) == 2, "two flights recorded")
+	# Replay older dart from history: must rebuild dart's exact mesh (not reuse suzanne's).
+	await _press("HistoryFromResultButton")
+	_check(_st().get("screen", "") == "history" and main.find_child("HistoryReplay_1", true, false) != null, "history shows both flights")
+	await _press("HistoryReplay_1")
+	var snap := _snap()
+	_check(_st().get("screen", "") == "flight" and _st().get("planeId", "") == "dart", "replay_1 enters dart flight")
+	_check(int(snap.get("flight_mesh", {}).get("vertices", 0)) == 58 and str(snap.get("flight_mesh", {}).get("token", "")) != suz_token, "replayed dart uses rebuilt dart mesh, not suzanne payload")
+	var smeta: Dictionary = JSON.parse_string(str(main.bridge.samples_meta()))
+	_check(smeta.get("ok", false) == true and smeta.get("geometryDigest", "") == str(_st().get("lastFlight", {}).get("geometryDigest", "")), "replayed dart mesh samples geometryDigest matches")
+	_check(smeta.get("meshRevision", "") == str(snap.get("flight_mesh", {}).get("token", "")), "samples_meta binds replayed mesh token")
+	await _press("PauseButton")
+	await _set_slider("PlaybackSlider", 100.0)
+	var ep: Vector3 = (_snap().get("flight_pose", {}) as Dictionary).get("pos", Vector3.ZERO)
+	_near(ep.x, dart_dist, 1e-6, "replayed dart pose x=distance")
+	_near(ep.y, 0.0, 1e-6, "replayed dart pose landed y=0")
+	await _press("SkipButton")
+	_check(int(_st().get("history", []).size()) == 2, "replaying history does not add rows")
+	# Replay suzanne again: mesh switches back to suzanne geometry.
+	await _press("HistoryFromResultButton")
+	await _press("HistoryReplay_0")
+	snap = _snap()
+	_check(_st().get("planeId", "") == "suzanne" and int(snap.get("flight_mesh", {}).get("vertices", 0)) == suz_verts, "replayed suzanne rebuilds suzanne mesh")
+	_check(str(snap.get("flight_mesh", {}).get("token", "")) != "", "suzanne replay has mesh token")
+	await _press("CancelFlightButton")
+	_check(_st().get("screen", "") == "launch", "cancel replay returns to launch")
+	await _close_main()
+	# Legacy v1 history in the save file: read-only row, disabled replay, file untouched.
+	var save_path := save_dir.path_join("foldfly_save.json")
+	var legacy_rec := '{"id":"legacy1","createdAt":"2026-12-24T01:00:00Z","planeId":"dart","planeName":"经典尖头机","paperId":"a4","paperName":"A4","gsm":80,"grade":"copy","gradeName":"普通复印纸","distance":14.0,"duration":2.4,"height":3.2,"drift":0,"landed":true,"samples":[{"t":0,"x":0,"y":1.5}]}'
+	var legacy_env := '{"version":1,"foldEngineVersion":6,"flightModelVersion":7,"records":[' + legacy_rec + ']}'
+	var save_doc := {"schema": 1, "savedAt": "2026-12-24T03:00:00Z", "entries": {"foldfly-flight-history-v1-f6-a7": legacy_env}}
+	var save_text := JSON.stringify(save_doc)
+	var wf := FileAccess.open(save_path, FileAccess.WRITE)
+	wf.store_string(save_text)
+	wf.flush()
+	wf.close()
+	await _fresh_main()
+	_check(_st().get("history", []).size() == 1 and _st().get("history", [])[0].get("legacy", false) == true, "legacy v1 history loaded read-only")
+	_check(_status_text_contains("隔离") or _status_text_contains("旧版"), "legacy history warning shown: " + str(_snap().get("status", "")))
+	await _press("HistoryButton")
+	var lr := main.find_child("HistoryReplay_0", true, false) as Button
+	_check(lr != null and lr.disabled == true and lr.text == "只读", "legacy history replay button disabled/read-only")
+	_check(_label("HistoryTitle_0").text.contains("旧版只读"), "legacy row labelled read-only")
+	_check(_btn("ClearHistoryButton").disabled == true, "clear disabled when only legacy rows exist")
+	_check(FileAccess.get_file_as_string(save_path) == save_text, "loading legacy history does not rewrite save file")
+	await _press("BackFromHistoryButton")
+	await _close_main()
+	# Re-seed a clean save for the following tests.
+	var clean := {"schema": 1, "savedAt": "2026-12-24T03:00:00Z", "entries": {}}
+	var cf := FileAccess.open(save_path, FileAccess.WRITE)
+	cf.store_string(JSON.stringify(clean))
+	cf.flush()
+	cf.close()
+	print("HISTORY identity/legacy UI checks ok")
+
 func _test_hundred_rounds() -> void:
 	await _fresh_main()
 	await _press("PlaneButton_dart")
@@ -668,36 +817,393 @@ func _test_corrupt_and_lock_main_level() -> void:
 	_check(JSON.parse_string(FileAccess.get_file_as_string(save_path)).get("entries", {}).size() > 0, "new main valid after archive")
 	await _close_main()
 
-	# 2. Foreign live lock (PID 1): app runs read-only and never overwrites the save.
-	var lock_dir := save_dir.path_join("foldfly_save.lock")
-	DirAccess.make_dir_recursive_absolute(lock_dir)
-	var lf := FileAccess.open(lock_dir.path_join("owner.json"), FileAccess.WRITE)
-	lf.store_string(JSON.stringify({"pid": 1, "startedAt": "2026-12-24T00:00:00"}))
-	lf.flush()
-	lf.close()
-	var main_before := FileAccess.get_file_as_string(save_path)
+	# 2. Real foreign OS lock held by an independent helper process: app opens
+	# read-only, shows a persistent notice/badge, and dirty actions roll back.
+	var ctl := "/tmp/foldfly-play-lock-" + str(OS.get_process_id())
+	DirAccess.make_dir_recursive_absolute(ctl)
+	var ready := ctl.path_join("ready")
+	var stop := ctl.path_join("stop")
+	var script_path := ProjectSettings.globalize_path("res://tests/lock_holder.gd")
+	var project_path := ProjectSettings.globalize_path("res://")
+	var pid := OS.create_process(OS.get_executable_path(), ["--headless", "--path", project_path, "--script", script_path, "--", save_dir, ready, stop])
+	_check(pid > 0, "spawned holder process for main-level lock test")
+	var deadline := Time.get_ticks_msec() + 8000
+	while Time.get_ticks_msec() < deadline and not (FileAccess.file_exists(ready) and FileAccess.get_file_as_string(ready) != ""):
+		OS.delay_msec(20)
+	var holder: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(ready)) if FileAccess.file_exists(ready) else {}
+	_check(holder is Dictionary and holder.get("locked", false) == true, "holder acquired OS lock")
+	var disk_before := FileAccess.get_file_as_bytes(save_path)
 	await _fresh_main()
-	_check(bool(_snap().get("read_only", false)) == true, "foreign lock makes app read-only")
-	_check(_status_text_contains("PID 1") and _status_text_contains("只读"), "read-only status explains lock owner")
+	_check(bool(_snap().get("read_only", false)) == true, "foreign OS lock makes app read-only")
+	_check(_label("ReadOnlyBadge").visible == true, "read-only badge visible")
+	_check(_status_text_contains("只读") and _status_text_contains("OS 文件锁"), "read-only status explains active OS lock: " + str(_snap().get("status", "")))
 	await _press("PlaneButton_dart")
 	await _press("BeginFoldButton")
-	await _press("FoldNextButton")
-	_check(bool(_snap().get("save_failed", false)) == true, "read-only save attempt reports failure")
-	_check(FileAccess.get_file_as_string(save_path) == main_before, "read-only app never overwrites save")
+	# begin_fold is dirty => transaction rollback: still on paper screen, no fake save.
+	_check(_st().get("screen", "") == "paper" and _panel("PaperPanel").visible, "read-only dirty action rolled back to paper")
+	_check(_status_text_contains("回滚") and _status_text_contains("只读"), "read-only dirty action error is truthful: " + str(_snap().get("status", "")))
+	var disk_after := FileAccess.get_file_as_bytes(save_path)
+	_check(disk_after == disk_before, "read-only app never overwrites save")
+	# Non-dirty navigation/selection still works in read-only.
+	await _press("WeightButton_100")
+	_check(float(_st().get("gsm", 0)) == 100.0 and _st().get("screen", "") == "paper", "read-only non-dirty selection works")
 	await _close_main()
-	# Remove simulated foreign lock; keep dir usable for later runs.
-	DirAccess.remove_absolute(lock_dir.path_join("owner.json"))
-	DirAccess.remove_absolute(lock_dir)
-	# 3. Stale lock (dead PID) is recovered on the next launch.
-	DirAccess.make_dir_recursive_absolute(lock_dir)
-	var sf := FileAccess.open(lock_dir.path_join("owner.json"), FileAccess.WRITE)
-	sf.store_string(JSON.stringify({"pid": 99999999, "startedAt": "2026-12-24T00:00:00"}))
-	sf.flush()
+	# Release holder cleanly.
+	var sf := FileAccess.open(stop, FileAccess.WRITE)
+	sf.store_string("go")
 	sf.close()
+	OS.delay_msec(250)
+	# 3. After holder releases, a fresh main acquires the lock and can save.
 	await _fresh_main()
-	_check(bool(_snap().get("read_only", true)) == false, "stale lock auto-recovered on launch")
+	_check(bool(_snap().get("read_only", true)) == false, "lock acquired after holder exit")
+	await _press("PlaneButton_dart")
+	await _press("BeginFoldButton")
+	_check(_st().get("screen", "") == "fold" and _panel("FoldPanel").visible, "writable after lock released")
+	_check(_label("ReadOnlyBadge").visible == false, "read-only badge hidden when locked")
 	await _close_main()
+	# 4. Legacy lock directory (stage-2) is refused conservatively, never removed.
+	var legacy := save_dir.path_join("foldfly_save.lock")
+	DirAccess.make_dir_recursive_absolute(legacy)
+	var lf := FileAccess.open(legacy.path_join("owner.json"), FileAccess.WRITE)
+	lf.store_string(JSON.stringify({"pid": 99999999}))
+	lf.close()
+	await _fresh_main()
+	_check(bool(_snap().get("read_only", false)) == true and _status_text_contains("旧版"), "legacy lock dir refused conservatively: " + str(_snap().get("status", "")))
+	await _close_main()
+	_check(DirAccess.dir_exists_absolute(legacy), "legacy lock directory not removed")
+	DirAccess.remove_absolute(legacy.path_join("owner.json"))
+	DirAccess.remove_absolute(legacy)
 	var final_save: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(save_path))
 	var entry_keys: Array = final_save.get("entries", {}).keys()
 	print("SAVE content: file_bytes=%d keys=%s" % [FileAccess.get_file_as_string(save_path).length(), str(entry_keys)])
 	print("CORRUPT/LOCK main-level checks ok")
+
+
+# --- stage 3 P1: real drag / undo-redo / animation / launch controls --------
+
+func _push_mouse_at(global_pos: Vector2, pressed: bool) -> void:
+	var ev := InputEventMouseButton.new()
+	ev.position = global_pos
+	ev.global_position = global_pos
+	ev.button_index = MOUSE_BUTTON_LEFT
+	ev.pressed = pressed
+	ev.button_mask = MOUSE_BUTTON_MASK_LEFT if pressed else 0
+	main.get_viewport().push_input(ev, true)
+	await process_frame
+	await process_frame
+
+func _push_motion_at(global_pos: Vector2) -> void:
+	var ev := InputEventMouseMotion.new()
+	ev.position = global_pos
+	ev.global_position = global_pos
+	ev.button_mask = MOUSE_BUTTON_MASK_LEFT
+	main.get_viewport().push_input(ev, true)
+	await process_frame
+	await process_frame
+
+func _canvas_global_frac(canvas: Control, frac: Vector2) -> Vector2:
+	return canvas.get_global_transform() * canvas.sheet_px_from_frac(frac)
+
+func _snap_entries() -> Dictionary:
+	var st := _json_local(str(main.bridge.session_storage()))
+	return st.get("entries", {})
+
+func _json_local(raw: String) -> Dictionary:
+	var p = JSON.parse_string(raw)
+	return p if typeof(p) == TYPE_DICTIONARY else {}
+
+func _target_fracs(tgt: Dictionary) -> Dictionary:
+	var w := float(_st().get("paperWidth", 0.21))
+	var h := float(_st().get("paperHeight", 0.297))
+	var g: Array = tgt.get("grabPoint", [0.0, 0.0])
+	var tg: Array = tgt.get("targetPoint", [0.0, 0.0])
+	return {"grab": Vector2(float(g[0]) / w, float(g[1]) / h), "target": Vector2(float(tg[0]) / w, float(tg[1]) / h)}
+
+func _test_fold_drag_undo_redo_ui() -> void:
+	await _reset_save_to_empty()
+	await _press("PlaneButton_dart")
+	await _press("BeginFoldButton")
+	var canvas := main.find_child("FoldCanvas", true, false) as Control
+	_check(canvas != null and canvas.is_visible_in_tree(), "fold canvas visible")
+	var tgt = _st().get("target", null)
+	_check(typeof(tgt) == TYPE_DICTIONARY and not (tgt as Dictionary).is_empty(), "step 0 exposes real drag target")
+	_check(str(tgt.get("hint", "")) != "", "target hint present: " + str(tgt.get("hint", "")))
+	_check(_label("FoldTargetHint").text.contains("拖拽提示"), "target hint label shown")
+	_check(_btn("FoldUndoButton").disabled and _btn("FoldRedoButton").disabled, "undo/redo disabled initially")
+	await process_frame
+	await process_frame
+	var fr := _target_fracs(tgt)
+	# 1) Press far outside the moving face and grab radius: ignored, no change.
+	var before_entries := JSON.stringify(_snap_entries())
+	var miss_local: Vector2 = canvas.sheet_px_from_frac(Vector2(0.95, 0.92))
+	var g_miss: Vector2 = canvas.get_global_transform() * miss_local
+	await _push_mouse_at(g_miss, true)
+	await _push_mouse_at(g_miss, false)
+	_check(_st().get("step", -1) == 0 and _st().get("subOp", -1) == 0, "press on non-target region leaves cursor unchanged")
+	_check(JSON.stringify(_snap_entries()) == before_entries, "ignored press does not touch storage")
+	# 2) Real grab but too-short pull: Go EvaluateDrag rejects, state/storage unchanged.
+	var g_grab := _canvas_global_frac(canvas, fr["grab"])
+	var g_targ := _canvas_global_frac(canvas, fr["target"])
+	var short_p := g_grab.lerp(g_targ, 0.25)
+	await _push_mouse_at(g_grab, true)
+	_check(bool(_snap().get("fold_dragging", false)) == true, "press on grab point starts drag")
+	await _push_motion_at(short_p)
+	await _push_mouse_at(short_p, false)
+	_check(_st().get("screen", "") == "fold" and _st().get("step", -1) == 0 and _st().get("subOp", -1) == 0, "short drag rejected: cursor unchanged")
+	_check(_status_text_contains("未到折叠位置"), "short drag shows non-committing hint: " + str(_snap().get("status", "")))
+	_check(JSON.stringify(_snap_entries()) == before_entries, "short drag does not save draft")
+	# 3) Wrong direction pull: rejected.
+	var wrong_p := g_grab - (g_targ - g_grab) * 0.35
+	await _push_mouse_at(g_grab, true)
+	await _push_motion_at(wrong_p)
+	await _push_mouse_at(wrong_p, false)
+	_check(_st().get("step", -1) == 0 and _st().get("subOp", -1) == 0 and _status_text_contains("未到折叠位置"), "wrong-direction drag rejected")
+	# 4) Drag to the target: commits sub-operation step0 -> cursor {1,0} with real geometry.
+	await _push_mouse_at(g_grab, true)
+	await _push_motion_at(g_grab.lerp(g_targ, 0.6))
+	await _push_motion_at(g_targ)
+	await _push_mouse_at(g_targ, false)
+	_check(int(_st().get("step", -1)) == 1 and int(_st().get("subOp", -1)) == 0, "drag to target commits first fold (step1 sub0)")
+	_check(_status_text_contains("精度 100%") or _status_text_contains("折叠已记录"), "accepted drag shows quality notice: " + str(_snap().get("status", "")))
+	_check(not _btn("FoldUndoButton").disabled, "undo enabled after commit")
+	_check(int(_snap().get("fold_canvas", {}).get("layers", 0)) >= 2, "canvas shows real folded layers after drag")
+	_check(JSON.stringify(_snap_entries()) != before_entries, "accepted drag persists draft")
+	# 5) Unfold step1 via drag (unfold target has reversed grab/target).
+	tgt = _st().get("target", null)
+	_check(typeof(tgt) == TYPE_DICTIONARY and bool(tgt.get("isUnfold", false)), "cursor {1,0} target is unfold")
+	fr = _target_fracs(tgt)
+	g_grab = _canvas_global_frac(canvas, fr["grab"])
+	g_targ = _canvas_global_frac(canvas, fr["target"])
+	await _push_mouse_at(g_grab, true)
+	await _push_motion_at(g_targ)
+	await _push_mouse_at(g_targ, false)
+	_check(int(_st().get("step", -1)) == 2 and int(_st().get("subOp", -1)) == 0, "unfold drag advances to step2 sub0")
+	_check(_status_text_contains("展开完成"), "unfold notice shown: " + str(_snap().get("status", "")))
+	# 6) Multi-op step2 subOp0 with a small miss: miss becomes real crease offset.
+	tgt = _st().get("target", null)
+	_check(int(tgt.get("opCount", 0)) == 2 and int(tgt.get("subOp", 0)) == 0, "step2 exposes first of two sub-ops")
+	fr = _target_fracs(tgt)
+	var w := float(_st().get("paperWidth", 0.21))
+	var h := float(_st().get("paperHeight", 0.297))
+	var miss_frac: Vector2 = fr["target"] + Vector2(0.003 / w, 0.002 / h)
+	g_grab = _canvas_global_frac(canvas, fr["grab"])
+	g_targ = _canvas_global_frac(canvas, miss_frac)
+	await _push_mouse_at(g_grab, true)
+	await _push_motion_at(g_targ)
+	await _push_mouse_at(g_targ, false)
+	_check(int(_st().get("step", -1)) == 2 and int(_st().get("subOp", -1)) == 1, "missed drag within snap commits subOp1")
+	var adj: Dictionary = _st().get("adjustments", {})
+	_check(adj.has("2:0"), "sub-op miss stored as real crease offset key 2:0: " + str(adj.keys()))
+	var digest_with_adj := str(_snap().get("fold_layers_report", {}).get("digest", ""))
+	_check(digest_with_adj.length() == 64, "digest available after adjusted fold")
+	# 7) Undo removes the offset sub-op; redo restores cursor + offset + digest.
+	await _press("FoldUndoButton")
+	_check(int(_st().get("subOp", -1)) == 0 and not (_st().get("adjustments", {}) as Dictionary).has("2:0"), "undo reverts subOp and drops its offset")
+	_check(not _btn("FoldRedoButton").disabled, "redo enabled after undo")
+	await _press("FoldRedoButton")
+	_check(int(_st().get("subOp", -1)) == 1 and (_st().get("adjustments", {}) as Dictionary).has("2:0"), "redo restores subOp and offset")
+	_check(str(_snap().get("fold_layers_report", {}).get("digest", "")) == digest_with_adj, "redo restores identical Go state digest")
+	# 8) Undo twice -> step1 sub0; redo twice -> adjusted subOp1; finish and verify history replay.
+	await _press("FoldUndoButton")
+	await _press("FoldUndoButton")
+	_check(int(_st().get("step", -1)) == 1 and int(_st().get("subOp", -1)) == 0, "second undo returns to step1 sub0")
+	await _press("FoldRedoButton")
+	await _press("FoldRedoButton")
+	_check(int(_st().get("step", -1)) == 2 and int(_st().get("subOp", -1)) == 1 and (_st().get("adjustments", {}) as Dictionary).has("2:0"), "double redo restores adjusted subOp1")
+	await _continue_fold_to_completion()
+	await _press("ToLaunchButton")
+	await _set_slider("AngleSlider", 20.0)
+	await _set_slider("SpeedSlider", 15.0)
+	await _press("ThrowButton")
+	await _press("PauseButton")
+	var flight_snap := _snap()
+	var flight_verts := int(flight_snap.get("flight_mesh", {}).get("vertices", 0))
+	var flight_geom := str(_st().get("lastFlight", {}).get("geometryDigest", ""))
+	_check(flight_verts > 0 and flight_geom.length() == 64, "adjusted flight mesh + geometry digest present")
+	await _press("SkipButton")
+	_check(_st().get("screen", "") == "result" and int(_st().get("history", []).size()) == 1, "adjusted fold flight settled")
+	var hist_env := _json_local(str(_snap_entries().get("foldfly-flight-history-v1-f6-a7", "{}")))
+	var recs: Array = hist_env.get("records", [])
+	_check(recs.size() == 1 and (recs[0].get("adjustments", {}) as Dictionary).has("2:0"), "history record freezes adjustment 2:0")
+	await _press("HistoryFromResultButton")
+	await _press("HistoryReplay_0")
+	await _press("PauseButton")
+	var rep_snap := _snap()
+	_check(int(rep_snap.get("flight_mesh", {}).get("vertices", 0)) == flight_verts and str(_st().get("lastFlight", {}).get("geometryDigest", "")) == flight_geom, "history replay rebuilds exact adjusted mesh")
+	_check((_st().get("adjustments", {}) as Dictionary).has("2:0"), "history replay restores frozen adjustments in state")
+	await _press("CancelFlightButton")
+	await _close_main()
+	print("DRAG/UNDO/REDO UI checks ok")
+
+func _test_fold_animation_and_auto_cancel_ui() -> void:
+	await _reset_save_to_empty()
+	await _press("PlaneButton_dart")
+	await _press("BeginFoldButton")
+	_check(bool(_snap().get("reduce_motion", true)) == true, "playthrough starts with FOLDFLY_REDUCE_MOTION=1")
+	await _press("FoldMotionButton")
+	_check(_btn("FoldMotionButton").text == "动画：开" and bool(_snap().get("reduce_motion", true)) == false, "motion toggle enables animation")
+	await _press("FoldNextButton")
+	var snap := _snap()
+	_check(bool(snap.get("fold_animating", false)) == true and int(snap.get("fold_anim_frames", 0)) > 0, "fold_next starts real 800ms Go-frame animation")
+	_check(_btn("FoldNextButton").disabled and _btn("FoldPrevButton").disabled, "fold controls disabled while animating")
+	var t0 := Time.get_ticks_msec()
+	await create_timer(0.32).timeout
+	var mid_prog := float(_snap().get("fold_anim_progress", 0.0))
+	_check(mid_prog > 0.15 and mid_prog < 0.85, "animation progress mid-way: %.2f" % mid_prog)
+	var waited := 0
+	while bool(_snap().get("fold_animating", false)) and waited < 1800:
+		await process_frame
+		waited += 10
+	var elapsed := Time.get_ticks_msec() - t0
+	_check(bool(_snap().get("fold_animating", true)) == false, "animation completes")
+	_check(elapsed >= 650 and elapsed <= 1300, "800ms animation real duration ~0.8s: %d ms" % elapsed)
+	_check(int(_st().get("step", -1)) == 1 and int(_snap().get("fold_canvas", {}).get("layers", 0)) >= 2, "animation ends on the new kernel layers")
+	_check(not _btn("FoldNextButton").disabled, "controls re-enabled after animation")
+	await _press("FoldMotionButton")
+	_check(_btn("FoldMotionButton").text == "动画：关", "motion toggle disables animation")
+	await _press("FoldNextButton")
+	_check(bool(_snap().get("fold_animating", true)) == false and int(_st().get("step", -1)) == 2, "reduce motion applies fold immediately")
+	# Auto demo + screen switch during animation: stale timer/animation must not act after leaving.
+	await _press("FoldMotionButton")
+	await _press("FoldResetButton")
+	_check(int(_st().get("step", -1)) == 0, "reset before auto test")
+	await _press("FoldAutoButton")
+	_check(bool(_snap().get("auto_running", false)) == true, "auto running")
+	var started := Time.get_ticks_msec()
+	while not bool(_snap().get("fold_animating", false)) and Time.get_ticks_msec() - started < 2500:
+		await process_frame
+	_check(bool(_snap().get("fold_animating", false)) == true, "auto tick started a fold animation")
+	var cursor_at_leave := "%d:%d" % [int(_st().get("step", 0)), int(_st().get("subOp", 0))]
+	await _press("HomeButton")
+	_check(_st().get("screen", "") == "home", "left fold during animation")
+	_check(bool(_snap().get("auto_running", true)) == false and bool(_snap().get("fold_animating", true)) == false, "leaving fold stops auto and cancels animation")
+	await create_timer(1.6).timeout
+	_check(_st().get("screen", "") == "home" and ("%d:%d" % [int(_st().get("step", 0)), int(_st().get("subOp", 0))]) == cursor_at_leave, "stale auto timer did not act after leaving fold")
+	await _press("ResumeDraftButton")
+	_check(_st().get("screen", "") == "fold" and ("%d:%d" % [int(_st().get("step", 0)), int(_st().get("subOp", 0))]) == cursor_at_leave, "resume restores cursor committed before leaving")
+	_check(_panel("FoldPanel").visible and _panel("HomePanel").visible == false, "only fold panel visible after resume")
+	await _close_main()
+	print("FOLD animation/motion/auto-cancel UI checks ok")
+
+func _test_launch_trim_preview_charge_ui() -> void:
+	await _reset_save_to_empty()
+	await _press("PlaneButton_dart")
+	await _press("PaperButton_a4")
+	await _press("WeightButton_80")
+	await _press("GradeButton_copy")
+	await _press("BeginFoldButton")
+	await _continue_fold_to_completion()
+	await _press("ToLaunchButton")
+	await _set_slider("AngleSlider", 20.0)
+	await _set_slider("SpeedSlider", 15.0)
+	var snap := _snap()
+	_check(str(snap.get("preview_label", "")).contains("预演（Go 样本，不写入历史）"), "preview label shown: " + str(snap.get("preview_label", "")))
+	_check(int(snap.get("preview_points", 0)) == 76, "preview path has 76 real Go samples")
+	var prev0 := _json_local(str(main.bridge.preview(JSON.stringify(main._fly_request_dict()))))
+	_check(prev0.get("ok", false) == true and absf(float(prev0.get("distance", 0.0)) - DART_DISTANCE) < 0.2, "preview matches dart baseline magnitude")
+	_check(int(_st().get("history", []).size()) == 0, "preview does not add history")
+	var entries_before := JSON.stringify(_snap_entries())
+	_check(_slider("TrimDihedralLeftSlider").min_value == -20.0 and _slider("TrimDihedralLeftSlider").max_value == 20.0, "trim dihedral bounds ±20")
+	_check(_slider("TrimWingletSlider").min_value == -90.0 and _slider("TrimWingletSlider").max_value == 90.0, "trim winglet bounds ±90")
+	_check(_slider("TrimTrailingEdgeSlider").min_value == -10.0 and _slider("TrimTrailingEdgeSlider").max_value == 10.0, "trim trailing bounds ±10")
+	var digest_before := str(prev0.get("requestDigest", ""))
+	await _set_slider("TrimDihedralLeftSlider", 10.0)
+	await _set_slider("TrimDihedralRightSlider", 10.0)
+	await _set_slider("TrimWingletSlider", 15.0)
+	await _set_slider("TrimTrailingEdgeSlider", 2.0)
+	var trim_state: Dictionary = _st().get("trim", {})
+	_check(float(trim_state.get("dihedralLeft", 0)) == 10.0 and float(trim_state.get("dihedralRight", 0)) == 10.0 and float(trim_state.get("winglet", 0)) == 15.0 and float(trim_state.get("trailingEdge", 0)) == 2.0, "trim state matches sliders")
+	_check(_label("TrimValue_DihedralLeft").text == "+10.0°" and _label("TrimValue_Winglet").text == "+15°", "trim value labels update")
+	var prev1 := _json_local(str(main.bridge.preview(JSON.stringify(main._fly_request_dict()))))
+	_check(str(prev1.get("requestDigest", "")) != digest_before and float(prev1.get("distance", 0.0)) != float(prev0.get("distance", 0.0)), "trim changes real preview request digest + distance")
+	_check(JSON.stringify(_snap_entries()) == entries_before, "preview/slider changes do not persist until a dirty action")
+	var bad_trim: Dictionary = main._act({"type": "set_trim", "trim": {"dihedralLeft": 25.0}})
+	_check(bad_trim.get("ok", true) == false, "out-of-range trim rejected")
+	_check(float(_st().get("trim", {}).get("dihedralLeft", 0)) == 10.0, "invalid trim keeps previous trim")
+	await _press("ThrowButton")
+	await _press("PauseButton")
+	var trim_dist := float(_st().get("lastFlight", {}).get("distance", 0.0))
+	_check(absf(trim_dist - float(prev1.get("distance", 0.0))) < 1e-6, "actual throw distance matches Go preview for same trim")
+	_check(absf(trim_dist - DART_DISTANCE) > 1e-4, "trim changes flight result versus zero trim")
+	await _press("SkipButton")
+	var rec: Dictionary = _json_local(str(_snap_entries().get("foldfly-flight-history-v1-f6-a7", "{}"))).get("records", [])[0]
+	_check(float(rec.get("trim", {}).get("dihedralLeft", 0)) == 10.0 and float(rec.get("trim", {}).get("winglet", 0)) == 15.0, "history record freezes trim")
+	await _press("HistoryFromResultButton")
+	await _press("HistoryReplay_0")
+	_check(float(_st().get("trim", {}).get("winglet", 0)) == 15.0, "history replay restores frozen trim")
+	await _press("PauseButton")
+	await _set_slider("PlaybackSlider", 100.0)
+	var ep: Vector3 = (_snap().get("flight_pose", {}) as Dictionary).get("pos", Vector3.ZERO)
+	_near(ep.x, trim_dist, 1e-6, "trim replay final pose matches recorded distance")
+	await _press("SkipButton")
+	# Charge pad: real pointer drag mapped by Go throwcontrol; short pull cancels.
+	await _press("PlayAgainButton")
+	await _set_slider("TrimDihedralLeftSlider", 0.0)
+	await _set_slider("TrimDihedralRightSlider", 0.0)
+	await _set_slider("TrimWingletSlider", 0.0)
+	await _set_slider("TrimTrailingEdgeSlider", 0.0)
+	var pad := main.find_child("ChargePad", true, false) as Control
+	_check(pad != null and pad.is_visible_in_tree(), "charge pad visible on launch")
+	await process_frame
+	var anchor_local: Vector2 = pad.anchor_local()
+	var anchor_g: Vector2 = pad.get_global_transform() * anchor_local
+	var hist_before := int(_st().get("history", []).size())
+	await _push_mouse_at(anchor_g, true)
+	await _push_motion_at(anchor_g + Vector2(-10, 4))
+	await _push_mouse_at(anchor_g + Vector2(-10, 4), false)
+	_check(_st().get("screen", "") == "launch" and int(_st().get("history", []).size()) == hist_before, "short charge pull does not throw")
+	_check(_status_text_contains("未投掷") or _status_text_contains("拉回距离不足"), "short pull shows truthful hint: " + str(_snap().get("status", "")))
+	var pull := Vector2(-120.0, 40.0)
+	var expected := _json_local(str(main.bridge.throw_control(anchor_local.x, anchor_local.y, anchor_local.x + pull.x, anchor_local.y + pull.y)))
+	_check(expected.get("ok", false) == true and expected.get("ready", false) == true, "Go throw_control marks pull ready: " + str(expected))
+	await _push_mouse_at(anchor_g, true)
+	await _push_motion_at(anchor_g + pull * 0.5)
+	await _push_motion_at(anchor_g + pull)
+	_check(bool(_snap().get("charge_active", false)) == true, "charge drag active during pull")
+	await _push_mouse_at(anchor_g + pull, false)
+	_check(_st().get("screen", "") == "flight", "ready charge release throws into flight")
+	var lf: Dictionary = _st().get("lastFlight", {})
+	_check(float(lf.get("angle", -1)) == float(expected.get("angle", -2)) and float(lf.get("speed", -1)) == float(expected.get("speed", -2)), "charged throw uses Go throw_control angle/speed (%.0f°/%.0f m/s)" % [float(lf.get("angle", 0)), float(lf.get("speed", 0))])
+	_check(int(_st().get("history", []).size()) == hist_before, "flight does not record history until settle")
+	await _press("SkipButton")
+	_check(int(_st().get("history", []).size()) == hist_before + 1, "charged flight settles once")
+	await _close_main()
+	print("LAUNCH trim/preview/charge UI checks ok")
+
+func _contrast_ratio(a: Color, b: Color) -> float:
+	var la := _rel_lum(a)
+	var lb := _rel_lum(b)
+	var hi := maxf(la, lb)
+	var lo := minf(la, lb)
+	return (hi + 0.05) / (lo + 0.05)
+
+func _rel_lum(c: Color) -> float:
+	var conv := func(v: float) -> float:
+		return v / 12.92 if v <= 0.03928 else pow((v + 0.055) / 1.055, 2.4)
+	return 0.2126 * conv.call(c.r) + 0.7152 * conv.call(c.g) + 0.0722 * conv.call(c.b)
+
+func _test_accessibility_focus_contrast_layout() -> void:
+	var paper: Color = Tokens.PAPER
+	_check(_contrast_ratio(Tokens.INK, paper) >= 7.0, "ink on paper contrast >= 7 (%.2f)" % _contrast_ratio(Tokens.INK, paper))
+	_check(_contrast_ratio(Tokens.PENCIL, paper) >= 4.0, "pencil on paper contrast >= 4 (%.2f)" % _contrast_ratio(Tokens.PENCIL, paper))
+	_check(_contrast_ratio(Tokens.mark_red_text(), paper) >= 4.5, "mark-red text shade on paper contrast >= 4.5 (%.2f)" % _contrast_ratio(Tokens.mark_red_text(), paper))
+	var gold_text: Color = Tokens.GOLD.darkened(0.38)
+	_check(_contrast_ratio(gold_text, paper) >= 4.5, "dark gold text on paper contrast >= 4.5 (%.2f)" % _contrast_ratio(gold_text, paper))
+	await _reset_save_to_empty()
+	_check(_btn("PlaneButton_dart").focus_mode != Control.FOCUS_NONE, "buttons are keyboard focusable")
+	await _press("PlaneButton_dart")
+	_check(_btn("BeginFoldButton").focus_mode != Control.FOCUS_NONE, "paper screen primary action focusable")
+	_btn("BeginFoldButton").grab_focus()
+	await process_frame
+	_check(_btn("BeginFoldButton").has_focus(), "grab_focus moves keyboard focus")
+	_btn("BeginFoldButton").release_focus()
+	await _press("BackToHomeFromPaper")
+	await _press("PlaneButton_zerofighter")
+	await _layout_at(Vector2i(960, 620), "paper-narrow-zerofighter")
+	for nm in ["PaperTitle"]:
+		var l := main.find_child(nm, true, false) as Label
+		if l != null and l.is_visible_in_tree():
+			var r := l.get_global_rect()
+			_check(r.end.x <= root.get_visible_rect().size.x + 2.0, "%s fits narrow width: %s" % [nm, str(r)])
+	await _layout_at(Vector2i(1280, 720), "a11y-restore")
+	await _close_main()

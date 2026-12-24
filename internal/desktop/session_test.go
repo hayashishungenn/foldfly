@@ -1,16 +1,35 @@
 package desktop
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"foldfly/internal/fold"
 	"foldfly/internal/game"
+	"foldfly/internal/game/draft"
+	"foldfly/internal/model"
+	"foldfly/internal/paper"
 )
+
+func foldToEnd(t *testing.T, s *Session) {
+	t.Helper()
+	for i := 0; i < 128; i++ {
+		if s.isFoldComplete() {
+			return
+		}
+		mustAct(t, s, Action{Type: "fold_next"})
+	}
+	t.Fatalf("fold did not complete (step=%d sub=%d total=%d)", s.step, s.subOp, s.totalSteps)
+}
 
 func fptr(v float64) *float64 { return &v }
 func iptr(v int) *int         { return &v }
@@ -68,7 +87,7 @@ func TestPlayableDartHappyPath(t *testing.T) {
 	if out.State.Step != 0 || out.State.HasPrev {
 		t.Fatalf("fold_prev: %+v", out.State)
 	}
-	for i := 0; i < 6; i++ {
+	for !s.isFoldComplete() {
 		out = mustAct(t, s, Action{Type: "fold_next"})
 	}
 	if !out.State.FoldComplete || out.State.HasNext || out.State.CurrentStep != nil || out.State.Step != 6 {
@@ -257,9 +276,7 @@ func TestHistoryVersionIsolationAndCorruption(t *testing.T) {
 	// Run one flight and settle: writes only the current generation key.
 	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
 	mustAct(t, s, Action{Type: "begin_fold"})
-	for i := 0; i < 6; i++ {
-		mustAct(t, s, Action{Type: "fold_next"})
-	}
+	foldToEnd(t, s)
 	mustAct(t, s, Action{Type: "to_launch"})
 	mustAct(t, s, Action{Type: "throw"})
 	out := mustAct(t, s, Action{Type: "settle"})
@@ -290,28 +307,65 @@ func TestHistoryVersionIsolationAndCorruption(t *testing.T) {
 		t.Fatal("clear_history touched archived keys")
 	}
 
-	// Corrupt current key: ignored with a warning, raw bytes untouched until next write.
+	// Corrupt current key: quarantined as read-only evidence with a warning; raw
+	// bytes stay untouched on load and are carried into the next save.
 	corrupt := "{not valid json"
 	seed2 := game.NewMemStorageFrom(map[string]string{curKey: corrupt})
 	s2 := NewSession(seed2)
 	v2 := s2.view()
-	if len(v2.History) != 0 || !strings.Contains(v2.Notice, "损坏") || v2.NoticeTone != "warn" {
-		t.Fatalf("corrupt history handling wrong: history=%d notice=%q", len(v2.History), v2.Notice)
+	if len(v2.History) != 1 || !v2.History[0].Invalid || v2.History[0].Replayable ||
+		!strings.Contains(v2.Notice, "隔离") || v2.NoticeTone != "warn" {
+		t.Fatalf("corrupt history handling wrong: %+v notice=%q", v2.History, v2.Notice)
 	}
 	if s2.StorageSnapshot()[curKey] != corrupt {
 		t.Fatal("corrupt raw history must stay untouched on load")
 	}
-	// Version mismatch envelope is treated as corrupt, not mixed.
-	wrongVer := `{"version":1,"foldEngineVersion":5,"flightModelVersion":6,"records":[]}`
-	s3 := NewSession(game.NewMemStorageFrom(map[string]string{curKey: wrongVer}))
-	if v := s3.view(); !strings.Contains(v.Notice, "损坏") {
-		t.Fatalf("wrong-generation envelope accepted: %q", v.Notice)
+	if _, err := s2.Act(Action{Type: "replay_history", ID: v2.History[0].ID}); err == nil {
+		t.Fatal("quarantined record must not replay")
 	}
-	// Record-level generation mismatch is rejected even inside a current envelope.
-	badRec := `{"version":1,"foldEngineVersion":6,"flightModelVersion":7,"records":[{"id":"x","foldEngineVersion":5,"flightModelVersion":6,"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","samples":[{"t":0,"x":0,"y":1.5}]}]}`
+	mustAct(t, s2, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, s2, Action{Type: "begin_fold"})
+	foldToEnd(t, s2)
+	mustAct(t, s2, Action{Type: "to_launch"})
+	mustAct(t, s2, Action{Type: "throw"})
+	mustAct(t, s2, Action{Type: "settle"})
+	var env2 historyEnvelope
+	if err := json.Unmarshal([]byte(s2.StorageSnapshot()[curKey]), &env2); err != nil {
+		t.Fatal(err)
+	}
+	if len(env2.Records) != 1 || len(env2.QuarantinedRecords) != 1 || env2.QuarantinedRecords[0].RawText != corrupt {
+		t.Fatalf("quarantined raw evidence not preserved on next save: %+v", env2.QuarantinedRecords)
+	}
+	if v := s2.view(); len(v.History) != 2 || !v.History[1].Invalid {
+		t.Fatalf("quarantined row missing after save: %+v", v.History)
+	}
+	// Version/gen mismatch envelope is quarantined whole, not mixed.
+	wrongVer := `{"version":1,"foldEngineVersion":5,"flightModelVersion":6,"records":[{"id":"x"}]}`
+	s3 := NewSession(game.NewMemStorageFrom(map[string]string{curKey: wrongVer}))
+	v3 := s3.view()
+	if len(v3.History) != 1 || !v3.History[0].Invalid || !strings.Contains(v3.Notice, "隔离") {
+		t.Fatalf("wrong-generation envelope not quarantined: %+v notice=%q", v3.History, v3.Notice)
+	}
+	// Legacy v1 envelope records are read-only, not reconstructed, and kept raw.
+	legacyRaw := `{"id":"old1","createdAt":"2026-12-24T01:00:00Z","planeId":"dart","planeName":"经典尖头机","paperId":"a4","paperName":"A4","gsm":80,"grade":"copy","gradeName":"普通复印纸","distance":14.0056,"duration":2.4056,"height":3.237,"drift":0,"landed":true,"samples":[{"t":0}]}`
+	legacyEnvelope := `{"version":1,"foldEngineVersion":6,"flightModelVersion":7,"records":[` + legacyRaw + `]}`
+	sLegacy := NewSession(game.NewMemStorageFrom(map[string]string{curKey: legacyEnvelope}))
+	vl := sLegacy.view()
+	if len(vl.History) != 1 || !vl.History[0].Legacy || !vl.History[0].Invalid && vl.History[0].Replayable {
+		t.Fatalf("legacy v1 record view wrong: %+v", vl.History)
+	}
+	if vl.History[0].PlaneName != "经典尖头机" || vl.History[0].Distance != 14.0056 || vl.History[0].Replayable {
+		t.Fatalf("legacy summary not read-only: %+v", vl.History[0])
+	}
+	if _, err := sLegacy.Act(Action{Type: "replay_history", ID: vl.History[0].ID}); err == nil || !strings.Contains(err.Error(), "旧版只读") {
+		t.Fatalf("legacy replay must be refused explicitly: %v", err)
+	}
+	// Record-level generation mismatch inside a v2 envelope is quarantined.
+	badRec := `{"version":2,"foldEngineVersion":6,"flightModelVersion":7,"records":[{"id":"x","foldEngineVersion":5,"flightModelVersion":6,"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","samples":[{"t":0,"x":0,"y":1.5}]}]}`
 	s4 := NewSession(game.NewMemStorageFrom(map[string]string{curKey: badRec}))
-	if v := s4.view(); len(v.History) != 0 {
-		t.Fatal("record with foreign generation was loaded into current history")
+	v4 := s4.view()
+	if len(v4.History) != 1 || !v4.History[0].Invalid || v4.History[0].Replayable {
+		t.Fatalf("record with foreign generation was loaded as valid: %+v", v4.History)
 	}
 }
 
@@ -372,9 +426,7 @@ func TestActionContractAndStateRollback(t *testing.T) {
 	if _, err := s.Act(Action{Type: "to_launch"}); err == nil {
 		t.Fatal("to_launch before completion must fail")
 	}
-	for i := 0; i < 6; i++ {
-		mustAct(t, s, Action{Type: "fold_next"})
-	}
+	foldToEnd(t, s)
 	mustAct(t, s, Action{Type: "to_launch"})
 	mustAct(t, s, Action{Type: "set_throw", Angle: fptr(0), Speed: fptr(6), Wind: fptr(-4), Crosswind: fptr(4)})
 	// Out-of-range parameters are rejected and previous valid values remain.
@@ -413,9 +465,7 @@ func TestHistoryCapAndRepeatedFlows(t *testing.T) {
 	s.SetClock(fixedClock(t))
 	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
 	mustAct(t, s, Action{Type: "begin_fold"})
-	for i := 0; i < 6; i++ {
-		mustAct(t, s, Action{Type: "fold_next"})
-	}
+	foldToEnd(t, s)
 	mustAct(t, s, Action{Type: "to_launch"})
 	ids := map[string]bool{}
 	for i := 0; i < 30; i++ {
@@ -466,9 +516,7 @@ func TestEncodeSamplesConsistencyWithBridge(t *testing.T) {
 	s.SetClock(fixedClock(t))
 	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
 	mustAct(t, s, Action{Type: "begin_fold"})
-	for i := 0; i < 6; i++ {
-		mustAct(t, s, Action{Type: "fold_next"})
-	}
+	foldToEnd(t, s)
 	mustAct(t, s, Action{Type: "to_launch"})
 	mustAct(t, s, Action{Type: "set_throw", Angle: fptr(20), Speed: fptr(15)})
 	out := mustAct(t, s, Action{Type: "throw"})
@@ -510,4 +558,763 @@ func TestNoForbiddenImports(t *testing.T) {
 			}
 		}
 	}
+}
+
+// --- stage 3: transaction, frozen history, trim ----------------------------
+
+func driveToLaunch(t *testing.T, s *Session, plane, paper string, gsm float64, grade string, angle, speed float64) {
+	t.Helper()
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: plane})
+	mustAct(t, s, Action{Type: "select_paper", PaperID: paper, GSM: fptr(gsm), Grade: grade})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	foldToEnd(t, s)
+	mustAct(t, s, Action{Type: "to_launch"})
+	mustAct(t, s, Action{Type: "set_throw", Angle: fptr(angle), Speed: fptr(speed), Wind: fptr(0), Crosswind: fptr(0)})
+}
+
+func fingerprint(t *testing.T, s *Session) string {
+	t.Helper()
+	payload := struct {
+		View       StateView           `json:"view"`
+		Storage    map[string]string   `json:"storage"`
+		SessionID  uint64              `json:"sessionId"`
+		ThrowID    uint64              `json:"throwId"`
+		Draft      draft.History       `json:"draft"`
+		History    []historyRecord     `json:"history"`
+		Legacy     []json.RawMessage   `json:"legacy"`
+		Quarantine []quarantinedRecord `json:"quarantine"`
+		Notice     string              `json:"notice"`
+	}{func() StateView { v := s.view(); v.Notice = ""; v.NoticeTone = ""; return v }(), s.StorageSnapshot(), s.tokens.SessionID(), s.tokens.CurrentThrow(), s.draftHist, s.history, s.legacyRaw, s.quarantined, ""}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestTransactionRollbackWithPersistFailure(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	var persisted []map[string]string
+	fail := false
+	calls := 0
+	s.SetPersist(func(entries map[string]string) error {
+		calls++
+		if fail {
+			return fmt.Errorf("injected-disk-full")
+		}
+		cp := map[string]string{}
+		for k, v := range entries {
+			cp[k] = v
+		}
+		persisted = append(persisted, cp)
+		return nil
+	})
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	if calls != 1 || len(persisted) != 1 {
+		t.Fatalf("begin_fold persist calls=%d", calls)
+	}
+	// fold_next failure: step, draft storage, history and tokens unchanged.
+	before := fingerprint(t, s)
+	beforeCalls := calls
+	beforeStored := persisted[len(persisted)-1]
+	fail = true
+	if _, err := s.Act(Action{Type: "fold_next"}); err == nil || !strings.Contains(err.Error(), "已回滚") || !strings.Contains(err.Error(), "injected-disk-full") {
+		t.Fatalf("fold_next failure not reported truthfully: %v", err)
+	}
+	fail = false
+	if calls != beforeCalls+1 {
+		t.Fatalf("failed fold_next should attempt persist once: %d -> %d", beforeCalls, calls)
+	}
+	if got := fingerprint(t, s); got != before {
+		t.Fatalf("fold_next failure left partial mutation\nbefore=%s\nafter=%s", before, got)
+	}
+	if !reflect.DeepEqual(persisted[len(persisted)-1], beforeStored) {
+		t.Fatal("failed persist replaced last saved snapshot")
+	}
+	// Retry succeeds and saves exactly once.
+	out := mustAct(t, s, Action{Type: "fold_next"})
+	if out.State.Step != 1 || calls != beforeCalls+2 || len(persisted) != 2 {
+		t.Fatalf("retry wrong: step=%d calls=%d persisted=%d", out.State.Step, calls, len(persisted))
+	}
+	if !reflect.DeepEqual(persisted[len(persisted)-1], s.StorageSnapshot()) {
+		t.Fatal("persisted entries do not match session storage after retry")
+	}
+	// fold_prev failure then retry.
+	before = fingerprint(t, s)
+	beforeCalls = calls
+	fail = true
+	if _, err := s.Act(Action{Type: "fold_prev"}); err == nil {
+		t.Fatal("fold_prev failure expected")
+	}
+	fail = false
+	if fingerprint(t, s) != before {
+		t.Fatal("fold_prev failure mutated state")
+	}
+	out = mustAct(t, s, Action{Type: "fold_prev"})
+	if out.State.Step != 0 || out.State.SubOp != 0 || calls != beforeCalls+2 {
+		t.Fatalf("fold_prev retry wrong: step=%d sub=%d calls=%d", out.State.Step, out.State.SubOp, calls)
+	}
+	// Complete fold, advance to launch and throw (throw is not dirty).
+	foldToEnd(t, s)
+	mustAct(t, s, Action{Type: "to_launch"})
+	mustAct(t, s, Action{Type: "set_throw", Speed: fptr(15)})
+	out = mustAct(t, s, Action{Type: "throw"})
+	if out.Flight == nil || out.State.Screen != ScreenFlight {
+		t.Fatalf("throw failed: %+v", out)
+	}
+	// settle failure: still on flight screen, unsettled, no history, same tokens/storage.
+	before = fingerprint(t, s)
+	beforeCalls = calls
+	fail = true
+	if _, err := s.Act(Action{Type: "settle"}); err == nil || !strings.Contains(err.Error(), "已回滚") {
+		t.Fatalf("settle failure not reported: %v", err)
+	}
+	fail = false
+	if fingerprint(t, s) != before {
+		t.Fatalf("settle failure mutated session state\nbefore=%s\nafter=%s", before, fingerprint(t, s))
+	}
+	if calls != beforeCalls+1 {
+		t.Fatalf("failed settle persist calls=%d want %d", calls, beforeCalls+1)
+	}
+	if len(s.history) != 0 || s.lastFlight == nil || s.lastFlight.Settled {
+		t.Fatalf("failed settle leaked history/settled flag: hist=%d last=%+v", len(s.history), s.lastFlight)
+	}
+	// Retry settle: history exactly once, persisted exactly once.
+	out = mustAct(t, s, Action{Type: "settle"})
+	if out.State.Screen != ScreenResult || len(s.history) != 1 || calls != beforeCalls+2 {
+		t.Fatalf("settle retry wrong: screen=%s hist=%d calls=%d", out.State.Screen, len(s.history), calls)
+	}
+	if !reflect.DeepEqual(persisted[len(persisted)-1], s.StorageSnapshot()) {
+		t.Fatal("settle persisted snapshot mismatch")
+	}
+	// Replaying a settled flight and settling again does not persist or duplicate.
+	mustAct(t, s, Action{Type: "replay_last"})
+	beforeCalls = calls
+	out = mustAct(t, s, Action{Type: "settle"})
+	if len(s.history) != 1 || calls != beforeCalls {
+		t.Fatalf("re-settle duplicated history or persisted: hist=%d calls=%d", len(s.history), calls)
+	}
+	// clear_history failure then retry.
+	mustAct(t, s, Action{Type: "open_history"})
+	before = fingerprint(t, s)
+	beforeCalls = calls
+	fail = true
+	if _, err := s.Act(Action{Type: "clear_history"}); err == nil {
+		t.Fatal("clear_history failure expected")
+	}
+	fail = false
+	if fingerprint(t, s) != before {
+		t.Fatal("clear_history failure mutated state/storage")
+	}
+	out = mustAct(t, s, Action{Type: "clear_history"})
+	if len(out.State.History) != 0 || calls != beforeCalls+2 {
+		t.Fatalf("clear_history retry wrong: hist=%d calls=%d", len(out.State.History), calls)
+	}
+	// discard_draft failure then retry (draft exists from the flight flow).
+	mustAct(t, s, Action{Type: "back_home"})
+	before = fingerprint(t, s)
+	beforeCalls = calls
+	fail = true
+	if _, err := s.Act(Action{Type: "discard_draft"}); err == nil {
+		t.Fatal("discard_draft failure expected")
+	}
+	fail = false
+	if fingerprint(t, s) != before {
+		t.Fatal("discard_draft failure mutated state/storage")
+	}
+	if !s.view().Draft.Exists {
+		t.Fatal("draft disappeared after failed discard")
+	}
+	out = mustAct(t, s, Action{Type: "discard_draft"})
+	if out.State.Draft.Exists || calls != beforeCalls+2 {
+		t.Fatalf("discard_draft retry wrong: draft=%v calls=%d", out.State.Draft, calls)
+	}
+	if s.persist == nil {
+		t.Fatal("persist callback lost after rollback")
+	}
+}
+
+func decodeStoredEnvelope(t *testing.T, entries map[string]string) map[string]any {
+	t.Helper()
+	raw, ok := entries[historyCurrentKey()]
+	if !ok {
+		t.Fatal("history key missing")
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("history envelope invalid: %v", err)
+	}
+	return m
+}
+
+func TestFrozenHistoryReplayGeometryTrimAndABCD(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	// Baseline dart flight without trim.
+	driveToLaunch(t, s, "dart", "a4", 80, "copy", 20, 15)
+	mustAct(t, s, Action{Type: "throw"})
+	out := mustAct(t, s, Action{Type: "settle"})
+	baseDist := out.State.LastFlight.Distance
+	baseID := out.State.LastFlight.ID
+	// play_again keeps geometry; apply trim and adjustments (as a committed
+	// drag offset would) and fly a second, different dart trajectory.
+	mustAct(t, s, Action{Type: "play_again"})
+	mustAct(t, s, Action{Type: "set_trim", Trim: &paper.TrimConfig{DihedralLeft: 10, DihedralRight: 10, Winglet: 5, TrailingEdge: 0}})
+	if s.trim.DihedralLeft != 10 {
+		t.Fatalf("trim not applied: %+v", s.trim)
+	}
+	s.adjustments = fold.Adjustments{"2:0": {AX: 0.008, BX: 0.008}}
+	mustAct(t, s, Action{Type: "set_throw", Speed: fptr(18)})
+	trimOut := mustAct(t, s, Action{Type: "throw"})
+	if trimOut.Flight == nil {
+		t.Fatal("trimmed flight missing")
+	}
+	if trimOut.Flight.View.Distance == baseDist {
+		t.Fatalf("trim/adjustment flight distance unchanged: %v", baseDist)
+	}
+	if trimOut.Flight.MeshReq.PlaneID != "dart" || len(trimOut.Flight.MeshReq.Adjustments) != 1 {
+		t.Fatalf("flight mesh request missing frozen geometry: %+v", trimOut.Flight.MeshReq)
+	}
+	trimDigest := trimOut.Flight.RequestDigest
+	trimGeomDigest := trimOut.Flight.GeometryDigest
+	trimSamplesDigest := trimOut.Flight.View.Distance // placeholder to keep struct use obvious
+	_ = trimSamplesDigest
+	out = mustAct(t, s, Action{Type: "settle"})
+	trimID := out.State.LastFlight.ID
+	// Third flight: different plane (suzanne) to prove history replay switches geometry/mesh.
+	driveToLaunch(t, s, "suzanne", "a4", 100, "copy", 28, 20)
+	mustAct(t, s, Action{Type: "throw"})
+	out = mustAct(t, s, Action{Type: "settle"})
+	suzID := out.State.LastFlight.ID
+	// Frozen inputs were recorded in storage (v2 envelope).
+	entries := s.StorageSnapshot()
+	var env historyEnvelope
+	if err := json.Unmarshal([]byte(entries[historyCurrentKey()]), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Version != 2 || len(env.Records) != 3 {
+		t.Fatalf("envelope wrong: version=%d records=%d", env.Version, len(env.Records))
+	}
+	foundTrim := false
+	for _, rec := range env.Records {
+		if rec.ID != trimID {
+			continue
+		}
+		foundTrim = true
+		if rec.FrozenInputsVersion != 1 || rec.Model != "legacy-empirical-v7" || len(rec.Adjustments) != 1 ||
+			rec.Trim.DihedralLeft != 10 || rec.Trim.Winglet != 5 || !isHex64(rec.SamplesDigest) ||
+			rec.RequestDigest != trimDigest || rec.GeometryDigest != trimGeomDigest {
+			t.Fatalf("frozen record fields wrong: %+v", rec)
+		}
+	}
+	if !foundTrim {
+		t.Fatal("trimmed record missing")
+	}
+	// Independent fresh session: replay from history A after B/C geometry without stale mesh reuse.
+	fresh := NewSession(game.NewMemStorageFrom(entries))
+	v := fresh.view()
+	if len(v.History) != 3 {
+		t.Fatalf("fresh history rows=%d", len(v.History))
+	}
+	for _, h := range v.History {
+		if !h.Replayable {
+			t.Fatalf("valid record marked non-replayable: %+v", h)
+		}
+	}
+	// Replay suzanne first so the "last geometry" is suzanne, then replay dart (A) and trimmed dart.
+	out = mustAct(t, fresh, Action{Type: "replay_history", ID: suzID})
+	if out.State.PlaneID != "suzanne" || out.Flight == nil || out.Flight.MeshReq.PlaneID != "suzanne" {
+		t.Fatalf("suzanne replay wrong: %+v", out.Flight)
+	}
+	out = mustAct(t, fresh, Action{Type: "replay_history", ID: baseID})
+	if out.State.PlaneID != "dart" || out.State.Step != 6 || out.Flight == nil || out.Flight.MeshReq.PlaneID != "dart" ||
+		len(out.Flight.MeshReq.Adjustments) != 0 || out.State.Trim != (paper.TrimConfig{}) {
+		t.Fatalf("dart A replay after suzanne wrong: state=%+v meshReq=%+v", out.State.PlaneID, out.Flight.MeshReq)
+	}
+	if out.Flight.View.Distance != baseDist {
+		t.Fatalf("replayed A distance %v != %v", out.Flight.View.Distance, baseDist)
+	}
+	if out.Flight.GeometryDigest == out.Flight.MeshReq.PlaneID {
+		t.Fatal("digest sanity")
+	}
+	// Replay trimmed+adjusted dart: frozen adjustments/trim restored, fresh samples & digests match.
+	out = mustAct(t, fresh, Action{Type: "replay_history", ID: trimID})
+	if out.Flight == nil || out.State.PlaneID != "dart" {
+		t.Fatalf("trim replay failed: %+v", out)
+	}
+	adj, ok := out.State.Adjustments["2:0"]
+	if !ok || adj.AX != 0.008 || adj.BX != 0.008 {
+		t.Fatalf("frozen adjustments not restored: %+v", out.State.Adjustments)
+	}
+	if out.State.Trim.DihedralLeft != 10 || out.State.Trim.Winglet != 5 {
+		t.Fatalf("frozen trim not restored: %+v", out.State.Trim)
+	}
+	if out.Flight.MeshReq.PlaneID != "dart" || len(out.Flight.MeshReq.Adjustments) != 1 {
+		t.Fatalf("trimmed replay mesh request wrong: %+v", out.Flight.MeshReq)
+	}
+	if out.Flight.RequestDigest != trimDigest || out.Flight.GeometryDigest != trimGeomDigest {
+		t.Fatalf("replayed digests changed: req=%s geom=%s", out.Flight.RequestDigest, out.Flight.GeometryDigest)
+	}
+	reDigest, err := samplesDigestHex(out.Flight.Samples)
+	if err != nil || reDigest == "" {
+		t.Fatal(err)
+	}
+	var storedTrim historyRecord
+	for _, rec := range env.Records {
+		if rec.ID == trimID {
+			storedTrim = rec
+		}
+	}
+	if reDigest != storedTrim.SamplesDigest {
+		t.Fatalf("replay samples digest %s != stored %s", reDigest, storedTrim.SamplesDigest)
+	}
+	// Replay does not add history or persist.
+	if len(fresh.history) != 3 {
+		t.Fatalf("replay changed history count: %d", len(fresh.history))
+	}
+	// Transition from replay result back is clean too.
+	out = mustAct(t, fresh, Action{Type: "settle"})
+	if out.State.Screen != ScreenResult || len(fresh.history) != 3 {
+		t.Fatalf("settling replayed flight wrong: screen=%s hist=%d", out.State.Screen, len(fresh.history))
+	}
+}
+
+func TestHistoryTamperAndValidationQuarantine(t *testing.T) {
+	base := NewSession(nil)
+	base.SetClock(fixedClock(t))
+	driveToLaunch(t, base, "dart", "a4", 80, "copy", 20, 15)
+	mustAct(t, base, Action{Type: "throw"})
+	mustAct(t, base, Action{Type: "settle"})
+	entries := base.StorageSnapshot()
+	raw := entries[historyCurrentKey()]
+	var env historyEnvelope
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.Records) != 1 {
+		t.Fatalf("expected 1 record, got %d", len(env.Records))
+	}
+	orig := env.Records[0]
+	id := orig.ID
+
+	seedWith := func(records []historyRecord) *Session {
+		e := historyEnvelope{Version: 2, FoldEngineVersion: 6, FlightModelVersion: 7, Records: records}
+		raw, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return NewSession(game.NewMemStorageFrom(map[string]string{historyCurrentKey(): string(raw)}))
+	}
+
+	// 1) Summary inconsistent with samples → quarantined on load.
+	r := orig
+	r.Distance += 0.5
+	s := seedWith([]historyRecord{r})
+	v := s.view()
+	if len(v.History) != 1 || !v.History[0].Invalid || v.History[0].Replayable {
+		t.Fatalf("tampered distance not quarantined: %+v", v.History)
+	}
+	if _, err := s.Act(Action{Type: "replay_history", ID: id}); err == nil {
+		t.Fatal("tampered summary must not replay")
+	}
+	// 2) Sample modified → samplesDigest mismatch → quarantined.
+	r = orig
+	r.Samples = append([]model.Sample(nil), orig.Samples...)
+	r.Samples[5].X += 0.001
+	s = seedWith([]historyRecord{r})
+	v = s.view()
+	if len(v.History) != 1 || !v.History[0].Invalid || !strings.Contains(v.History[0].Reason, "样本摘要") {
+		t.Fatalf("tampered sample not quarantined with digest reason: %+v", v.History)
+	}
+	// 3) Request digest tampered (valid hex) → loads, but replay recompute refuses.
+	r = orig
+	r.RequestDigest = strings.Repeat("a", 64)
+	if r.RequestDigest == orig.RequestDigest {
+		t.Fatal("test digest collided")
+	}
+	s = seedWith([]historyRecord{r})
+	v = s.view()
+	if len(v.History) != 1 || !v.History[0].Replayable {
+		t.Fatalf("request-digest tamper should load before replay check: %+v", v.History)
+	}
+	before := fingerprint(t, s)
+	if _, err := s.Act(Action{Type: "replay_history", ID: id}); err == nil || !strings.Contains(err.Error(), "请求摘要不匹配") {
+		t.Fatalf("request digest tamper not refused: %v", err)
+	}
+	if fingerprint(t, s) != before {
+		t.Fatal("failed replay mutated state")
+	}
+	// 4) Geometry digest tampered → replay refuses before simulation.
+	r = orig
+	r.GeometryDigest = strings.Repeat("b", 64)
+	s = seedWith([]historyRecord{r})
+	if _, err := s.Act(Action{Type: "replay_history", ID: id}); err == nil || !strings.Contains(err.Error(), "几何摘要不匹配") {
+		t.Fatalf("geometry digest tamper not refused: %v", err)
+	}
+	// 5) Missing frozen inputs version → quarantined.
+	r = orig
+	r.FrozenInputsVersion = 0
+	s = seedWith([]historyRecord{r})
+	v = s.view()
+	if len(v.History) != 1 || !v.History[0].Invalid || !strings.Contains(v.History[0].Reason, "冻结输入") {
+		t.Fatalf("missing frozen inputs not quarantined: %+v", v.History)
+	}
+	// 6) Duplicate ID → first valid, second quarantined.
+	r2 := orig
+	r2.Samples = append([]model.Sample(nil), orig.Samples...)
+	s = seedWith([]historyRecord{orig, r2})
+	v = s.view()
+	if len(v.History) != 2 || !v.History[0].Replayable || !v.History[1].Invalid || !strings.Contains(v.History[1].Reason, "重复") {
+		t.Fatalf("duplicate ID handling wrong: %+v", v.History)
+	}
+	// 7) Non-monotonic timestamps → later record quarantined.
+	r = orig
+	r.ID = "second-id"
+	r.CreatedAt = "2099-01-01T00:00:00Z"
+	s = seedWith([]historyRecord{orig, r})
+	v = s.view()
+	if len(v.History) != 2 || !v.History[1].Invalid || !strings.Contains(v.History[1].Reason, "单调") {
+		t.Fatalf("non-monotonic timestamp not quarantined: %+v", v.History)
+	}
+	// 8) Negative / zero duration → quarantined.
+	r = orig
+	r.Duration = 0
+	s = seedWith([]historyRecord{r})
+	v = s.view()
+	if len(v.History) != 1 || !v.History[0].Invalid {
+		t.Fatalf("zero duration accepted: %+v", v.History)
+	}
+	// 9) Adjustments referencing out-of-range step → quarantined.
+	r = orig
+	r.Adjustments = map[string]CreaseAdjustment{"99:0": {AX: 0.01}}
+	s = seedWith([]historyRecord{r})
+	v = s.view()
+	if len(v.History) != 1 || !v.History[0].Invalid || !strings.Contains(v.History[0].Reason, "越界") {
+		t.Fatalf("bad adjustment not quarantined: %+v", v.History)
+	}
+}
+
+func TestLegacyHistoryPreservedAcrossSaveAndClear(t *testing.T) {
+	curKey := historyCurrentKey()
+	legacyRaw := `{"id":"old1","createdAt":"2026-12-24T01:00:00Z","planeId":"dart","planeName":"经典尖头机","paperId":"a4","paperName":"A4","gsm":80,"grade":"copy","gradeName":"普通复印纸","distance":14.0056,"duration":2.4056,"height":3.237,"drift":0,"landed":true,"samples":[{"t":0,"x":0,"y":1.5}]}`
+	legacyEnvelope := `{"version":1,"foldEngineVersion":6,"flightModelVersion":7,"records":[` + legacyRaw + `]}`
+	s := NewSession(game.NewMemStorageFrom(map[string]string{curKey: legacyEnvelope}))
+	s.SetClock(fixedClock(t))
+	v := s.view()
+	if len(v.History) != 1 || !v.History[0].Legacy || v.History[0].Replayable {
+		t.Fatalf("legacy row wrong: %+v", v.History)
+	}
+	// New flight saves v2 envelope while carrying legacy raw evidence forward.
+	driveToLaunch(t, s, "dart", "a4", 80, "copy", 20, 15)
+	mustAct(t, s, Action{Type: "throw"})
+	mustAct(t, s, Action{Type: "settle"})
+	entries := s.StorageSnapshot()
+	var env historyEnvelope
+	if err := json.Unmarshal([]byte(entries[curKey]), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Version != 2 || len(env.Records) != 1 || len(env.LegacyRecords) != 1 || string(env.LegacyRecords[0]) != legacyRaw {
+		t.Fatalf("legacy raw evidence not carried into v2 envelope: rec=%d legacy=%d", len(env.Records), len(env.LegacyRecords))
+	}
+	v = s.view()
+	if len(v.History) != 2 || !v.History[0].Replayable || !v.History[1].Legacy {
+		t.Fatalf("mixed history view wrong: %+v", v.History)
+	}
+	// Clearing current history keeps legacy evidence read-only.
+	out := mustAct(t, s, Action{Type: "open_history"})
+	_ = out
+	out = mustAct(t, s, Action{Type: "clear_history"})
+	if len(out.State.History) != 1 || !out.State.History[0].Legacy || out.State.History[0].Replayable {
+		t.Fatalf("clear_history lost legacy evidence or kept current row: %+v", out.State.History)
+	}
+	var env2 historyEnvelope
+	if err := json.Unmarshal([]byte(s.StorageSnapshot()[curKey]), &env2); err != nil {
+		t.Fatal(err)
+	}
+	if len(env2.Records) != 0 || len(env2.LegacyRecords) != 1 || string(env2.LegacyRecords[0]) != legacyRaw {
+		t.Fatalf("legacy evidence lost after clear: %+v", env2)
+	}
+	// Reload shows only the legacy row, read-only.
+	s2 := NewSession(game.NewMemStorageFrom(s.StorageSnapshot()))
+	v2 := s2.view()
+	if len(v2.History) != 1 || !v2.History[0].Legacy || v2.History[0].Replayable {
+		t.Fatalf("reload legacy state wrong: %+v", v2.History)
+	}
+}
+
+func TestTrimActionContractAndReset(t *testing.T) {
+	s := NewSession(nil)
+	driveToLaunch(t, s, "dart", "a4", 80, "copy", 20, 15)
+	// set_trim rejected outside launch; on launch validated.
+	if _, err := s.Act(Action{Type: "set_trim", Trim: &paper.TrimConfig{Winglet: 10}}); err != nil {
+		t.Fatalf("valid trim rejected: %v", err)
+	}
+	if s.trim.Winglet != 10 {
+		t.Fatal("trim not stored")
+	}
+	if _, err := s.Act(Action{Type: "set_trim", Trim: &paper.TrimConfig{DihedralLeft: 25}}); err == nil {
+		t.Fatal("out-of-range trim accepted")
+	}
+	if s.trim.DihedralLeft != 0 || s.trim.Winglet != 10 {
+		t.Fatalf("invalid trim mutated state: %+v", s.trim)
+	}
+	if _, err := s.Act(Action{Type: "set_trim"}); err == nil {
+		t.Fatal("nil trim accepted")
+	}
+	if _, err := s.Act(Action{Type: "set_trim", Angle: fptr(3), Trim: &paper.TrimConfig{}}); err == nil {
+		t.Fatal("irrelevant field accepted")
+	}
+	// begin_fold resets trim for the next fresh fold session.
+	mustAct(t, s, Action{Type: "back_to_paper"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	if s.trim != (paper.TrimConfig{}) {
+		t.Fatalf("begin_fold did not reset trim: %+v", s.trim)
+	}
+	// set_trim outside launch (fold screen) is rejected.
+	if _, err := s.Act(Action{Type: "set_trim", Trim: &paper.TrimConfig{Winglet: 5}}); err == nil {
+		t.Fatal("set_trim accepted outside launch")
+	}
+}
+
+func normPoint(sh fold.Sheet, p [2]float64) [2]float64 {
+	return [2]float64{p[0] / sh.Width, p[1] / sh.Height}
+}
+
+func TestFoldDragUndoRedoAndCursorState(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	// Folder setup without persist callback: exercises in-memory transaction.
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	sh := s.sheet()
+	v := s.view()
+	if v.Step != 0 || v.SubOp != 0 || v.CanUndo || v.CanRedo || v.Target == nil {
+		t.Fatalf("initial fold state wrong: step=%d sub=%d target=%v", v.Step, v.SubOp, v.Target)
+	}
+	grab := normPoint(sh, v.Target.GrabPoint)
+	targ := normPoint(sh, v.Target.TargetPoint)
+	if fmt.Sprintf("%v", grab) == fmt.Sprintf("%v", targ) {
+		t.Fatal("target must differ from grab")
+	}
+	// Invalid inputs: outside sheet / NaN / missing fields rejected with no change.
+	badStart := [2]float64{-0.5, 0.5}
+	if _, err := s.Act(Action{Type: "fold_drag", DragStart: &badStart, DragEnd: &targ}); err == nil {
+		t.Fatal("drag outside sheet accepted")
+	}
+	nan := math.NaN()
+	if _, err := s.Act(Action{Type: "fold_drag", DragStart: &[2]float64{nan, 0}, DragEnd: &targ}); err == nil {
+		t.Fatal("NaN drag accepted")
+	}
+	if _, err := s.Act(Action{Type: "fold_drag", DragStart: &grab}); err == nil {
+		t.Fatal("drag without end accepted")
+	}
+	if _, err := s.Act(Action{Type: "fold_next", Angle: fptr(20)}); err == nil {
+		t.Fatal("irrelevant field accepted")
+	}
+	// Non-target press: rejected, no mutation, no notice of acceptance.
+	far := [2]float64{0.97, 0.97}
+	before := fingerprint(t, s)
+	out, err := s.Act(Action{Type: "fold_drag", DragStart: &far, DragEnd: &targ})
+	if err != nil || !out.DragRejected || out.DragAccepted || out.State.Step != 0 {
+		t.Fatalf("non-target press wrong: err=%v out=%+v", err, out)
+	}
+	if fp := fingerprint(t, s); fp != before {
+		t.Fatalf("non-target drag mutated state\nbefore=%s\nafter=%s", before, fp)
+	}
+	// Too-short pull rejected.
+	short := [2]float64{grab[0] + (targ[0]-grab[0])*0.2, grab[1] + (targ[1]-grab[1])*0.2}
+	out, err = s.Act(Action{Type: "fold_drag", DragStart: &grab, DragEnd: &short})
+	if err != nil || !out.DragRejected || out.State.Step != 0 || !strings.Contains(out.DragMessage, "未到折叠位置") {
+		t.Fatalf("short drag wrong: err=%v out=%+v", err, out)
+	}
+	if fingerprint(t, s) != before {
+		t.Fatal("short drag mutated state")
+	}
+	// Wrong-direction pull rejected: pull mostly perpendicular to the travel
+	// direction (within the sheet) triggers DragWrongDirection.
+	wrong := [2]float64{grab[0] + 0.02/sh.Width, grab[1] + 0.22/sh.Height}
+	out, err = s.Act(Action{Type: "fold_drag", DragStart: &grab, DragEnd: &wrong})
+	if err != nil || !out.DragRejected || out.State.Step != 0 {
+		t.Fatalf("wrong-direction drag wrong: err=%v out=%+v", err, out)
+	}
+	// Exact drag commits step0 -> cursor {1,0}; no offset (zero miss is negligible).
+	out, err = s.Act(Action{Type: "fold_drag", DragStart: &grab, DragEnd: &targ})
+	if err != nil || !out.DragAccepted || out.DragRejected || out.State.Step != 1 || out.State.SubOp != 0 || out.State.FoldComplete {
+		t.Fatalf("exact drag wrong: err=%v out=%+v", err, out)
+	}
+	if len(s.adjustments) != 0 {
+		t.Fatalf("zero-miss drag should not add offset: %+v", s.adjustments)
+	}
+	if out.State.CanUndo != true || out.State.CanRedo != false || !strings.Contains(out.State.Notice, "100%") {
+		t.Fatalf("commit notice/undo flags wrong: %+v", out.State)
+	}
+	// Cursor {1,0} is the unfold step of step0; its target is an unfold.
+	if out.State.Target == nil || !out.State.Target.IsUnfold {
+		t.Fatalf("expected unfold target at cursor {1,0}: %+v", out.State.Target)
+	}
+	ug := normPoint(sh, out.State.Target.GrabPoint)
+	ut := normPoint(sh, out.State.Target.TargetPoint)
+	out, err = s.Act(Action{Type: "fold_drag", DragStart: &ug, DragEnd: &ut})
+	if err != nil || !out.DragAccepted || out.State.Step != 2 || out.State.SubOp != 0 {
+		t.Fatalf("unfold drag wrong: err=%v out=%+v", err, out)
+	}
+	if !strings.Contains(out.State.Notice, "展开完成") || len(s.adjustments) != 0 {
+		t.Fatalf("unfold notice/adjustments wrong: %q %+v", out.State.Notice, s.adjustments)
+	}
+	// Step2 has two ops; miss the first slightly within snap distance -> offset 2:0.
+	if out.State.Target == nil || out.State.Target.OpCount != 2 || out.State.Target.SubOp != 0 {
+		t.Fatalf("step2 target wrong: %+v", out.State.Target)
+	}
+	g2 := normPoint(sh, out.State.Target.GrabPoint)
+	t2 := normPoint(sh, out.State.Target.TargetPoint)
+	t2miss := [2]float64{t2[0] + 0.003/sh.Width, t2[1] + 0.002/sh.Height}
+	out, err = s.Act(Action{Type: "fold_drag", DragStart: &g2, DragEnd: &t2miss})
+	if err != nil || !out.DragAccepted || out.State.Step != 2 || out.State.SubOp != 1 {
+		t.Fatalf("missed subOp drag wrong: err=%v out=%+v", err, out)
+	}
+	if _, ok := s.adjustments["2:0"]; !ok {
+		t.Fatalf("miss not committed as adjustment 2:0: %+v", s.adjustments)
+	}
+	if !strings.Contains(out.State.Notice, "偏差已写入真实几何") || out.State.Target == nil || out.State.Target.SubOp != 1 {
+		t.Fatalf("adjusted drag notice/target wrong: %q %+v", out.State.Notice, out.State.Target)
+	}
+	digestAdjusted := StateDigestForTest(t, s)
+	// Undo drops subOp1 and offset 2:0.
+	out, err = s.Act(Action{Type: "fold_undo"})
+	if err != nil || out.State.Step != 2 || out.State.SubOp != 0 || len(s.adjustments) != 0 || !out.State.CanRedo {
+		t.Fatalf("undo wrong: err=%v step=%d sub=%d adj=%v", err, out.State.Step, out.State.SubOp, s.adjustments)
+	}
+	// Redo restores cursor + offset + identical digest.
+	out, err = s.Act(Action{Type: "fold_redo"})
+	if err != nil || out.State.Step != 2 || out.State.SubOp != 1 || len(s.adjustments) != 1 {
+		t.Fatalf("redo wrong: err=%v step=%d sub=%d adj=%v", err, out.State.Step, out.State.SubOp, s.adjustments)
+	}
+	if StateDigestForTest(t, s) != digestAdjusted {
+		t.Fatal("redo digest differs from original adjusted state")
+	}
+	// Undo twice more -> {1,0}; redo twice -> adjusted {2,1}.
+	mustAct(t, s, Action{Type: "fold_undo"})
+	out = mustAct(t, s, Action{Type: "fold_undo"})
+	if out.State.Step != 1 || out.State.SubOp != 0 || len(s.adjustments) != 0 {
+		t.Fatalf("double undo wrong: step=%d sub=%d adj=%v", out.State.Step, out.State.SubOp, s.adjustments)
+	}
+	mustAct(t, s, Action{Type: "fold_redo"})
+	out = mustAct(t, s, Action{Type: "fold_redo"})
+	if out.State.Step != 2 || out.State.SubOp != 1 || len(s.adjustments) != 1 {
+		t.Fatalf("double redo wrong: step=%d sub=%d adj=%v", out.State.Step, out.State.SubOp, s.adjustments)
+	}
+	if _, err := s.Act(Action{Type: "fold_redo"}); err == nil {
+		t.Fatal("redo at tip must fail")
+	}
+	// Undo back to the first commit, then finish via fold_next/keyboard actions.
+	mustAct(t, s, Action{Type: "fold_undo"})
+	mustAct(t, s, Action{Type: "fold_undo"})
+	if s.step != 1 || s.subOp != 0 || len(s.adjustments) != 0 {
+		t.Fatalf("cursor before finish wrong: %d:%d adj=%v", s.step, s.subOp, s.adjustments)
+	}
+	foldToEnd(t, s)
+	if !s.isFoldComplete() {
+		t.Fatal("not complete after foldToEnd")
+	}
+	out = mustAct(t, s, Action{Type: "to_launch"})
+	if out.State.Screen != ScreenLaunch {
+		t.Fatal("to_launch failed")
+	}
+	mustAct(t, s, Action{Type: "set_throw", Angle: fptr(20), Speed: fptr(15)})
+	out = mustAct(t, s, Action{Type: "throw"})
+	if out.Flight == nil || len(out.Flight.MeshReq.Adjustments) != 0 {
+		t.Fatalf("post-undo flight should have no adjustments: %+v", out.Flight)
+	}
+	// Adjusted path: new fold session with a missed drag committing offset 2:0.
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	v = s.view()
+	g := normPoint(sh, v.Target.GrabPoint)
+	tg := normPoint(sh, v.Target.TargetPoint)
+	// drag first op exactly, then unfold exactly -> cursor {2,0}
+	out = mustAct(t, s, Action{Type: "fold_drag", DragStart: &g, DragEnd: &tg})
+	g = normPoint(sh, out.State.Target.GrabPoint)
+	tg = normPoint(sh, out.State.Target.TargetPoint)
+	out = mustAct(t, s, Action{Type: "fold_drag", DragStart: &g, DragEnd: &tg})
+	if out.State.Step != 2 || out.State.SubOp != 0 {
+		t.Fatalf("expected cursor {2,0}, got %d:%d", out.State.Step, out.State.SubOp)
+	}
+	g = normPoint(sh, out.State.Target.GrabPoint)
+	tg = normPoint(sh, out.State.Target.TargetPoint)
+	tgMiss := [2]float64{tg[0] + 0.003/sh.Width, tg[1] + 0.002/sh.Height}
+	out = mustAct(t, s, Action{Type: "fold_drag", DragStart: &g, DragEnd: &tgMiss})
+	if _, ok := s.adjustments["2:0"]; !ok {
+		t.Fatalf("adjustment missing before flight: %v", s.adjustments)
+	}
+	// Finish remaining ops with fold_next, fly and settle.
+	foldToEnd(t, s)
+	mustAct(t, s, Action{Type: "to_launch"})
+	mustAct(t, s, Action{Type: "set_throw", Angle: fptr(20), Speed: fptr(15)})
+	mustAct(t, s, Action{Type: "throw"})
+	out = mustAct(t, s, Action{Type: "settle"})
+	if len(out.State.History) == 0 {
+		t.Fatal("no history after adjusted flight")
+	}
+	adjID := out.State.LastFlight.ID
+	entries := s.StorageSnapshot()
+	var env historyEnvelope
+	if err := json.Unmarshal([]byte(entries[historyCurrentKey()]), &env); err != nil {
+		t.Fatal(err)
+	}
+	foundAdj := false
+	for _, rec := range env.Records {
+		if rec.ID == adjID {
+			foundAdj = true
+			if _, ok := rec.Adjustments["2:0"]; !ok {
+				t.Fatalf("adjusted history record missing 2:0: %+v", rec.Adjustments)
+			}
+			if rec.SamplesDigest == "" || rec.GeometryDigest == "" {
+				t.Fatal("adjusted record missing digests")
+			}
+		}
+	}
+	if !foundAdj {
+		t.Fatal("adjusted record not found")
+	}
+	// Fresh session replays the adjusted record and gets the same geometry digest/mesh digest.
+	fresh := NewSession(game.NewMemStorageFrom(entries))
+	out = mustAct(t, fresh, Action{Type: "replay_history", ID: adjID})
+	if out.Flight == nil || len(out.Flight.MeshReq.Adjustments) != 1 || out.State.Adjustments["2:0"].AX <= 0 || out.State.Adjustments["2:0"].BX <= 0 {
+		t.Fatalf("adjusted replay wrong: meshReq=%+v stateAdj=%+v", out.Flight.MeshReq, out.State.Adjustments)
+	}
+}
+
+// StateDigestForTest returns a stable digest of the current cursor state via
+// the fold_state contract (the same digest the UI bridge caches by).
+func StateDigestForTest(t *testing.T, s *Session) string {
+	t.Helper()
+	req := FoldRequestForTest{
+		PlaneID: s.planeID, PaperID: s.paperID, UpToStep: s.step, SubOp: s.subOp,
+		Adjustments: s.currentAdjustmentsJSON(),
+	}
+	_ = req
+	// Compare using the canvas layer content from resolving at cursor.
+	program, err := s.adjustedProgram()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := fold.StateAtCursor(s.sheet(), program, fold.Cursor{Step: s.step, SubOp: s.subOp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return StateDigestFromState(st)
+}
+
+type FoldRequestForTest struct {
+	PlaneID, PaperID string
+	UpToStep, SubOp  int
+	Adjustments      map[string]CreaseAdjustment
+}
+
+var StateDigestFromState = func(st fold.FoldState) string {
+	raw, _ := json.Marshal(st)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }

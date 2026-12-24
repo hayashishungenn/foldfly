@@ -24,7 +24,7 @@ import (
 // of silently degrading.
 const (
 	BridgeVersion   = "foldfly-bridge/v7"
-	ContractSchema  = 3
+	ContractSchema  = 4
 	SampleRowWidth  = 14
 	SampleFieldSpec = "t,px,py,pz,pitch,psi,phi,vx,vy,vz,alpha,beta,cl,cd"
 )
@@ -55,6 +55,7 @@ type FoldRequest struct {
 	PlaneID     string                 `json:"planeId"`
 	PaperID     string                 `json:"paperId"`
 	UpToStep    *int                   `json:"upToStep,omitempty"`
+	SubOp       *int                   `json:"subOp,omitempty"`
 	Adjustments map[string]OffsetInput `json:"adjustments,omitempty"`
 }
 
@@ -344,8 +345,31 @@ func ResolveFold(req FoldRequest) (ResolvedFold, error) {
 		}
 		count = *req.UpToStep
 	}
+	subOp := 0
+	if req.SubOp != nil {
+		subOp = *req.SubOp
+	}
+	if subOp < 0 {
+		return ResolvedFold{}, fmt.Errorf("折序子操作越界: %d", subOp)
+	}
+	if count < len(steps) {
+		opCount := 1
+		if !steps[count].Unfold && len(steps[count].Operations) > 0 {
+			opCount = len(steps[count].Operations)
+		}
+		if subOp >= opCount {
+			return ResolvedFold{}, fmt.Errorf("折序子操作越界: %d（范围 0–%d）", subOp, opCount-1)
+		}
+	} else if subOp != 0 {
+		return ResolvedFold{}, fmt.Errorf("折序已完成，subOp 必须为 0")
+	}
 	program := steps[:count]
-	state, err := fold.Replay(fold.Sheet{Width: sheet.Width, Height: sheet.Height}, count, program)
+	var state fold.FoldState
+	if subOp > 0 {
+		state, err = fold.StateAtCursor(fold.Sheet{Width: sheet.Width, Height: sheet.Height}, steps, fold.Cursor{Step: count, SubOp: subOp})
+	} else {
+		state, err = fold.Replay(fold.Sheet{Width: sheet.Width, Height: sheet.Height}, count, program)
+	}
 	if err != nil {
 		return ResolvedFold{}, err
 	}
@@ -757,6 +781,153 @@ func BuildInfo() BridgeInfo {
 		SampleFields:      SampleFieldSpec,
 		CoordinateNote:    "kernel: x right, y up, z lateral; scene converts to Godot axes at the edge",
 	}
+}
+
+// AnimPoly is one animated paper polygon in sheet metres.
+type AnimPoly struct {
+	Points  [][2]float64 `json:"points"`
+	Back    bool         `json:"back"`
+	Opacity float64      `json:"opacity"`
+}
+
+// AnimFrameSet is one animation frame set at a normalized progress value.
+type AnimFrameSet struct {
+	Progress float64    `json:"progress"`
+	Frames   []AnimPoly `json:"frames"`
+}
+
+// FoldAnimFrames renders the real Go fold-animation frames for the current
+// cursor (the operation about to be performed) at frames+1 progress values in
+// [0,1]. The scene plays these frames over 800 ms instead of inventing motion.
+func FoldAnimFrames(req FoldRequest, frames int) ([]AnimFrameSet, error) {
+	if frames < 1 {
+		frames = 1
+	}
+	if frames > 64 {
+		frames = 64
+	}
+	if req.UpToStep == nil {
+		return nil, fmt.Errorf("动画请求必须指定当前 cursor 步")
+	}
+	if req.SubOp != nil && *req.SubOp < 0 {
+		return nil, fmt.Errorf("折序子操作越界")
+	}
+	resolved, err := ResolveFold(req)
+	if err != nil {
+		return nil, err
+	}
+	sh := resolved.Sheet
+	steps, err := fold.LoadPlaneSteps(req.PlaneID)
+	if err != nil {
+		return nil, err
+	}
+	if len(req.Adjustments) > 0 {
+		adj := make(fold.Adjustments, len(req.Adjustments))
+		for k, o := range req.Adjustments {
+			adj[k] = fold.CreaseOffset{AX: o.AX, AY: o.AY, BX: o.BX, BY: o.BY}
+		}
+		steps = fold.AdjustProgram(steps, adj)
+	}
+	cursor := fold.Cursor{Step: *req.UpToStep}
+	if req.SubOp != nil {
+		cursor.SubOp = *req.SubOp
+	}
+	if cursor.Step >= len(steps) {
+		return nil, fmt.Errorf("折序已完成，没有可播放的折叠动画")
+	}
+	stepDef := steps[cursor.Step]
+	state, err := fold.StateAtCursor(sh, steps, cursor)
+	if err != nil {
+		return nil, err
+	}
+	ops := stepDef.Operations
+	if len(ops) == 0 {
+		ops = []fold.FoldOperation{stepDef.FoldOperation}
+	}
+	sub := cursor.SubOp
+	if sub > len(ops)-1 {
+		sub = len(ops) - 1
+	}
+	single := stepDef
+	single.FoldOperation = ops[sub]
+	single.Operations = nil
+	toPolys := func(in []fold.AnimFrame) []AnimPoly {
+		out := make([]AnimPoly, 0, len(in))
+		for _, f := range in {
+			pts := make([][2]float64, 0, len(f.Polygon))
+			for _, v := range f.Polygon {
+				if !finite3(v.X, v.Y, 0) {
+					continue
+				}
+				pts = append(pts, [2]float64{v.X, v.Y})
+			}
+			out = append(out, AnimPoly{Points: pts, Back: f.Back, Opacity: f.Opacity})
+		}
+		return out
+	}
+	out := make([]AnimFrameSet, 0, frames+1)
+	for i := 0; i <= frames; i++ {
+		p := float64(i) / float64(frames)
+		var af []fold.AnimFrame
+		switch {
+		case stepDef.Unfold && cursor.Step > 0:
+			before, rerr := fold.Replay(sh, cursor.Step-1, steps)
+			if rerr != nil {
+				return nil, rerr
+			}
+			af, err = fold.UnfoldFrameAnim(before, sh, steps[cursor.Step-1], p)
+		case stepDef.OpenToStep != nil && sub == len(ops)-1:
+			opened, rerr := fold.Replay(sh, cursor.Step+1, steps)
+			if rerr == nil && len(opened.WingLayers) > 0 {
+				af, err = fold.WingOpeningFrameAnim(state, sh, single, opened.WingLayers, p)
+				if err != nil {
+					af, err = fold.FoldFrameAnim(state, sh, single, p)
+				}
+			} else {
+				af, err = fold.FoldFrameAnim(state, sh, single, p)
+			}
+		default:
+			af, err = fold.FoldFrameAnim(state, sh, single, p)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, AnimFrameSet{Progress: p, Frames: toPolys(af)})
+	}
+	return out, nil
+}
+
+// PreviewResult is a non-committing Go preview trajectory for the launch pad.
+type PreviewResult struct {
+	OK             bool         `json:"ok"`
+	Distance       float64      `json:"distance"`
+	Duration       float64      `json:"duration"`
+	Height         float64      `json:"height"`
+	Drift          float64      `json:"drift"`
+	Landed         bool         `json:"landed"`
+	SampleCount    int          `json:"sampleCount"`
+	RequestDigest  string       `json:"requestDigest"`
+	GeometryDigest string       `json:"geometryDigest"`
+	Path           [][3]float64 `json:"path"`
+}
+
+// Preview runs the authoritative pipeline for the current launch parameters
+// without touching caches, history or records. The path is presentation data
+// from the real simulated samples.
+func Preview(req FlyRequest) (PreviewResult, error) {
+	res, samples, err := RunFly(req)
+	if err != nil {
+		return PreviewResult{}, err
+	}
+	path := make([][3]float64, 0, len(samples))
+	for _, sm := range samples {
+		path = append(path, [3]float64{sm.Pos.X, sm.Pos.Y, sm.Pos.Z})
+	}
+	return PreviewResult{
+		OK: true, Distance: res.Distance, Duration: res.Duration, Height: res.Height,
+		Drift: res.Drift, Landed: res.Landed, SampleCount: res.SampleCount,
+		RequestDigest: res.RequestDigest, GeometryDigest: res.GeometryDigest, Path: path,
+	}, nil
 }
 
 // DecodeFoldRequest parses a JSON FoldRequest with the strict bridge contract

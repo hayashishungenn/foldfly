@@ -1,5 +1,5 @@
 extends SceneTree
-## FoldFly kernel bridge contract probe (schema 3).
+## FoldFly kernel bridge contract probe (schema 4).
 ##
 ## Run headlessly:
 ##   godot --headless --path godot --script res://tests/bridge_contract.gd
@@ -13,7 +13,7 @@ extends SceneTree
 ## the screen.
 
 const BRIDGE_VERSION := "foldfly-bridge/v7"
-const CONTRACT_SCHEMA := 3
+const CONTRACT_SCHEMA := 4
 const SAMPLE_FIELDS := "t,px,py,pz,pitch,psi,phi,vx,vy,vz,alpha,beta,cl,cd"
 const ROW_WIDTH := 14
 const PLANES := ["dart", "suzanne", "mach5", "skyking", "nakamura", "zerofighter", "blackburn"]
@@ -80,7 +80,7 @@ func _probe_static() -> void:
 	var info := _json(b.bridge_info())
 	_check(info.get("ok", false) == true, "bridge_info ok")
 	_check(info.get("bridgeVersion", "") == BRIDGE_VERSION, "bridge_info version")
-	_check(int(info.get("contractSchema", 0)) == CONTRACT_SCHEMA, "bridge_info schema=3")
+	_check(int(info.get("contractSchema", 0)) == CONTRACT_SCHEMA, "bridge_info schema=4")
 	_check(int(info.get("flightModelVersion", 0)) == 7, "bridge_info flight model v7")
 	_check(int(info.get("foldEngineVersion", 0)) == 6, "bridge_info fold engine v6")
 	_check(int(info.get("planeCount", 0)) == 7, "bridge_info planeCount=7")

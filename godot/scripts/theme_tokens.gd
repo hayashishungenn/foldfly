@@ -18,6 +18,11 @@ const GOLD := Color("#C9A227")
 const PAPER_BACK := Color("#E8E2D4")
 const LINE := Color("#D8D2C4")
 
+# Accessibility shade of mark-red for text on paper (WCAG AA >= 4.5:1);
+# the border/decoration token stays MARK_RED.
+static func mark_red_text() -> Color:
+	return MARK_RED.darkened(0.22)
+
 const FONT_UI_NAMES := ["LXGW WenKai", "Kaiti SC", "STKaiti", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Songti SC", "Arial Unicode MS"]
 const FONT_MONO_NAMES := ["IBM Plex Mono", "SF Mono", "Menlo", "Monaco"]
 
@@ -89,10 +94,10 @@ static func make_theme() -> Theme:
 	th.set_stylebox("hover", "AccentButton", flat(Color("#FBEDE8"), MARK_RED, 2, 6))
 	th.set_stylebox("pressed", "AccentButton", flat(Color("#F4D9D2"), MARK_RED, 2, 6))
 	th.set_stylebox("focus", "AccentButton", flat(Color(0, 0, 0, 0), GOLD, 2, 6))
-	th.set_color("font_color", "AccentButton", MARK_RED)
-	th.set_color("font_hover_color", "AccentButton", MARK_RED)
-	th.set_color("font_pressed_color", "AccentButton", MARK_RED)
-	th.set_color("font_focus_color", "AccentButton", MARK_RED)
+	th.set_color("font_color", "AccentButton", mark_red_text())
+	th.set_color("font_hover_color", "AccentButton", mark_red_text())
+	th.set_color("font_pressed_color", "AccentButton", mark_red_text())
+	th.set_color("font_focus_color", "AccentButton", mark_red_text())
 	th.set_color("font_disabled_color", "AccentButton", Color("#C9A9A0"))
 	# Compact filter buttons used for plane/paper/weight/grade selection.
 	th.set_type_variation("ChipButton", "Button")

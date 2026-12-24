@@ -21,6 +21,9 @@ var _cam: Camera3D
 var _plane: MeshInstance3D
 var _trail: MeshInstance3D
 var _trail_mesh: ImmediateMesh
+var _preview: MeshInstance3D
+var _preview_mesh: ImmediateMesh
+var _preview_count := 0
 var _marker: MeshInstance3D
 var _sun: DirectionalLight3D
 
@@ -180,6 +183,18 @@ func _build_world() -> void:
 	trail_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	_trail.material_override = trail_mat
 	_world.add_child(_trail)
+
+	# Launch-pad preview trajectory (real Go preview samples, non-committing).
+	_preview_mesh = ImmediateMesh.new()
+	_preview = MeshInstance3D.new()
+	_preview.name = "PreviewPath"
+	_preview.mesh = _preview_mesh
+	var prev_mat := StandardMaterial3D.new()
+	prev_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	prev_mat.albedo_color = Color(Tokens.GOLD, 0.9)
+	prev_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_preview.material_override = prev_mat
+	_world.add_child(_preview)
 
 	# Record/target marker near the current flight direction (hidden until flight).
 	_marker = MeshInstance3D.new()
@@ -431,6 +446,26 @@ func _gui_input(event: InputEvent) -> void:
 		_orbit_yaw = clampf(_orbit_yaw + d.x * 0.006, -1.8, 1.8)
 		_orbit_pitch = clampf(_orbit_pitch + d.y * 0.004, -0.15, 0.9)
 		showcase()
+
+# --- launch preview (non-committing Go samples) ---------------------------
+func set_preview_path(points: Array) -> void:
+	_preview_count = points.size()
+	_preview_mesh.clear_surfaces()
+	if points.size() < 2:
+		return
+	_preview_mesh.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
+	for p in points:
+		if typeof(p) == TYPE_ARRAY and p.size() >= 3:
+			_preview_mesh.surface_add_vertex(Vector3(float(p[0]), float(p[1]), float(p[2])))
+	_preview_mesh.surface_end()
+
+func clear_preview() -> void:
+	_preview_count = 0
+	if _preview_mesh != null:
+		_preview_mesh.clear_surfaces()
+
+func preview_point_count() -> int:
+	return _preview_count
 
 # --- test/introspection helpers -------------------------------------------
 func plane_world_position() -> Vector3:

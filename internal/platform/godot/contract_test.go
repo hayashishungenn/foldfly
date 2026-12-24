@@ -489,7 +489,132 @@ func TestFlyGSMContractMatchesGameplayWeights(t *testing.T) {
 	if res.GeometryDigest == "" || res.GeometryDigest != StateDigest(resolved.State) {
 		t.Fatalf("geometry digest mismatch: %q vs %q", res.GeometryDigest, StateDigest(resolved.State))
 	}
-	if info := BuildInfo(); info.ContractSchema != 3 || info.BridgeVersion != BridgeVersion {
+	if info := BuildInfo(); info.ContractSchema != ContractSchema || info.BridgeVersion != BridgeVersion {
 		t.Fatalf("bridge info schema wrong: %+v", info)
+	}
+}
+
+func TestFoldAnimFramesUseGoGeometry(t *testing.T) {
+	frames, err := FoldAnimFrames(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(0), SubOp: intPtr(0)}, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 9 {
+		t.Fatalf("expected 9 frame sets, got %d", len(frames))
+	}
+	if frames[0].Progress != 0 || frames[8].Progress != 1 {
+		t.Fatalf("progress endpoints wrong: %v..%v", frames[0].Progress, frames[8].Progress)
+	}
+	polyCount := 0
+	for i, fs := range frames {
+		if len(fs.Frames) == 0 {
+			t.Fatalf("frame %d has no polygons", i)
+		}
+		for _, poly := range fs.Frames {
+			if len(poly.Points) < 3 {
+				t.Fatalf("frame %d polygon has %d points", i, len(poly.Points))
+			}
+			for _, p := range poly.Points {
+				if math.IsNaN(p[0]) || math.IsNaN(p[1]) || math.IsInf(p[0], 0) || math.IsInf(p[1], 0) {
+					t.Fatalf("frame %d non-finite point", i)
+				}
+			}
+			polyCount++
+		}
+	}
+	if polyCount < 9 {
+		t.Fatalf("too few animated polygons: %d", polyCount)
+	}
+	// Distinct progress should actually move the paper geometry (nonzero rotation).
+	b0, _ := json.Marshal(frames[0].Frames)
+	b4, _ := json.Marshal(frames[4].Frames)
+	if string(b0) == string(b4) {
+		t.Fatal("mid-animation frame equals initial frame")
+	}
+	// Unfold and multi-op steps resolve their own frames.
+	if _, err := FoldAnimFrames(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(1), SubOp: intPtr(0)}, 4); err != nil {
+		t.Fatalf("unfold frames: %v", err)
+	}
+	if _, err := FoldAnimFrames(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(2), SubOp: intPtr(1)}, 4); err != nil {
+		t.Fatalf("multi-op frames: %v", err)
+	}
+	if _, err := FoldAnimFrames(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(6), SubOp: intPtr(0)}, 4); err == nil {
+		t.Fatal("completed program must not animate")
+	}
+	if _, err := FoldAnimFrames(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(2), SubOp: intPtr(5)}, 4); err == nil {
+		t.Fatal("out-of-range subOp must be rejected")
+	}
+}
+
+func TestResolveFoldSubOpCursorMatchesStateAtCursor(t *testing.T) {
+	// Cursor {2,1}: step 2 completed partially (first of two ops).
+	resolved, err := ResolveFold(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(2), SubOp: intPtr(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, _ := fold.LoadPlaneSteps("dart")
+	want, err := fold.StateAtCursor(fold.Sheet{Width: 0.21, Height: 0.297}, steps, fold.Cursor{Step: 2, SubOp: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if StateDigest(resolved.State) != StateDigest(want) {
+		t.Fatal("subOp cursor state differs from fold.StateAtCursor")
+	}
+	// Partial step differs from boundary {3,0} and {2,0}.
+	at2, _ := ResolveFold(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(2), SubOp: intPtr(0)})
+	at3, _ := ResolveFold(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(3), SubOp: intPtr(0)})
+	if StateDigest(resolved.State) == StateDigest(at2.State) || StateDigest(resolved.State) == StateDigest(at3.State) {
+		t.Fatal("partial subOp state unexpectedly equals step boundary")
+	}
+	// Completed cursor must use subOp 0 only.
+	if _, err := ResolveFold(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(6), SubOp: intPtr(1)}); err == nil {
+		t.Fatal("completed cursor with subOp>0 accepted")
+	}
+	if _, err := ResolveFold(FoldRequest{PlaneID: "dart", PaperID: "a4", UpToStep: intPtr(2), SubOp: intPtr(2)}); err == nil {
+		t.Fatal("subOp out of range accepted")
+	}
+}
+
+func TestPreviewIsPureAndMatchesFlight(t *testing.T) {
+	req := FlyRequest{PlaneID: "dart", PaperID: "a4", GSM: 80, Grade: "copy", Angle: 20, Speed: 15}
+	prev, err := Preview(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !prev.OK || prev.SampleCount != 76 || len(prev.Path) != 76 {
+		t.Fatalf("preview shape wrong: n=%d path=%d", prev.SampleCount, len(prev.Path))
+	}
+	res, samples, err := RunFly(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prev.Distance != res.Distance || prev.Duration != res.Duration || prev.Height != res.Height ||
+		prev.RequestDigest != res.RequestDigest || prev.GeometryDigest != res.GeometryDigest {
+		t.Fatalf("preview differs from authoritative flight: %+v vs %+v", prev, res)
+	}
+	for i, sm := range samples {
+		if prev.Path[i][0] != sm.Pos.X || prev.Path[i][1] != sm.Pos.Y || prev.Path[i][2] != sm.Pos.Z {
+			t.Fatalf("preview path sample %d differs from kernel sample", i)
+		}
+	}
+	if prev.Path[0] != [3]float64{0, 1.5, 0} {
+		t.Fatalf("preview launch point wrong: %v", prev.Path[0])
+	}
+	// Trim changes preview through the same kernel policy.
+	trimReq := req
+	trimReq.Trim.DihedralLeft = 10
+	trimReq.Trim.DihedralRight = 10
+	pt, err := Preview(trimReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pt.RequestDigest == prev.RequestDigest || pt.Distance == prev.Distance {
+		t.Fatal("trim did not change preview")
+	}
+	// Invalid requests rejected.
+	bad := req
+	bad.Speed = 99
+	if _, err := Preview(bad); err == nil {
+		t.Fatal("invalid preview accepted")
 	}
 }

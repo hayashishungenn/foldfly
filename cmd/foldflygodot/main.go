@@ -40,13 +40,16 @@ import "C"
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"unsafe"
 
 	"foldfly/internal/desktop"
 	"foldfly/internal/game"
+	"foldfly/internal/game/throwcontrol"
 	"foldfly/internal/i18n"
+	"foldfly/internal/platform/desktopstore"
 	"foldfly/internal/platform/godot"
 	"foldfly/internal/strictjson"
 	"github.com/godot-go/godot-go/pkg/builtin"
@@ -89,9 +92,12 @@ type FoldFlyBridge struct {
 
 	resets int64
 
-	// desktop session controller (schema 3 native UI flow)
-	session         *desktop.Session
-	sessionFlightID string
+	// desktop session controller + OS-locked save store (schema 4)
+	session              *desktop.Session
+	sessionFlightID      string
+	sessionFlightMeshReq *desktop.MeshRequest
+	store                *desktopstore.Store
+	lastSaveWarning      string
 }
 
 // GetClassName/GetParentClassName are declared on the outer type: the
@@ -169,6 +175,8 @@ func (b *FoldFlyBridge) clearSamplesLocked() {
 	b.flightEpoch++
 	b.fly = godot.FlyResult{}
 	b.launch = godot.LaunchSnapshot{}
+	b.sessionFlightID = ""
+	b.sessionFlightMeshReq = nil
 }
 
 // invalidateAllLocked drops every cached result (used on failed mutating
@@ -310,6 +318,8 @@ func (b *FoldFlyBridge) FoldMesh(requestJSON string) string {
 	})
 }
 
+func finiteFloat(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
 func trimSpace(s string) string {
 	start, end := 0, len(s)
 	for start < end && (s[start] == ' ' || s[start] == '\n' || s[start] == '\r' || s[start] == '\t') {
@@ -328,6 +338,13 @@ func cloneBytes(in []byte) []byte {
 	out := make([]byte, len(in))
 	copy(out, in)
 	return out
+}
+
+func (b *FoldFlyBridge) matchingMeshTokenLocked() string {
+	if b.meshSet && b.flightGeometryDigest != "" && b.meshStateDigest == b.flightGeometryDigest {
+		return b.meshToken
+	}
+	return ""
 }
 
 func (b *FoldFlyBridge) meshBufferLocked(token string, pick func() []byte) []byte {
@@ -443,7 +460,7 @@ func (b *FoldFlyBridge) SamplesMeta() string {
 			Fields: godot.SampleFieldSpec, BridgeVersion: godot.BridgeVersion,
 			RequestDigest: b.fly.RequestDigest, GeometryDigest: b.flightGeometryDigest,
 			Revision: b.samplesToken, SampleCount: len(b.samples),
-			MeshRevision: b.meshToken,
+			MeshRevision: b.matchingMeshTokenLocked(),
 		})
 	})
 }
@@ -499,30 +516,136 @@ func (b *FoldFlyBridge) Cancel() string {
 	}{OK: true, Canceled: true, Synchronous: true, InFlight: false, SamplesInvalidated: true, MeshKept: b.meshSet})
 }
 
-// --- desktop session controller (native playable flow) --------------------
+// --- desktop session controller + OS-locked store (schema 4) --------------
 
 type sessionEnvelope struct {
 	OK              bool              `json:"ok"`
 	State           desktop.StateView `json:"state"`
 	SaveDirty       bool              `json:"saveDirty"`
+	Saved           bool              `json:"saved"`
+	SaveWarning     string            `json:"saveWarning,omitempty"`
 	FlightID        string            `json:"flightId"`
 	SamplesRevision string            `json:"samplesRevision"`
 	SampleCount     int               `json:"sampleCount"`
 	GeometryDigest  string            `json:"samplesGeometryDigest,omitempty"`
-	Invalidated     bool              `json:"invalidated,omitempty"`
+	ReadOnly        bool              `json:"readOnly"`
+	LockError       string            `json:"lockError,omitempty"`
+	StoreBackend    string            `json:"storeBackend,omitempty"`
+}
+
+// StoreOpen opens the native save directory with an OS-level exclusive lock
+// (flock / LockFileEx) and a one-generation backup. Lock contention never
+// blocks: the result is read-only with a clear lock_error. Legacy lock paths
+// and symlinks are refused conservatively and never modified.
+func (b *FoldFlyBridge) StoreOpen(dir string) string {
+	return guard(func() string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.store != nil {
+			b.store.Close()
+			b.store = nil
+		}
+		st := desktopstore.Open(dir)
+		b.store = st
+		b.lastSaveWarning = ""
+		return jsonString(st.Load())
+	})
+}
+
+// StoreClose releases the OS lock and drops the bridge's store handle. Safe to
+// call repeatedly. The lock file itself is never deleted.
+func (b *FoldFlyBridge) StoreClose() string {
+	return guard(func() string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.store != nil {
+			b.store.Close()
+			b.store = nil
+		}
+		return jsonString(struct {
+			OK bool `json:"ok"`
+		}{OK: true})
+	})
+}
+
+// StoreStatus reports lock/read-only state of the open store.
+func (b *FoldFlyBridge) StoreStatus() string {
+	return guard(func() string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.store == nil {
+			return jsonString(struct {
+				OK       bool   `json:"ok"`
+				Open     bool   `json:"open"`
+				Locked   bool   `json:"locked"`
+				ReadOnly bool   `json:"read_only"`
+				LockErr  string `json:"lock_error,omitempty"`
+				Backend  string `json:"backend,omitempty"`
+			}{OK: true, Open: false, Locked: false, ReadOnly: true, LockErr: "存档存储尚未打开"})
+		}
+		return jsonString(struct {
+			OK       bool   `json:"ok"`
+			Open     bool   `json:"open"`
+			Locked   bool   `json:"locked"`
+			ReadOnly bool   `json:"read_only"`
+			LockErr  string `json:"lock_error,omitempty"`
+			Backend  string `json:"backend,omitempty"`
+		}{OK: true, Open: true, Locked: b.store.Locked(), ReadOnly: b.store.ReadOnly(), LockErr: b.store.LockError(), Backend: b.store.Backend()})
+	})
+}
+
+// StoreSave commits entries directly under the held OS lock (strict JSON
+// object of string→string, bounded size). Session actions persist through the
+// same store inside their transaction; this direct entry is used by storage
+// adapter tests and tooling.
+func (b *FoldFlyBridge) StoreSave(entriesJSON string) string {
+	return guard(func() string {
+		entries := map[string]string{}
+		if err := strictjson.DecodeWithLimits(trimSpace(entriesJSON), &entries, desktopstore.MaxSaveBytes, 32); err != nil {
+			return jsonString(desktopstore.SaveResult{OK: false, Error: "存档 entries JSON 无效: " + err.Error()})
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.store == nil {
+			return jsonString(desktopstore.SaveResult{OK: false, Error: "存档存储尚未打开"})
+		}
+		return jsonString(b.store.Save(entries))
+	})
+}
+
+// persistEntries is invoked by the desktop session transaction for dirty
+// actions (bridge mutex already held).
+func (b *FoldFlyBridge) persistEntries(entries map[string]string) error {
+	if b.store == nil {
+		return fmt.Errorf("存档存储尚未打开")
+	}
+	res := b.store.Save(entries)
+	if !res.OK {
+		msg := res.Error
+		if msg == "" {
+			msg = "存档保存失败"
+		}
+		if res.ReadOnly {
+			return fmt.Errorf("只读模式：%s", msg)
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	b.lastSaveWarning = res.Warning
+	return nil
 }
 
 // SessionNew creates the native desktop session over a persisted key/value
-// snapshot (JSON object of string→string; empty means fresh storage). Any
-// previous bridge cache and session are dropped.
+// snapshot (JSON object of string→string; empty means fresh storage). Invalid
+// input invalidates all caches and drops the session (no stale buffers).
 func (b *FoldFlyBridge) SessionNew(storageJSON string) string {
 	return guard(func() string {
 		entries := map[string]string{}
 		if trimmed := trimSpace(storageJSON); trimmed != "" && trimmed != "{}" {
-			if len(trimmed) > 8<<20 {
-				return jsonInvalidated(fmt.Errorf("存档快照过大（%d 字节）", len(trimmed)))
-			}
-			if err := strictjson.Decode(trimmed, &entries); err != nil {
+			if err := strictjson.DecodeWithLimits(trimmed, &entries, 8<<20, 32); err != nil {
+				b.mu.Lock()
+				b.invalidateAllLocked()
+				b.session = nil
+				b.mu.Unlock()
 				return jsonInvalidated(fmt.Errorf("存档快照 JSON 无效: %w", err))
 			}
 		}
@@ -530,22 +653,67 @@ func (b *FoldFlyBridge) SessionNew(storageJSON string) string {
 		defer b.mu.Unlock()
 		b.invalidateAllLocked()
 		b.session = desktop.NewSession(game.NewMemStorageFrom(entries))
-		b.sessionFlightID = ""
+		b.lastSaveWarning = ""
 		return jsonString(sessionEnvelope{OK: true, State: b.session.View()})
 	})
 }
 
-// SessionAction applies one strict JSON scene action to the desktop session,
-// updates the bridge's sample/mesh caches to the new active flight identity
-// and returns the new state. A failed action invalidates cached buffers so a
-// stale trajectory/mesh can never be shown as the result of a failed step.
+// setFlightSamplesLocked stores a newly active/re-emitted flight outcome and
+// binds its sample token, metadata and mesh request identity.
+func (b *FoldFlyBridge) setFlightSamplesLocked(f *desktop.FlightOutcome, state desktop.StateView) {
+	if f == nil {
+		return
+	}
+	fv := f.View
+	samples := godot.SamplesFrom(f.Samples)
+	// A mesh from a different folded geometry must not survive next to this
+	// flight; the same geometry keeps its mesh token until flight_mesh runs.
+	if b.meshSet && b.meshStateDigest != f.GeometryDigest {
+		b.clearMeshLocked()
+	}
+	b.clearSamplesLocked()
+	b.flightEpoch++
+	b.samples = samples
+	b.sampleCount = len(samples)
+	b.flightGeometryDigest = f.GeometryDigest
+	b.samplesToken = fmt.Sprintf("%s#s%d", f.ID, b.flightEpoch)
+	b.sessionFlightID = f.ID
+	reqCopy := desktop.MeshRequest{PlaneID: f.MeshReq.PlaneID, PaperID: f.MeshReq.PaperID}
+	if len(f.MeshReq.Adjustments) > 0 {
+		reqCopy.Adjustments = make(map[string]desktop.CreaseAdjustment, len(f.MeshReq.Adjustments))
+		for k, v := range f.MeshReq.Adjustments {
+			reqCopy.Adjustments[k] = v
+		}
+	}
+	b.sessionFlightMeshReq = &reqCopy
+	b.launch = godot.LaunchSnapshot{
+		AngleDeg: fv.Angle, SpeedMps: fv.Speed, WindMps: fv.Wind, CrossMps: fv.Crosswind,
+		ModelID: "legacy-empirical-v7", Digest: f.RequestDigest,
+	}
+	b.fly = godot.FlyResult{
+		OK: true, BridgeVersion: godot.BridgeVersion, Model: "legacy-empirical-v7",
+		FlightModelVer: 7, FoldEngineVersion: 6,
+		PlaneID: fv.PlaneID, PlaneName: fv.PlaneName, PaperID: fv.PaperID,
+		GSM: fv.GSM, Grade: fv.Grade, Step: state.Step, TotalSteps: state.TotalSteps,
+		Distance: fv.Distance, Duration: fv.Duration, Height: fv.Height, Drift: fv.Drift, Landed: fv.Landed,
+		SampleCount: len(samples), SampleRowWidth: godot.SampleRowWidth,
+		RequestDigest: f.RequestDigest, GeometryDigest: f.GeometryDigest,
+		Aero: fv.Aero,
+	}
+}
+
+// SessionAction applies one strict JSON scene action inside the session
+// transaction. Dirty actions persist through the OS-locked store BEFORE the
+// new state is exposed; a persistence failure rolls back the entire session
+// and invalidates bridge caches, so the UI state and disk never diverge. After
+// a failed action the active flight can be re-emitted only from authoritative
+// session state (real samples), never from stale scene bytes.
 func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
 	return guard(func() string {
 		var act desktop.Action
 		if err := strictjson.Decode(actionJSON, &act); err != nil {
 			b.mu.Lock()
 			b.invalidateAllLocked()
-			b.sessionFlightID = ""
 			b.mu.Unlock()
 			return jsonInvalidated(fmt.Errorf("界面动作 JSON 无效: %w", err))
 		}
@@ -554,63 +722,170 @@ func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
 		if b.session == nil {
 			return jsonInvalidated(fmt.Errorf("尚未创建桌面会话"))
 		}
+		b.lastSaveWarning = ""
+		b.session.SetPersist(b.persistEntries)
 		out, err := b.session.Act(act)
 		if err != nil {
 			b.invalidateAllLocked()
-			b.sessionFlightID = ""
 			return jsonInvalidated(err)
 		}
 		if out.Flight != nil {
-			fv := out.Flight.View
-			samples := godot.SamplesFrom(out.Flight.Samples)
-			// A mesh from a different folded geometry must not survive next to
-			// this flight; the same geometry keeps its mesh token.
-			if b.meshSet && b.meshStateDigest != out.Flight.GeometryDigest {
-				b.clearMeshLocked()
-			}
-			b.clearSamplesLocked()
-			b.flightEpoch++
-			b.samples = samples
-			b.sampleCount = len(samples)
-			b.flightGeometryDigest = out.Flight.GeometryDigest
-			b.samplesToken = fmt.Sprintf("%s#s%d", out.Flight.ID, b.flightEpoch)
-			b.sessionFlightID = out.Flight.ID
-			b.launch = godot.LaunchSnapshot{
-				AngleDeg: fv.Angle, SpeedMps: fv.Speed, WindMps: fv.Wind, CrossMps: fv.Crosswind,
-				ModelID: "legacy-empirical-v7", Digest: out.Flight.RequestDigest,
-			}
-			b.fly = godot.FlyResult{
-				OK: true, BridgeVersion: godot.BridgeVersion, Model: "legacy-empirical-v7",
-				FlightModelVer: 7, FoldEngineVersion: 6,
-				PlaneID: fv.PlaneID, PlaneName: fv.PlaneName, PaperID: fv.PaperID,
-				GSM: fv.GSM, Grade: fv.Grade, Step: out.State.Step, TotalSteps: out.State.TotalSteps,
-				Distance: fv.Distance, Duration: fv.Duration, Height: fv.Height, Drift: fv.Drift, Landed: fv.Landed,
-				SampleCount: len(samples), SampleRowWidth: godot.SampleRowWidth,
-				RequestDigest: out.Flight.RequestDigest, GeometryDigest: out.Flight.GeometryDigest,
-				Aero: fv.Aero,
-			}
+			b.setFlightSamplesLocked(out.Flight, out.State)
 		} else if out.ActiveFlightID == "" {
 			if b.sessionFlightID != "" || b.samplesToken != "" {
 				b.clearSamplesLocked()
 			}
-			b.sessionFlightID = ""
-		} else if out.ActiveFlightID != b.sessionFlightID {
-			// Identity mismatch (should not happen): never expose mismatched bytes.
-			b.clearSamplesLocked()
-			b.sessionFlightID = ""
+		} else if out.ActiveFlightID != b.sessionFlightID || b.samplesToken == "" || len(b.samples) == 0 {
+			// Re-emit authoritative samples from the session (e.g. replay_last
+			// or settle after an earlier failed action cleared bridge caches).
+			if active := b.session.ActiveFlightOutcome(); active != nil {
+				b.setFlightSamplesLocked(active, out.State)
+			} else {
+				b.clearSamplesLocked()
+				return jsonInvalidated(fmt.Errorf("当前飞行无法从会话恢复真实样本"))
+			}
 		}
 		env := sessionEnvelope{
-			OK: true, State: out.State, SaveDirty: out.Dirty,
-			FlightID: out.ActiveFlightID, SamplesRevision: b.samplesToken,
+			OK: true, State: out.State, SaveDirty: out.Dirty, Saved: out.Dirty && b.store != nil,
+			SaveWarning: b.lastSaveWarning,
+			FlightID:    out.ActiveFlightID, SamplesRevision: b.samplesToken,
 			SampleCount: len(b.samples), GeometryDigest: b.flightGeometryDigest,
+		}
+		if b.store != nil {
+			env.ReadOnly = b.store.ReadOnly()
+			env.LockError = b.store.LockError()
+			env.StoreBackend = b.store.Backend()
+		} else {
+			env.ReadOnly = true
+			env.LockError = "存档存储尚未打开"
 		}
 		return jsonString(env)
 	})
 }
 
+// FoldAnimFrames returns the real Go fold-animation frames for the current
+// cursor (the operation about to be performed) at N+1 progress samples.
+func (b *FoldFlyBridge) FoldAnimFrames(requestJSON string) string {
+	return guard(func() string {
+		req, err := godot.DecodeFoldRequest(requestJSON)
+		if err != nil {
+			return jsonError(err)
+		}
+		frames, err := godot.FoldAnimFrames(req, 24)
+		if err != nil {
+			return jsonError(err)
+		}
+		return jsonString(struct {
+			OK     bool                 `json:"ok"`
+			Frames []godot.AnimFrameSet `json:"frames"`
+		}{OK: true, Frames: frames})
+	})
+}
+
+// Preview runs the authoritative launch prediction without committing a
+// flight, token, history entry or save.
+func (b *FoldFlyBridge) Preview(requestJSON string) string {
+	return guard(func() string {
+		req, err := godot.DecodeFlyRequest(requestJSON)
+		if err != nil {
+			return jsonError(err)
+		}
+		res, err := godot.Preview(req)
+		if err != nil {
+			return jsonError(err)
+		}
+		return jsonString(res)
+	})
+}
+
+// ThrowControl maps a slingshot pull to launch parameters using the shared
+// internal/game/throwcontrol rules (anchor/pointer in any consistent pixel
+// coordinate space; only the pull vector matters).
+func (b *FoldFlyBridge) ThrowControl(anchorX, anchorY, pointerX, pointerY float64) string {
+	return guard(func() string {
+		if !finiteFloat(anchorX) || !finiteFloat(anchorY) || !finiteFloat(pointerX) || !finiteFloat(pointerY) {
+			return jsonError(fmt.Errorf("拖拽坐标必须为有限数"))
+		}
+		r := throwcontrol.MapDragToThrow(throwcontrol.Point{X: anchorX, Y: anchorY}, throwcontrol.Point{X: pointerX, Y: pointerY})
+		return jsonString(struct {
+			OK          bool    `json:"ok"`
+			Angle       float64 `json:"angle"`
+			Speed       float64 `json:"speed"`
+			ChargeRatio float64 `json:"chargeRatio"`
+			Ready       bool    `json:"ready"`
+			DragDist    float64 `json:"dragDist"`
+			PullX       float64 `json:"pullX"`
+			PullY       float64 `json:"pullY"`
+		}{
+			OK: true, Angle: r.Angle, Speed: r.Speed, ChargeRatio: r.ChargeRatio,
+			Ready: r.Ready, DragDist: r.DragDist, PullX: r.PullVector.X, PullY: r.PullVector.Y,
+		})
+	})
+}
+
+// FlightMesh builds the exact folded mesh for the active flight token without
+// touching its samples. It refuses stale revisions and geometry-digest
+// mismatches (clearing any cached mesh) so a replayed flight can never show a
+// mesh from another plane/paper/adjustment set.
+func (b *FoldFlyBridge) FlightMesh(revision string) string {
+	return guard(func() string {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.session == nil || b.samplesToken == "" || revision == "" || revision != b.samplesToken {
+			return jsonError(fmt.Errorf("飞行样本令牌无效或已过期，拒绝构建历史网格"))
+		}
+		if b.sessionFlightMeshReq == nil || b.flightGeometryDigest == "" {
+			return jsonError(fmt.Errorf("当前飞行缺少冻结几何请求"))
+		}
+		req := godot.FoldRequest{PlaneID: b.sessionFlightMeshReq.PlaneID, PaperID: b.sessionFlightMeshReq.PaperID}
+		if len(b.sessionFlightMeshReq.Adjustments) > 0 {
+			req.Adjustments = make(map[string]godot.OffsetInput, len(b.sessionFlightMeshReq.Adjustments))
+			for k, o := range b.sessionFlightMeshReq.Adjustments {
+				req.Adjustments[k] = godot.OffsetInput{AX: o.AX, AY: o.AY, BX: o.BX, BY: o.BY}
+			}
+		}
+		resolved, mesh, meta, err := godot.FoldMeshFor(req)
+		if err != nil {
+			b.clearMeshLocked()
+			return jsonError(err)
+		}
+		if meta.StateDigest != b.flightGeometryDigest {
+			b.clearMeshLocked()
+			return jsonError(fmt.Errorf("飞行网格几何摘要不匹配（记录 %s，重算 %s），已拒绝显示", b.flightGeometryDigest, meta.StateDigest))
+		}
+		verts, normals, indices, faceIDs, err := godot.EncodeRenderMesh(mesh)
+		if err != nil {
+			b.clearMeshLocked()
+			return jsonError(err)
+		}
+		b.clearMeshLocked()
+		b.meshEpoch++
+		b.meshVertsBuf = verts
+		b.meshNormalsBuf = normals
+		b.meshIndicesBuf = indices
+		b.meshFaceIDsBuf = faceIDs
+		b.meshSet = true
+		b.meshRev = mesh.Rev
+		b.meshFaces = mesh.FaceCount
+		b.meshVerts = len(mesh.Vertices)
+		b.meshStateDigest = meta.StateDigest
+		b.meshToken = fmt.Sprintf("%s#m%d", mesh.Rev, b.meshEpoch)
+		meta.Token = b.meshToken
+		b.foldMesh = meta
+		b.foldState = godot.FoldStateResult{
+			OK: true, PlaneID: resolved.PlaneID, PlaneName: resolved.PlaneName, PaperID: resolved.PaperID,
+			Step: resolved.Step, TotalSteps: resolved.TotalSteps, HasMesh: true,
+			Layers: resolved.State.Layers, Groups: resolved.State.LayerGroups,
+			StateStep: resolved.State.Step, Digest: meta.StateDigest,
+		}
+		out := meta
+		out.LayersPolygon = nil
+		return jsonString(out)
+	})
+}
+
 // SessionStorage returns the session's current storage key/value snapshot as
-// JSON so the platform adapter can persist it atomically (only call when an
-// action reported saveDirty=true).
+// JSON (diagnostics; persistence now happens inside SessionAction).
 func (b *FoldFlyBridge) SessionStorage() string {
 	return guard(func() string {
 		b.mu.Lock()
@@ -775,6 +1050,16 @@ func registerBridgeTypes() {
 		core.ClassDBBindMethod(t, "SessionNew", "session_new", []string{"storage_json"}, nil)
 		core.ClassDBBindMethod(t, "SessionAction", "session_action", []string{"action_json"}, nil)
 		core.ClassDBBindMethod(t, "SessionStorage", "session_storage", nil, nil)
+		core.ClassDBBindMethod(t, "FlightMesh", "flight_mesh", []string{"revision"}, nil)
+		// OS-locked store (flock / LockFileEx + atomic commit)
+		core.ClassDBBindMethod(t, "StoreOpen", "store_open", []string{"dir"}, nil)
+		core.ClassDBBindMethod(t, "StoreClose", "store_close", nil, nil)
+		core.ClassDBBindMethod(t, "StoreStatus", "store_status", nil, nil)
+		core.ClassDBBindMethod(t, "StoreSave", "store_save", []string{"entries_json"}, nil)
+		// fold animation frames, launch preview and slingshot control
+		core.ClassDBBindMethod(t, "FoldAnimFrames", "fold_anim_frames", []string{"request_json"}, nil)
+		core.ClassDBBindMethod(t, "Preview", "preview", []string{"request_json"}, nil)
+		core.ClassDBBindMethod(t, "ThrowControl", "throw_control", []string{"anchor_x", "anchor_y", "pointer_x", "pointer_y"}, nil)
 		// legacy W1 probe / Windows shell
 		core.ClassDBBindMethod(t, "SetLaunch", "set_launch", []string{"angle_deg", "speed_mps", "wind_mps", "cross_mps", "trim0", "trim1", "trim2", "trim3", "model_id", "digest"}, nil)
 		core.ClassDBBindMethod(t, "GetLaunch", "get_launch", nil, nil)

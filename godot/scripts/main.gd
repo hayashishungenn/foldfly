@@ -7,18 +7,20 @@ extends Node3D
 ##   home (hangar) -> paper & material -> fold steps (2D layers) ->
 ##   complete real mesh -> launch params -> flight playback -> result -> history
 ## Playback interpolates authoritative samples for display only; pausing or
-## frame rate cannot alter scores. Persistence goes through SaveStore (atomic
-## write, backup recovery, cross-process lock) using the Go session's storage
-## snapshot (user:// by default, FOLDFLY_SAVE_DIR for isolated tests).
+## frame rate cannot alter scores. Persistence goes through the Go
+## desktopstore bridge (OS flock/LockFileEx lock, verified atomic commit,
+## backup recovery) inside the session transaction (user:// by default,
+## FOLDFLY_SAVE_DIR for isolated tests).
 
 const Tokens = preload("res://scripts/theme_tokens.gd")
-const SaveStore = preload("res://scripts/save_store.gd")
 const PaperCanvas = preload("res://scripts/paper_canvas.gd")
 const FlightView3D = preload("res://scripts/flight_view_3d.gd")
+const ChargePad = preload("res://scripts/charge_pad.gd")
 
 const BRIDGE_VERSION := "foldfly-bridge/v7"
 const PLAY_SPEEDS := [1.0, 2.0, 4.0]
-const AUTO_STEP_SECONDS := 0.65
+const AUTO_STEP_SECONDS := 0.95
+const FOLD_ANIM_SECONDS := 0.8
 
 # Plane gallery copy (history/story from docs/REFERENCES.md; UI text only).
 const PLANE_NOTES := {
@@ -32,7 +34,6 @@ const PLANE_NOTES := {
 }
 
 var bridge: Object
-var store: RefCounted
 var catalog := {}
 var i18n := {}
 var state := {}
@@ -47,12 +48,17 @@ var _current_screen := ""
 var _error := ""
 var _status_text := ""
 var _status_tone := "info"
+var _state_notice := ""
+var _state_notice_tone := "info"
+var _save_warning := ""
+var _store_notice := ""
+var _store_notice_tone := "info"
+var _store_backend := ""
 
 # geometry sync caches
 var _fold_layers_report := {}
 var _launch_mesh_key := ""
 var _fold_mesh_key := ""
-var _launch_mesh_payload := {}
 
 # playback
 var _play_rows := PackedFloat64Array()
@@ -66,20 +72,24 @@ var _settling := false
 var _updating_slider := false
 var _flight_title := ""
 
-# auto fold
+# auto fold + fold animation + drag
 var _auto_running := false
 var _auto_timer: Timer
+var _fold_anim_frames: Array = []
+var _fold_anim_t := -1.0
+var _fold_dragging := false
+var _reduce_motion := false
 
 # history clear confirmation + lock state
 var _clear_history_armed := false
 var _read_only := false
-var _save_failed := false
 var _lock_warning := ""
 var _save_count := 0
 
 # named node references
 var _notice_label: Label
 var _screen_tag: Label
+var _readonly_badge: Label
 var _home_button: Button
 var _history_button: Button
 var _fold_canvas
@@ -91,6 +101,10 @@ var _fold_desc: Label
 var _fold_progress: Label
 var _fold_prev: Button
 var _fold_next: Button
+var _fold_undo: Button
+var _fold_redo: Button
+var _fold_motion: Button
+var _fold_target_hint: Label
 var _fold_auto: Button
 var _fold_reset: Button
 var _to_launch: Button
@@ -116,6 +130,11 @@ var _back_to_fold: Button
 var _sliders := {}
 var _slider_values := {}
 var _throw_button: Button
+var _charge_pad
+var _preview_label: Label
+var _trim_sliders := {}
+var _trim_values := {}
+var _charge_last := {}
 var _flight_status: Label
 var _flight_time: Label
 var _flight_distance: Label
@@ -153,6 +172,7 @@ func _ready() -> void:
 	print("FoldFly desktop boot, bridge=", ready_ok, " field=outdoor")
 	if not ready_ok:
 		return
+	_reduce_motion = OS.get_environment("FOLDFLY_REDUCE_MOTION") == "1"
 	bridge = ClassDB.instantiate("FoldFlyBridge")
 	bridge.name = "Bridge"
 	add_child(bridge)
@@ -170,8 +190,8 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if _auto_timer != null:
 		_auto_timer.stop()
-	if store != null:
-		store.release_lock()
+	if bridge != null and bridge.has_method("store_close"):
+		bridge.store_close()
 
 func _load_catalog() -> void:
 	catalog = _json(bridge.catalog())
@@ -187,27 +207,32 @@ func _load_catalog() -> void:
 	if i18n_res.get("ok", false):
 		i18n = i18n_res.get("dictionary", {})
 
+func _save_dir() -> String:
+	var env_dir := OS.get_environment("FOLDFLY_SAVE_DIR")
+	if env_dir != "":
+		return env_dir
+	return OS.get_user_data_dir()
+
 func _init_session() -> void:
-	store = SaveStore.new()
-	var lock_ok: bool = store.acquire_lock()
-	_read_only = not lock_ok
-	_lock_warning = "" if lock_ok else str(store.lock_error)
-	var loaded: Dictionary = store.load_entries()
-	var entries: Dictionary = loaded.get("entries", {})
-	var storage_notice := str(loaded.get("notice", ""))
-	var storage_tone := str(loaded.get("notice_tone", "info"))
-	var res := _json(bridge.session_new(JSON.stringify(entries)))
+	var opened := _json(str(bridge.store_open(_save_dir())))
+	_read_only = (not bool(opened.get("locked", false))) or bool(opened.get("read_only", true))
+	_lock_warning = str(opened.get("lock_error", ""))
+	_store_backend = str(opened.get("backend", ""))
+	_store_notice = str(opened.get("notice", ""))
+	_store_notice_tone = str(opened.get("notice_tone", "info"))
+	if not bool(opened.get("ok", false)) and _store_notice == "":
+		_store_notice = "存档读取失败"
+		_store_notice_tone = "warn"
+	var entries: Dictionary = opened.get("entries", {})
+	var res := _json(str(bridge.session_new(JSON.stringify(entries))))
 	if not res.get("ok", false):
 		_error = str(res.get("error", "会话初始化失败"))
-		_set_status(_error, "bad")
+		_render_notice()
 		return
 	state = res.get("state", {})
 	_session_meta = {}
 	_apply_state(false)
-	if storage_notice != "":
-		_set_status(storage_notice, storage_tone)
-	elif _read_only:
-		_set_status(_lock_warning + "；已只读载入存档，不会覆盖对方数据", "warn")
+	_render_notice()
 
 # =========================================================================
 # UI construction
@@ -317,6 +342,10 @@ func _build_topbar() -> Control:
 	_screen_tag = _mk_lbl("ScreenTag", "", 14, Tokens.PENCIL, false, false)
 	_screen_tag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	bar.add_child(_screen_tag)
+	_readonly_badge = _mk_lbl("ReadOnlyBadge", "只读", 13, Tokens.MARK_RED, true, false)
+	_readonly_badge.visible = false
+	_readonly_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	bar.add_child(_readonly_badge)
 	_history_button = _mk_btn("HistoryButton", "飞行记录")
 	_history_button.pressed.connect(_on_top_history)
 	bar.add_child(_history_button)
@@ -365,7 +394,7 @@ func _build_home_panel() -> Control:
 		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		var cv := _vbox("CardBody_" + id, 6)
 		cv.add_child(_mk_lbl("PlaneName_" + id, str(info.get("name", id)), 19, Tokens.INK))
-		cv.add_child(_mk_lbl("PlaneTag_" + id, str(note.get("tag", "")), 13, Tokens.GOLD, false, false))
+		cv.add_child(_mk_lbl("PlaneTag_" + id, str(note.get("tag", "")), 13, Tokens.GOLD.darkened(0.38), false, false))
 		var story := _mk_lbl("PlaneStory_" + id, str(note.get("story", "")), 13, Tokens.PENCIL)
 		story.size_flags_vertical = Control.SIZE_EXPAND_FILL
 		cv.add_child(story)
@@ -506,9 +535,21 @@ func _build_fold_panel() -> Control:
 	_fold_mesh_view.name = "FoldMeshPreview"
 	stack.add_child(_fold_mesh_view)
 	_fold_mesh_view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_fold_canvas.drag_started.connect(_on_fold_drag_started)
+	_fold_canvas.drag_ended.connect(_on_fold_drag_ended)
+	_fold_canvas.drag_cancelled.connect(_on_fold_drag_cancelled)
 	host.add_child(stack)
 	v.add_child(host)
+	_fold_target_hint = _mk_lbl("FoldTargetHint", "", 13, Tokens.GOLD.darkened(0.38), false, false)
+	_fold_target_hint.clip_text = true
+	v.add_child(_fold_target_hint)
 	var controls := _hbox("FoldControls", 10)
+	_fold_undo = _mk_btn("FoldUndoButton", "↶ 撤销")
+	_fold_undo.pressed.connect(_on_fold_undo)
+	controls.add_child(_fold_undo)
+	_fold_redo = _mk_btn("FoldRedoButton", "↷ 重做")
+	_fold_redo.pressed.connect(_on_fold_redo)
+	controls.add_child(_fold_redo)
 	_fold_prev = _mk_btn("FoldPrevButton", "← 上一步")
 	_fold_prev.pressed.connect(_on_fold_prev)
 	controls.add_child(_fold_prev)
@@ -521,12 +562,15 @@ func _build_fold_panel() -> Control:
 	_fold_reset = _mk_btn("FoldResetButton", "重置", "AccentButton")
 	_fold_reset.pressed.connect(_on_fold_reset)
 	controls.add_child(_fold_reset)
+	_fold_motion = _mk_btn("FoldMotionButton", "动画：开")
+	_fold_motion.pressed.connect(_on_fold_motion)
+	controls.add_child(_fold_motion)
 	controls.add_child(_spacer())
 	_to_launch = _mk_btn("ToLaunchButton", "完成折纸 · 去发射台 →", "PrimaryButton")
 	_to_launch.pressed.connect(_on_to_launch)
 	controls.add_child(_to_launch)
 	v.add_child(controls)
-	v.add_child(_mk_lbl("FoldLegend", "每步画面来自 Go 内核重放的真实 2D 图层；完成全部步骤后展示由这些面片生成的真实 3D 网格。方向键/空格也可操作。", 12, Tokens.PENCIL))
+	v.add_child(_mk_lbl("FoldLegend", "真实拖拽：抓住墨圈纸角/金框目标点拉到金色落点（偏差经 Go 写入真实几何）；也可用按钮/方向键/空格/自动演示。完成全部子操作后展示真实 3D 网格。", 12, Tokens.PENCIL))
 	return v
 
 func _build_launch_panel() -> Control:
@@ -545,15 +589,33 @@ func _build_launch_panel() -> Control:
 	v.add_child(head)
 	var body := _hbox("LaunchBody", 14)
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var left := _vbox("LaunchLeft", 6)
+	left.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	left.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	var stage := _panel("LaunchStage", "SoftCard")
 	stage.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	stage.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_launch_view = FlightView3D.new()
 	_launch_view.name = "LaunchView"
 	stage.add_child(_launch_view)
-	body.add_child(stage)
+	left.add_child(stage)
+	_preview_label = _mk_lbl("PreviewLabel", "", 13, Tokens.PENCIL, true, false)
+	_preview_label.clip_text = true
+	left.add_child(_preview_label)
+	_charge_pad = ChargePad.new()
+	_charge_pad.name = "ChargePad"
+	_charge_pad.drag_updated.connect(_on_charge_updated)
+	_charge_pad.drag_released.connect(_on_charge_released)
+	left.add_child(_charge_pad)
+	body.add_child(left)
+	var side_scroll := ScrollContainer.new()
+	side_scroll.name = "LaunchSideScroll"
+	side_scroll.custom_minimum_size = Vector2(356, 0)
+	side_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	side_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	var side := _vbox("LaunchSide", 6)
-	side.custom_minimum_size = Vector2(320, 0)
+	side.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	side_scroll.add_child(side)
 	side.add_child(_mk_lbl("ThrowParamsTitle", "投掷参数", 18, Tokens.INK))
 	var specs := [
 		{"id": "Angle", "label": "投掷角度", "min": 0.0, "max": 75.0, "step": 1.0, "unit": "°"},
@@ -564,7 +626,7 @@ func _build_launch_panel() -> Control:
 	for spec in specs:
 		var row := _hbox("Row_" + str(spec["id"]), 8)
 		var lab := _mk_lbl("Label_" + str(spec["id"]), str(spec["label"]), 15, Tokens.INK, false, false)
-		lab.custom_minimum_size = Vector2(150, 0)
+		lab.custom_minimum_size = Vector2(116, 0)
 		row.add_child(lab)
 		var slider := HSlider.new()
 		slider.name = str(spec["id"]) + "Slider"
@@ -576,20 +638,48 @@ func _build_launch_panel() -> Control:
 		slider.value_changed.connect(_on_slider_changed.bind(str(spec["id"])))
 		row.add_child(slider)
 		var val := _mk_lbl("Value_" + str(spec["id"]), "", 15, Tokens.INK, true, false)
-		val.custom_minimum_size = Vector2(78, 0)
+		val.custom_minimum_size = Vector2(72, 0)
 		val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 		row.add_child(val)
 		_sliders[str(spec["id"])] = slider
 		_slider_values[str(spec["id"])] = {"label": val, "unit": str(spec["unit"])}
 		side.add_child(row)
 	side.add_child(_mk_lbl("ThrowRangeHint", "边界：角度 0–75° · 力度 6–28 m/s · 风与侧风 ±4 m/s。越界值由内核拒绝。", 12, Tokens.PENCIL))
-	side.add_child(_spacer())
+	side.add_child(_mk_lbl("TrimTitle", "机翼调校（trim，经 paper.ValidateTrim）", 16, Tokens.INK))
+	var trim_specs := [
+		{"id": "DihedralLeft", "label": "左上反角", "min": -20.0, "max": 20.0, "step": 0.5},
+		{"id": "DihedralRight", "label": "右上反角", "min": -20.0, "max": 20.0, "step": 0.5},
+		{"id": "Winglet", "label": "翼尖小翼角", "min": -90.0, "max": 90.0, "step": 5.0},
+		{"id": "TrailingEdge", "label": "后缘角度", "min": -10.0, "max": 10.0, "step": 0.5},
+	]
+	for spec in trim_specs:
+		var sid: String = str(spec["id"])
+		var row := _hbox("TrimRow_" + sid, 8)
+		var lab := _mk_lbl("TrimLabel_" + sid, str(spec["label"]), 15, Tokens.INK, false, false)
+		lab.custom_minimum_size = Vector2(116, 0)
+		row.add_child(lab)
+		var slider := HSlider.new()
+		slider.name = "Trim" + sid + "Slider"
+		slider.min_value = float(spec["min"])
+		slider.max_value = float(spec["max"])
+		slider.step = float(spec["step"])
+		slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		slider.custom_minimum_size = Vector2(100, 44)
+		slider.value_changed.connect(_on_trim_changed.bind(sid))
+		row.add_child(slider)
+		var val := _mk_lbl("TrimValue_" + sid, "", 15, Tokens.INK, true, false)
+		val.custom_minimum_size = Vector2(72, 0)
+		val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+		row.add_child(val)
+		_trim_sliders[sid] = slider
+		_trim_values[sid] = val
+		side.add_child(row)
 	_throw_button = _mk_btn("ThrowButton", "投掷纸飞机 →", "PrimaryButton")
 	_throw_button.custom_minimum_size = Vector2(0, 52)
 	_throw_button.pressed.connect(_on_throw)
 	side.add_child(_throw_button)
-	side.add_child(_mk_lbl("ThrowNote", "投掷结果、样本与摘要完全由 Go 内核计算；画面只回放固定样本。", 12, Tokens.PENCIL))
-	body.add_child(side)
+	side.add_child(_mk_lbl("ThrowNote", "预演仅为 Go 样本展示，不写历史；投掷结果、样本与摘要完全由 Go 内核计算，机翼调校进入真实气动提取。", 12, Tokens.PENCIL))
+	body.add_child(side_scroll)
 	v.add_child(body)
 	return v
 
@@ -749,12 +839,15 @@ func _act(action: Dictionary, from_playback: bool = false) -> Dictionary:
 	var res := _json(str(bridge.session_action(JSON.stringify(action))))
 	if not res.get("ok", false):
 		_error = str(res.get("error", "操作失败"))
-		_status_text = _error
-		_status_tone = "bad"
+		_save_warning = ""
 		_render_notice()
-		# Bridge caches are invalidated on a failed action; rebuild the current
-		# geometry from the unchanged Go session state.
-		if state.get("screen", "") == "fold":
+		# Bridge caches are invalidated on a failed action (state was rolled
+		# back inside the Go session transaction). Rebuild visible geometry from
+		# the unchanged session state; a failed action during flight stops local
+		# playback immediately and clears scene-side trajectory/mesh data.
+		if _current_screen == "flight":
+			_abort_flight_after_error()
+		elif state.get("screen", "") == "fold":
 			_refresh_fold_geometry()
 		elif state.get("screen", "") == "launch":
 			_launch_mesh_key = ""
@@ -763,55 +856,94 @@ func _act(action: Dictionary, from_playback: bool = false) -> Dictionary:
 	_error = ""
 	_session_meta = res
 	state = res.get("state", {})
-	var dirty: bool = bool(res.get("saveDirty", false))
-	if dirty:
-		_persist_save()
+	if res.has("readOnly"):
+		_read_only = bool(res.get("readOnly", _read_only))
+		_lock_warning = str(res.get("lockError", _lock_warning))
+		_store_backend = str(res.get("storeBackend", _store_backend))
+	_save_warning = str(res.get("saveWarning", ""))
+	if bool(res.get("saved", false)):
+		_save_count += 1
+		_store_notice = ""
+		_store_notice_tone = "info"
 	_apply_state(true)
+	_render_notice()
 	return res
 
-func _persist_save() -> void:
-	if store == null:
-		return
-	if _read_only:
-		if not _save_failed:
-			_save_failed = true
-			_status_text = _lock_warning + "；只读模式，本次改动未写入存档"
-			_status_tone = "warn"
-			_render_notice()
-		return
-	var storage_res := _json(str(bridge.session_storage()))
-	if not storage_res.get("ok", false):
-		_save_failed = true
-		_status_text = "读取会话存档快照失败：" + str(storage_res.get("error", ""))
-		_status_tone = "bad"
-		_render_notice()
-		return
-	var entries: Dictionary = storage_res.get("entries", {})
-	var save_res: Dictionary = store.save_entries(entries)
-	if not bool(save_res.get("ok", false)):
-		_save_failed = true
-		_status_text = "存档写入失败（原存档未被覆盖）：" + str(save_res.get("error", ""))
-		_status_tone = "bad"
-		_render_notice()
-	else:
-		_save_failed = false
-		_save_count += 1
+func _abort_flight_after_error() -> void:
+	_playing = false
+	_play_active = false
+	_settling = false
+	_play_rows = PackedFloat64Array()
+	_play_revision = ""
+	_play_time = 0.0
+	_play_duration = 0.0
+	if _flight_view != null:
+		_flight_view.clear_flight()
+		_flight_view.clear_mesh()
+	_pause_button.disabled = true
+	_playback_slider.editable = false
+	_replay_button.disabled = false
+	_skip_button.disabled = false
+	_cancel_flight_button.disabled = false
+	_flight_status.text = "回放已停止 · 缓存已失效；点击“重播”从会话重新读取权威样本"
+	_set_status("界面动作失败，状态已回滚；旧轨迹与网格已清除", "bad")
+
+func _refuse_flight_display(message: String) -> void:
+	_playing = false
+	_play_active = false
+	_settling = false
+	_play_rows = PackedFloat64Array()
+	_play_revision = ""
+	_play_time = 0.0
+	_play_duration = 0.0
+	if _flight_view != null:
+		_flight_view.clear_flight()
+		_flight_view.clear_mesh()
+	_pause_button.disabled = true
+	_playback_slider.editable = false
+	_replay_button.disabled = false
+	_skip_button.disabled = false
+	_cancel_flight_button.disabled = false
+	_flight_status.text = "3D 回放已拒绝 · 可重播重试或跳过到结果"
+	_error = message
+	_render_notice()
 
 func _set_status(text: String, tone: String) -> void:
-	_status_text = text
-	_status_tone = tone
+	_state_notice = text
+	_state_notice_tone = tone
 	_render_notice()
 
 func _render_notice() -> void:
 	if _notice_label == null:
 		return
-	_notice_label.text = _status_text
+	var text := ""
+	var tone := "info"
+	if _error != "":
+		text = _error
+		tone = "bad"
+	elif _save_warning != "":
+		text = _save_warning
+		tone = "warn"
+	elif _state_notice != "":
+		text = _state_notice
+		tone = _state_notice_tone
+	elif _read_only:
+		text = (_lock_warning if _lock_warning != "" else "只读模式") + "；只读状态下不会写入存档"
+		tone = "warn"
+	elif _store_notice != "":
+		text = _store_notice
+		tone = _store_notice_tone
+	_status_text = text
+	_status_tone = tone
+	_notice_label.text = text
 	var color: Color = Tokens.PENCIL
-	if _status_tone == "bad" or _status_tone == "warn":
-		color = Tokens.MARK_RED
-	elif _status_tone == "good":
+	if tone == "bad" or tone == "warn":
+		color = Tokens.mark_red_text()
+	elif tone == "good":
 		color = Tokens.GRASS.darkened(0.25)
 	_notice_label.add_theme_color_override("font_color", color)
+	if _readonly_badge != null:
+		_readonly_badge.visible = _read_only
 
 # =========================================================================
 # State -> UI
@@ -821,18 +953,18 @@ func _apply_state(_animate_enter: bool) -> void:
 	if state.is_empty():
 		return
 	var screen: String = str(state.get("screen", "home"))
-	if _error == "":
-		var notice: String = str(state.get("notice", ""))
-		if notice != "":
-			_set_status(notice, str(state.get("noticeTone", "info")))
-		else:
-			_status_text = ""
-			_status_tone = "info"
-			_render_notice()
-	else:
-		_render_notice()
+	var notice: String = str(state.get("notice", ""))
+	_state_notice = notice
+	_state_notice_tone = str(state.get("noticeTone", "info"))
+	_render_notice()
 	var changed: bool = screen != _current_screen
 	_current_screen = screen
+	if screen != "fold":
+		_stop_auto()
+		_cancel_fold_anim()
+		_fold_dragging = false
+	if screen != "launch" and _charge_pad != null:
+		_charge_pad.reset_state()
 	for key in _panels:
 		_panels[key].visible = (key == screen)
 	_screen_tag.text = {
@@ -901,36 +1033,65 @@ func _update_paper() -> void:
 	_sheet_summary.text = "%s\n%.1f × %.1f cm" % [str(state.get("paperName", "")), float(state.get("paperWidth", 0.0)) * 100.0, float(state.get("paperHeight", 0.0)) * 100.0]
 	_begin_fold.disabled = false
 
+func _is_fold_animating() -> bool:
+	return _fold_anim_t >= 0.0 and not _fold_anim_frames.is_empty()
+
+func _cancel_fold_anim() -> void:
+	_fold_anim_t = -1.0
+	_fold_anim_frames = []
+	if _fold_canvas != null:
+		_fold_canvas.clear_anim()
+
 func _update_fold() -> void:
 	var total := int(state.get("totalSteps", 0))
 	var step := int(state.get("step", 0))
+	var sub := int(state.get("subOp", 0))
 	var complete: bool = bool(state.get("foldComplete", false))
 	var cs = state.get("currentStep", null)
-	_fold_canvas.visible = not complete
-	_fold_mesh_view.visible = complete
-	if complete:
+	var animating := _is_fold_animating()
+	_fold_canvas.visible = animating or not complete
+	_fold_mesh_view.visible = complete and not animating
+	var hint := ""
+	if complete and not animating:
 		_fold_title.text = "折叠完成 · 已生成真实 3D 网格"
 		_fold_desc.text = "全部 %d 步已完成。下方网格由 Go 内核的折叠面片生成，可直接前往发射台试飞。" % total
 		_fold_progress.text = "已完成 %d / %d 步" % [step, total]
 	else:
 		if typeof(cs) == TYPE_DICTIONARY:
-			_fold_title.text = "第 %d 步 · %s" % [int(cs.get("index", step)) + 1, str(cs.get("title", ""))]
+			var title := "第 %d 步 · %s" % [int(cs.get("index", step)) + 1, str(cs.get("title", ""))]
+			if int(cs.get("opCount", 1)) > 1:
+				title += "（第 %d/%d 侧）" % [int(cs.get("subOp", 0)) + 1, int(cs.get("opCount", 1))]
+			_fold_title.text = title
 			_fold_desc.text = str(cs.get("description", ""))
+			var tgt = state.get("target", null)
+			if typeof(tgt) == TYPE_DICTIONARY:
+				hint = str(tgt.get("hint", ""))
 		else:
 			_fold_title.text = "准备折纸"
 			_fold_desc.text = ""
-		_fold_progress.text = "已折 %d / %d 步" % [step, total]
-	_fold_prev.disabled = not bool(state.get("hasPrev", false))
-	_fold_next.disabled = not bool(state.get("hasNext", false))
+		if int(cs.get("opCount", 1)) > 1 if typeof(cs) == TYPE_DICTIONARY else false:
+			_fold_progress.text = "已折 %d / %d 步 · 子操作 %d/%d" % [step, total, sub + 1, int(cs.get("opCount", 1))]
+		else:
+			_fold_progress.text = "已折 %d / %d 步" % [step, total]
+	_fold_target_hint.text = ("拖拽提示：" + hint) if hint != "" else ("动画播放中…" if animating else "")
+	_fold_prev.disabled = animating or not bool(state.get("hasPrev", false))
+	_fold_next.disabled = animating or not bool(state.get("hasNext", false))
 	_fold_next.visible = not complete
-	_fold_auto.disabled = complete or not bool(state.get("hasNext", false))
+	_fold_undo.disabled = animating or not bool(state.get("canUndo", false))
+	_fold_redo.disabled = animating or not bool(state.get("canRedo", false))
+	_fold_auto.disabled = animating or complete or not bool(state.get("hasNext", false))
 	_fold_auto.text = "停止演示" if _auto_running else "自动演示"
-	_fold_reset.disabled = step == 0 and complete == false
+	_fold_motion.text = "动画：关" if _reduce_motion else "动画：开"
+	_fold_motion.disabled = animating
+	_fold_reset.disabled = animating or (step == 0 and sub == 0 and complete == false)
 	_to_launch.visible = complete
-	_to_launch.disabled = not complete
+	_to_launch.disabled = (not complete) or animating
 
 func _fold_request_json() -> Dictionary:
+	var complete: bool = bool(state.get("foldComplete", false))
 	var req := {"planeId": str(state.get("planeId", "")), "paperId": str(state.get("paperId", "")), "upToStep": int(state.get("step", 0))}
+	if not complete:
+		req["subOp"] = int(state.get("subOp", 0))
 	var adj = state.get("adjustments", null)
 	if typeof(adj) == TYPE_DICTIONARY and adj.size() > 0:
 		req["adjustments"] = adj
@@ -939,23 +1100,60 @@ func _fold_request_json() -> Dictionary:
 func _refresh_fold_geometry() -> void:
 	if bridge == null or state.is_empty():
 		return
+	if _is_fold_animating():
+		return
 	var step := int(state.get("step", 0))
+	var sub := int(state.get("subOp", 0))
 	var complete: bool = bool(state.get("foldComplete", false))
 	var cs = state.get("currentStep", null)
+	var tgt = state.get("target", null)
 	if step < int(state.get("totalSteps", 0)):
 		var res := _json(str(bridge.fold_state(JSON.stringify(_fold_request_json()))))
 		if res.get("ok", false):
 			var crease := {}
 			if typeof(cs) == TYPE_DICTIONARY and bool(cs.get("hasLine", false)):
 				crease = {"hasLine": true, "lineA": cs.get("lineA", [0.5, 0.0]), "lineB": cs.get("lineB", [0.5, 1.0]), "kind": str(cs.get("kind", "valley"))}
-			var caption := "已折 %d / %d 步 · 2D 图层来自 Go fold.Replay" % [step, int(state.get("totalSteps", 0))]
+			var caption := "第 %d/%d 步 · 已折 %d 步" % [step + 1, int(state.get("totalSteps", 0)), step]
+			if sub > 0:
+				caption += " · 子操作 %d" % sub
+			caption += " · 2D 图层来自 Go StateAtCursor"
 			_fold_canvas.set_fold_data(res.get("layers", []), res.get("groups", []), float(state.get("paperWidth", 0.21)), float(state.get("paperHeight", 0.297)), crease, caption)
+			_fold_canvas.set_target(tgt if typeof(tgt) == TYPE_DICTIONARY else {})
 			_fold_layers_report = _fold_canvas.summary()
 			_fold_layers_report["digest"] = str(res.get("digest", ""))
+			_fold_layers_report["subOp"] = sub
+			_fold_layers_report["targetHint"] = str(tgt.get("hint", "")) if typeof(tgt) == TYPE_DICTIONARY else ""
 		else:
 			_set_status("折序图层加载失败：" + str(res.get("error", "")), "bad")
 	if complete:
+		_fold_canvas.clear_data()
 		_sync_mesh_view(_fold_mesh_view, true)
+
+func _fly_request_dict() -> Dictionary:
+	var t: Dictionary = state.get("throw", {})
+	var req := {
+		"planeId": str(state.get("planeId", "")), "paperId": str(state.get("paperId", "")),
+		"gsm": float(state.get("gsm", 80.0)), "grade": str(state.get("grade", "copy")),
+		"angle": float(t.get("angle", 20.0)), "speed": float(t.get("speed", 12.0)),
+		"wind": float(t.get("wind", 0.0)), "crosswind": float(t.get("crosswind", 0.0)),
+		"trim": state.get("trim", {}),
+	}
+	var adj = state.get("adjustments", null)
+	if typeof(adj) == TYPE_DICTIONARY and adj.size() > 0:
+		req["adjustments"] = adj
+	return req
+
+func _refresh_preview() -> void:
+	if bridge == null or state.is_empty() or _launch_view == null:
+		return
+	var prev := _json(str(bridge.preview(JSON.stringify(_fly_request_dict()))))
+	if bool(prev.get("ok", false)):
+		_launch_view.set_preview_path(prev.get("path", []))
+		_preview_label.text = "预演（Go 样本，不写入历史）：预计 %.1f m · %.1f s · 最高 %.1f m · 摘要 %s" % [
+			float(prev.get("distance", 0.0)), float(prev.get("duration", 0.0)), float(prev.get("height", 0.0)), str(prev.get("requestDigest", "")).substr(0, 12)]
+	else:
+		_launch_view.clear_preview()
+		_preview_label.text = "预演不可用：" + str(prev.get("error", ""))
 
 func _refresh_launch_geometry() -> void:
 	if bridge == null or state.is_empty():
@@ -963,6 +1161,7 @@ func _refresh_launch_geometry() -> void:
 	_launch_view.clear_flight()
 	_sync_mesh_view(_launch_view, false)
 	_launch_view.showcase()
+	_refresh_preview()
 
 func _sync_mesh_view(view, is_fold: bool) -> void:
 	var key := "%s|%s|%d|%s" % [str(state.get("planeId", "")), str(state.get("paperId", "")), int(state.get("step", 0)), JSON.stringify(state.get("adjustments", {}))]
@@ -985,13 +1184,7 @@ func _sync_mesh_view(view, is_fold: bool) -> void:
 	if verts.size() == 0 or indices.size() == 0:
 		_set_status("网格缓冲令牌失效（revision 不匹配）", "bad")
 		return
-	var payload := {
-		"verts": verts.to_float64_array(), "normals": normals.to_float64_array(),
-		"indices": indices.to_int32_array(), "token": token, "key": key,
-	}
-	if not is_fold:
-		_launch_mesh_payload = payload
-	var res: Dictionary = view.apply_mesh(payload["verts"], payload["normals"], payload["indices"], token)
+	var res: Dictionary = view.apply_mesh(verts.to_float64_array(), normals.to_float64_array(), indices.to_int32_array(), token)
 	if not bool(res.get("ok", true)) and res.has("error"):
 		_set_status("网格构建失败：" + str(res.get("error", "")), "bad")
 		return
@@ -1013,7 +1206,26 @@ func _update_launch() -> void:
 		(_sliders[k] as HSlider).set_value_no_signal(values[k])
 		_updating_slider = false
 		_update_slider_label(k, values[k])
+	var tr: Dictionary = state.get("trim", {})
+	var tr_values := {
+		"DihedralLeft": float(tr.get("dihedralLeft", 0.0)), "DihedralRight": float(tr.get("dihedralRight", 0.0)),
+		"Winglet": float(tr.get("winglet", 0.0)), "TrailingEdge": float(tr.get("trailingEdge", 0.0)),
+	}
+	for k in _trim_sliders:
+		_updating_slider = true
+		(_trim_sliders[k] as HSlider).set_value_no_signal(tr_values[k])
+		_updating_slider = false
+		_update_trim_label(k, tr_values[k])
 	_throw_button.disabled = false
+
+func _update_trim_label(k: String, v: float) -> void:
+	var lab: Label = _trim_values.get(k, null)
+	if lab == null:
+		return
+	if k == "Winglet":
+		lab.text = "%+.0f°" % v if v != 0.0 else "0°"
+	else:
+		lab.text = "%+.1f°" % v if v != 0.0 else "0°"
 
 func _update_slider_label(k: String, v: float) -> void:
 	var info: Dictionary = _slider_values.get(k, {})
@@ -1084,29 +1296,51 @@ func _update_history() -> void:
 	var hist: Array = state.get("history", [])
 	_history_count.text = "%d 条" % hist.size()
 	_history_empty.visible = hist.is_empty()
-	_clear_history_button.disabled = hist.is_empty()
-	_clear_history_button.text = "再次点击确认清空" if _clear_history_armed else "清空历史"
+	var replayable_count := 0
+	_clear_history_button.text = "再次点击确认清空" if _clear_history_armed else "清空当前记录"
 	for i in range(hist.size()):
 		var h: Dictionary = hist[i]
+		var replayable: bool = bool(h.get("replayable", true))
+		var legacy: bool = bool(h.get("legacy", false))
+		var invalid: bool = bool(h.get("invalid", false))
+		if replayable:
+			replayable_count += 1
 		var row := _panel("HistoryRow_%d" % i, "SoftCard")
 		var hb := _hbox("HistoryRowBox_%d" % i, 12)
 		var info := _vbox("HistoryInfo_%d" % i, 2)
 		info.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		var title := "%s · %s %d gsm · %s" % [
-			str(h.get("planeName", "")), str(h.get("paperName", "")), int(round(float(h.get("gsm", 0)))), str(h.get("gradeName", "")),
-		]
-		info.add_child(_mk_lbl("HistoryTitle_%d" % i, title, 17, Tokens.INK, false, false))
-		var stats := "距离 %.1f m · 滞空 %.1f s · 最高 %.1f m · 漂移 %.2f m" % [
-			float(h.get("distance", 0.0)), float(h.get("duration", 0.0)), float(h.get("height", 0.0)), float(h.get("drift", 0.0)),
-		]
-		info.add_child(_mk_lbl("HistoryStats_%d" % i, stats, 15, Tokens.INK, true, false))
-		info.add_child(_mk_lbl("HistoryTime_%d" % i, str(h.get("createdAt", "")), 12, Tokens.PENCIL, true, false))
+		if invalid:
+			var isz := _mk_lbl("HistoryTitle_%d" % i, "隔离记录（只读保留原始数据，不可回放）", 17, Tokens.INK, false, false)
+			info.add_child(isz)
+			info.add_child(_mk_lbl("HistoryStats_%d" % i, "原因：" + str(h.get("reason", "")), 14, Tokens.MARK_RED))
+			info.add_child(_mk_lbl("HistoryTime_%d" % i, "ID " + str(h.get("id", "")), 12, Tokens.PENCIL, true, false))
+		else:
+			var title := "%s · %s %d gsm · %s" % [
+				str(h.get("planeName", "")), str(h.get("paperName", "")), int(round(float(h.get("gsm", 0)))), str(h.get("gradeName", "")),
+			]
+			if legacy:
+				title = "旧版只读 · " + title
+			info.add_child(_mk_lbl("HistoryTitle_%d" % i, title, 17, Tokens.INK, false, false))
+			var stats := "距离 %.1f m · 滞空 %.1f s · 最高 %.1f m · 漂移 %.2f m" % [
+				float(h.get("distance", 0.0)), float(h.get("duration", 0.0)), float(h.get("height", 0.0)), float(h.get("drift", 0.0)),
+			]
+			if legacy:
+				stats = "仅摘要只读（缺少冻结折痕/调校输入） · " + stats
+			info.add_child(_mk_lbl("HistoryStats_%d" % i, stats, 15, Tokens.INK, true, false))
+			var meta := str(h.get("createdAt", ""))
+			if legacy:
+				meta = "旧版记录不可可信重建 · " + meta
+			info.add_child(_mk_lbl("HistoryTime_%d" % i, meta, 12, Tokens.PENCIL, true, false))
 		hb.add_child(info)
-		var replay := _mk_btn("HistoryReplay_%d" % i, "重播")
-		replay.pressed.connect(_on_history_replay.bind(str(h.get("id", ""))))
+		var replay := _mk_btn("HistoryReplay_%d" % i, "重播" if replayable else "只读", "" if replayable else "AccentButton")
+		if replayable:
+			replay.pressed.connect(_on_history_replay.bind(str(h.get("id", ""))))
+		else:
+			replay.disabled = true
 		hb.add_child(replay)
 		row.add_child(hb)
 		_history_list.add_child(row)
+	_clear_history_button.disabled = replayable_count == 0
 
 # =========================================================================
 # Input handlers (bound to real Controls)
@@ -1145,23 +1379,101 @@ func _on_discard_draft() -> void:
 	_stop_auto()
 	_act({"type": "discard_draft"})
 
+func _fetch_fold_frames_at(step: int, sub: int, adj) -> Array:
+	var req := {"planeId": str(state.get("planeId", "")), "paperId": str(state.get("paperId", "")), "upToStep": step, "subOp": sub}
+	if typeof(adj) == TYPE_DICTIONARY and adj.size() > 0:
+		req["adjustments"] = adj
+	var res := _json(str(bridge.fold_anim_frames(JSON.stringify(req))))
+	if bool(res.get("ok", false)):
+		return res.get("frames", [])
+	return []
+
+func _perform_fold_action(action: Dictionary, animate: bool, keep_auto: bool = false) -> Dictionary:
+	if _is_fold_animating():
+		return {"ok": false, "error": "折叠动画播放中"}
+	if not keep_auto:
+		_stop_auto()
+	_cancel_fold_anim()
+	var prev_step := int(state.get("step", 0))
+	var prev_sub := int(state.get("subOp", 0))
+	var was_fold := _current_screen == "fold"
+	var res := _act(action)
+	if not bool(res.get("ok", false)):
+		if _current_screen == "fold":
+			_refresh_fold_geometry()
+			_update_fold()
+		return res
+	if animate and was_fold and _current_screen == "fold":
+		var cur_step := int(state.get("step", 0))
+		var cur_sub := int(state.get("subOp", 0))
+		if (cur_step != prev_step or cur_sub != prev_sub) and prev_step < int(state.get("totalSteps", 0)) and not _reduce_motion:
+			var frames := _fetch_fold_frames_at(prev_step, prev_sub, state.get("adjustments", {}))
+			if not frames.is_empty():
+				_fold_anim_frames = frames
+				_fold_anim_t = 0.0
+				_fold_canvas.set_anim_frames(frames)
+				_update_fold()
+				return res
+		_refresh_fold_geometry()
+		_update_fold()
+	return res
+
 func _on_fold_prev() -> void:
-	_stop_auto()
-	_act({"type": "fold_prev"})
+	_perform_fold_action({"type": "fold_prev"}, false)
 
 func _on_fold_next() -> void:
-	_stop_auto()
-	_act({"type": "fold_next"})
+	_perform_fold_action({"type": "fold_next"}, true)
+
+func _on_fold_undo() -> void:
+	_perform_fold_action({"type": "fold_undo"}, false)
+
+func _on_fold_redo() -> void:
+	_perform_fold_action({"type": "fold_redo"}, true)
 
 func _on_fold_reset() -> void:
+	_perform_fold_action({"type": "fold_reset"}, false)
+
+func _on_fold_motion() -> void:
+	_reduce_motion = not _reduce_motion
+	if _reduce_motion and _is_fold_animating():
+		_cancel_fold_anim()
+		_refresh_fold_geometry()
+	_update_fold()
+
+func _on_fold_drag_started(_norm: Vector2) -> void:
+	_fold_dragging = true
 	_stop_auto()
-	_act({"type": "fold_reset"})
+	_cancel_fold_anim()
+	_fold_target_hint.text = "拖拽中：松手由 Go EvaluateDrag 判定；不够 68% 或未落入吸附范围将回退"
+
+func _on_fold_drag_cancelled() -> void:
+	_fold_dragging = false
+	if _current_screen == "fold":
+		_refresh_fold_geometry()
+		_update_fold()
+
+func _on_fold_drag_ended(norm_end: Vector2) -> void:
+	if not _fold_dragging:
+		return
+	_fold_dragging = false
+	var start: Vector2 = _fold_canvas.drag_start_norm
+	start.x = clampf(start.x, 0.0, 1.0)
+	start.y = clampf(start.y, 0.0, 1.0)
+	var end_n := Vector2(clampf(norm_end.x, 0.0, 1.0), clampf(norm_end.y, 0.0, 1.0))
+	var res := _perform_fold_action({
+		"type": "fold_drag", "dragStart": [start.x, start.y], "dragEnd": [end_n.x, end_n.y],
+	}, true)
+	if not bool(res.get("ok", false)):
+		return
+	if not _is_fold_animating():
+		_refresh_fold_geometry()
+		_update_fold()
 
 func _on_fold_auto() -> void:
 	if _auto_running:
 		_stop_auto()
 		return
-	if _current_screen != "fold" or bool(state.get("foldComplete", false)):
+	if _current_screen != "fold" or bool(state.get("foldComplete", false)) or _is_fold_animating():
 		return
 	_auto_running = true
 	_fold_auto.text = "停止演示"
@@ -1183,13 +1495,53 @@ func _on_auto_tick() -> void:
 	if bool(state.get("foldComplete", false)):
 		_stop_auto()
 		return
-	_act({"type": "fold_next"})
-	if bool(state.get("foldComplete", false)):
+	# Skip ticks while the 800 ms animation is playing; stale timers after a
+	# screen change are stopped by _apply_state/_on_auto_tick guards above.
+	if _is_fold_animating():
+		return
+	_perform_fold_action({"type": "fold_next"}, true, true)
+	if bool(state.get("foldComplete", false)) and not _is_fold_animating():
 		_stop_auto()
 
 func _on_to_launch() -> void:
 	_stop_auto()
+	_cancel_fold_anim()
 	_act({"type": "to_launch"})
+
+func _on_trim_changed(value: float, key: String) -> void:
+	if _updating_slider:
+		return
+	_update_trim_label(key, value)
+	var field := key.substr(0, 1).to_lower() + key.substr(1)
+	var trim: Dictionary = (state.get("trim", {}) as Dictionary).duplicate()
+	trim[field] = value
+	var res := _act({"type": "set_trim", "trim": trim})
+	if not bool(res.get("ok", false)):
+		_update_launch()
+
+func _on_charge_updated(anchor: Vector2, pointer: Vector2) -> void:
+	if _current_screen != "launch":
+		return
+	var r := _json(str(bridge.throw_control(anchor.x, anchor.y, pointer.x, pointer.y)))
+	if not bool(r.get("ok", false)):
+		return
+	_charge_last = r
+	_charge_pad.set_feedback(pointer, float(r.get("chargeRatio", 0.0)), bool(r.get("ready", false)), float(r.get("angle", 0.0)), float(r.get("speed", 6.0)))
+
+func _on_charge_released(anchor: Vector2, pointer: Vector2) -> void:
+	if _current_screen != "launch":
+		return
+	var r := _json(str(bridge.throw_control(anchor.x, anchor.y, pointer.x, pointer.y)))
+	_charge_pad.reset_state()
+	if not bool(r.get("ready", false)):
+		_set_status("拉回距离不足或方向不对，未投掷；参数保持不变", "info")
+		return
+	var a := float(r.get("angle", 20.0))
+	var sp := float(r.get("speed", 12.0))
+	var res := _act({"type": "set_throw", "angle": a, "speed": sp})
+	if not bool(res.get("ok", false)):
+		return
+	_on_throw()
 
 func _on_slider_changed(value: float, which: String) -> void:
 	if _updating_slider:
@@ -1224,6 +1576,9 @@ func _on_pause_pressed() -> void:
 
 func _on_replay_pressed() -> void:
 	if not _play_active:
+		# After a failed action invalidated caches, replay from authoritative
+		# session state (re-emits real samples + mesh); never reuse scene bytes.
+		_act({"type": "replay_last"})
 		return
 	_play_time = 0.0
 	_playing = true
@@ -1311,39 +1666,48 @@ func _enter_flight_playback(_screen_changed: bool) -> void:
 	var lf = state.get("lastFlight", null)
 	var rev: String = str(_session_meta.get("samplesRevision", ""))
 	if typeof(lf) != TYPE_DICTIONARY or rev == "":
-		_play_active = false
-		_set_status("没有可回放的权威飞行样本", "bad")
+		_refuse_flight_display("没有可回放的权威飞行样本")
 		return
 	var smeta := _json(str(bridge.samples_meta()))
 	if not smeta.get("ok", false) or str(smeta.get("revision", "")) != rev:
-		_play_active = false
-		_set_status("飞行样本令牌不匹配，已拒绝回放旧轨迹", "bad")
+		_refuse_flight_display("飞行样本令牌不匹配，已拒绝回放旧轨迹")
 		return
 	var count := int(smeta.get("count", 0))
 	var width := int(smeta.get("rowWidth", 14))
+	# Build the mesh for THIS flight geometry from the frozen request in the
+	# session (never reuse a cached payload from another plane/paper/adjustment).
+	var mesh_meta := _json(str(bridge.flight_mesh(rev)))
+	if not bool(mesh_meta.get("ok", false)):
+		_refuse_flight_display("真实网格不可用，已拒绝 3D 显示：" + str(mesh_meta.get("error", "几何不匹配")))
+		return
+	var mtok: String = str(mesh_meta.get("token", ""))
+	var mverts: PackedByteArray = bridge.mesh_vertices(mtok)
+	var mnormals: PackedByteArray = bridge.mesh_normals(mtok)
+	var mindices: PackedByteArray = bridge.mesh_indices(mtok)
+	if mverts.size() == 0 or mindices.size() == 0:
+		_refuse_flight_display("真实网格缓冲令牌失效，已拒绝 3D 显示")
+		return
+	var mesh_res: Dictionary = _flight_view.apply_mesh(mverts.to_float64_array(), mnormals.to_float64_array(), mindices.to_int32_array(), mtok)
+	if not bool(mesh_res.get("ok", true)) and mesh_res.has("error"):
+		_refuse_flight_display("真实网格构建失败：" + str(mesh_res.get("error", "")))
+		return
 	var bytes: PackedByteArray = bridge.samples_chunk(0, count, rev)
 	if bytes.size() != count * width * 8 or count == 0:
-		_play_active = false
-		_set_status("飞行样本读取失败（字节数不符）", "bad")
+		_refuse_flight_display("飞行样本读取失败（字节数不符）")
 		return
 	_play_rows = bytes.to_float64_array()
 	_play_revision = rev
 	_play_duration = maxf(0.01, float(lf.get("duration", 0.0)))
-	# Share the already-uploaded real folded mesh with the flight stage; the
-	# token was minted for the same folded geometry (the session bridge keeps
-	# it while the geometry digest matches), so no extra kernel call is needed.
-	if not _launch_mesh_payload.is_empty():
-		_flight_view.apply_mesh(_launch_mesh_payload["verts"], _launch_mesh_payload["normals"], _launch_mesh_payload["indices"], str(_launch_mesh_payload["token"]))
 	_flight_view.set_flight(_play_rows, width, rev, _play_duration)
 	_play_time = 0.0
 	_playing = true
 	_play_active = true
 	_pause_button.text = "暂停"
 	_pause_button.disabled = false
+	_playback_slider.editable = true
 	_replay_button.disabled = false
 	_skip_button.disabled = false
 	_cancel_flight_button.disabled = false
-	_playback_slider.editable = true
 	_refresh_flight_pose()
 
 func _stop_playback() -> void:
@@ -1370,6 +1734,20 @@ func _refresh_flight_pose() -> void:
 		_flight_status.text = ("飞行中 · " if _playing else "已暂停 · ") + _flight_title
 
 func _process(delta: float) -> void:
+	if _current_screen == "fold" and _is_fold_animating():
+		_fold_anim_t += delta / FOLD_ANIM_SECONDS
+		if _fold_anim_t >= 1.0:
+			_fold_anim_t = -1.0
+			_fold_anim_frames = []
+			if _fold_canvas != null:
+				_fold_canvas.clear_anim()
+			if bool(state.get("foldComplete", false)) and _auto_running:
+				_stop_auto()
+			_refresh_fold_geometry()
+			_update_fold()
+		else:
+			_fold_canvas.set_anim_progress(_fold_anim_t)
+		return
 	if _current_screen != "flight" or not _play_active or not _playing or _settling:
 		return
 	_play_time = minf(_play_duration, _play_time + delta * _play_speed)
@@ -1426,7 +1804,9 @@ func get_debug_snapshot() -> Dictionary:
 		"read_only": _read_only,
 		"lock_warning": _lock_warning,
 		"save_count": _save_count,
-		"save_failed": _save_failed,
+		"save_failed": _error != "" and _read_only,
+		"save_warning": _save_warning,
+		"store_backend": _store_backend,
 		"visible_panels": visible_panels,
 		"fold_canvas": fold_summary,
 		"fold_layers_report": _fold_layers_report,
@@ -1443,6 +1823,14 @@ func get_debug_snapshot() -> Dictionary:
 		"play_revision": _play_revision,
 		"play_speed": _play_speed,
 		"auto_running": _auto_running,
+		"fold_animating": _is_fold_animating(),
+		"fold_anim_progress": _fold_anim_t,
+		"fold_anim_frames": _fold_anim_frames.size(),
+		"fold_dragging": _fold_dragging,
+		"reduce_motion": _reduce_motion,
+		"preview_label": _preview_label.text if _preview_label != null else "",
+		"preview_points": _launch_view.preview_point_count() if _launch_view != null else 0,
+		"charge_active": _charge_pad.dragging if _charge_pad != null else false,
 		"state": state.duplicate(true),
 	}
 

@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	"foldfly/internal/aero"
@@ -32,6 +34,7 @@ import (
 	"foldfly/internal/paper"
 	"foldfly/internal/paperdata"
 	"foldfly/internal/platform/godot"
+	"foldfly/internal/strictjson"
 )
 
 // Screens of the native single-window flow.
@@ -54,27 +57,35 @@ const (
 	MaxWind      = 4.0
 	MaxCrosswind = 4.0
 
-	HistoryBaseKey  = "foldfly-flight-history-v1"
-	HistoryVersion  = 1
-	HistoryLimit    = 20
-	historyMaxBytes = 4 << 20
+	HistoryBaseKey       = "foldfly-flight-history-v1"
+	HistoryVersion       = 2
+	HistoryLegacyVersion = 1
+	FrozenInputsVersion  = 1
+	HistoryLimit         = 20
+	historyMaxBytes      = 8 << 20
+	MaxHistoryDuration   = 600.0
+	MaxHistoryDistance   = 1000.0
+	MaxHistoryHeight     = 1000.0
 )
 
 // Action is one scene intent. Fields irrelevant to the action kind must be
 // zero (the contract validates this), so a typo cannot silently piggyback on
 // another action.
 type Action struct {
-	Type      string   `json:"type"`
-	PlaneID   string   `json:"planeId,omitempty"`
-	PaperID   string   `json:"paperId,omitempty"`
-	GSM       *float64 `json:"gsm,omitempty"`
-	Grade     string   `json:"grade,omitempty"`
-	Step      *int     `json:"step,omitempty"`
-	Angle     *float64 `json:"angle,omitempty"`
-	Speed     *float64 `json:"speed,omitempty"`
-	Wind      *float64 `json:"wind,omitempty"`
-	Crosswind *float64 `json:"crosswind,omitempty"`
-	ID        string   `json:"id,omitempty"`
+	Type      string            `json:"type"`
+	PlaneID   string            `json:"planeId,omitempty"`
+	PaperID   string            `json:"paperId,omitempty"`
+	GSM       *float64          `json:"gsm,omitempty"`
+	Grade     string            `json:"grade,omitempty"`
+	Step      *int              `json:"step,omitempty"`
+	Angle     *float64          `json:"angle,omitempty"`
+	Speed     *float64          `json:"speed,omitempty"`
+	Wind      *float64          `json:"wind,omitempty"`
+	Crosswind *float64          `json:"crosswind,omitempty"`
+	Trim      *paper.TrimConfig `json:"trim,omitempty"`
+	DragStart *[2]float64       `json:"dragStart,omitempty"`
+	DragEnd   *[2]float64       `json:"dragEnd,omitempty"`
+	ID        string            `json:"id,omitempty"`
 }
 
 // CreaseAdjustment mirrors fold.CreaseOffset with JSON field names.
@@ -91,6 +102,7 @@ type CreaseAdjustment struct {
 // the embedded program, never physics input.
 type StepView struct {
 	Index       int        `json:"index"`
+	SubOp       int        `json:"subOp"`
 	Title       string     `json:"title"`
 	Description string     `json:"description"`
 	Kind        string     `json:"kind"`
@@ -186,6 +198,12 @@ type HistorySummary struct {
 	Height    float64 `json:"height"`
 	Drift     float64 `json:"drift"`
 	Landed    bool    `json:"landed"`
+	// Replayable is true only for current-generation v2 records carrying
+	// verified frozen inputs; legacy/quarantined rows are read-only evidence.
+	Replayable bool   `json:"replayable"`
+	Legacy     bool   `json:"legacy,omitempty"`
+	Invalid    bool   `json:"invalid,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 // DraftView reports the resumable workshop draft.
@@ -199,6 +217,27 @@ type DraftView struct {
 	Grade      string  `json:"grade,omitempty"`
 	Step       int     `json:"step"`
 	TotalSteps int     `json:"totalSteps"`
+}
+
+// TargetView describes the interactive drag target for the current cursor
+// (the next fold sub-operation): where to grab, where to land, the crease and
+// moving polygons (sheet metres) plus the human hint from the Go engine.
+type TargetView struct {
+	Step         int            `json:"step"`
+	SubOp        int            `json:"subOp"`
+	OpCount      int            `json:"opCount"`
+	Kind         string         `json:"kind"`
+	Hint         string         `json:"hint"`
+	IsUnfold     bool           `json:"isUnfold"`
+	IsFlip       bool           `json:"isFlip"`
+	IsWingOpen   bool           `json:"isWingOpen"`
+	GrabPoint    [2]float64     `json:"grabPoint"`
+	TargetPoint  [2]float64     `json:"targetPoint"`
+	GrabRadius   float64        `json:"grabRadius"`
+	SnapDistance float64        `json:"snapDistance"`
+	CreaseA      [2]float64     `json:"creaseA"`
+	CreaseB      [2]float64     `json:"creaseB"`
+	Moving       []fold.Polygon `json:"moving"`
 }
 
 // StateView is the complete presentation snapshot for the scene.
@@ -217,13 +256,18 @@ type StateView struct {
 	GradeHint         string                      `json:"gradeHint"`
 	Material          MaterialView                `json:"material"`
 	Step              int                         `json:"step"`
+	SubOp             int                         `json:"subOp"`
 	TotalSteps        int                         `json:"totalSteps"`
 	HasPrev           bool                        `json:"hasPrev"`
 	HasNext           bool                        `json:"hasNext"`
+	CanUndo           bool                        `json:"canUndo"`
+	CanRedo           bool                        `json:"canRedo"`
 	FoldComplete      bool                        `json:"foldComplete"`
 	CurrentStep       *StepView                   `json:"currentStep,omitempty"`
+	Target            *TargetView                 `json:"target,omitempty"`
 	Adjustments       map[string]CreaseAdjustment `json:"adjustments,omitempty"`
 	Throw             ThrowView                   `json:"throw"`
+	Trim              paper.TrimConfig            `json:"trim"`
 	Bounds            BoundsView                  `json:"bounds"`
 	LastFlight        *FlightView                 `json:"lastFlight,omitempty"`
 	History           []HistorySummary            `json:"history"`
@@ -235,6 +279,16 @@ type StateView struct {
 	FlightModelVer    int                         `json:"flightModelVersion"`
 }
 
+// MeshRequest is the frozen folded geometry of an active flight in the same
+// shape the bridge's fold_mesh contract consumes. It lets the scene request
+// the exact mesh for a replayed flight instead of reusing a cached payload
+// from another plane/paper/adjustment set.
+type MeshRequest struct {
+	PlaneID     string                      `json:"planeId"`
+	PaperID     string                      `json:"paperId"`
+	Adjustments map[string]CreaseAdjustment `json:"adjustments,omitempty"`
+}
+
 // FlightOutcome carries a newly active flight's binary-bound samples to the
 // platform adapter (the scene only ever reads them through the kernel token).
 type FlightOutcome struct {
@@ -243,6 +297,7 @@ type FlightOutcome struct {
 	Samples        []model.Sample
 	RequestDigest  string
 	GeometryDigest string
+	MeshReq        MeshRequest
 }
 
 // Outcome is the result of one Action.
@@ -251,41 +306,93 @@ type Outcome struct {
 	ActiveFlightID string
 	Flight         *FlightOutcome // non-nil when new samples become active
 	Dirty          bool           // storage changed and should be persisted
+	// Fold drag result (fold_drag): accepted commits one sub-operation; a
+	// rejected gesture leaves the state unchanged with a hint.
+	DragAccepted bool
+	DragRejected bool
+	DragStatus   string
+	DragProgress float64
+	DragMessage  string
 }
 
-// historyEnvelope is the frozen on-disk history schema (v1, generation tagged).
+// historyEnvelope is the v2 on-disk history schema (generation tagged). v2
+// records carry frozen inputs (adjustments/trim/model/versions/digests) so a
+// replay can regenerate and verify the exact geometry. Legacy v1 records and
+// damaged records are kept as raw evidence in legacyRecords/quarantinedRecords
+// and carried forward on every save instead of being silently dropped.
 type historyEnvelope struct {
-	Version            int             `json:"version"`
-	FoldEngineVersion  int             `json:"foldEngineVersion"`
-	FlightModelVersion int             `json:"flightModelVersion"`
-	Records            []historyRecord `json:"records"`
+	Version            int                 `json:"version"`
+	FoldEngineVersion  int                 `json:"foldEngineVersion"`
+	FlightModelVersion int                 `json:"flightModelVersion"`
+	Records            []historyRecord     `json:"records"`
+	LegacyRecords      []json.RawMessage   `json:"legacyRecords,omitempty"`
+	QuarantinedRecords []quarantinedRecord `json:"quarantinedRecords,omitempty"`
+}
+
+type rawHistoryEnvelope struct {
+	Version            int                 `json:"version"`
+	FoldEngineVersion  int                 `json:"foldEngineVersion"`
+	FlightModelVersion int                 `json:"flightModelVersion"`
+	Records            []json.RawMessage   `json:"records"`
+	LegacyRecords      []json.RawMessage   `json:"legacyRecords"`
+	QuarantinedRecords []quarantinedRecord `json:"quarantinedRecords"`
+}
+
+type quarantinedRecord struct {
+	Reason  string          `json:"reason"`
+	Raw     json.RawMessage `json:"raw,omitempty"`
+	RawText string          `json:"rawText,omitempty"`
 }
 
 type historyRecord struct {
-	ID                 string         `json:"id"`
-	CreatedAt          string         `json:"createdAt"`
-	FoldEngineVersion  int            `json:"foldEngineVersion"`
-	FlightModelVersion int            `json:"flightModelVersion"`
-	PlaneID            string         `json:"planeId"`
-	PlaneName          string         `json:"planeName"`
-	PaperID            string         `json:"paperId"`
-	PaperName          string         `json:"paperName"`
-	GSM                float64        `json:"gsm"`
-	Grade              string         `json:"grade"`
-	GradeName          string         `json:"gradeName"`
-	Angle              float64        `json:"angle"`
-	Speed              float64        `json:"speed"`
-	Wind               float64        `json:"wind"`
-	Crosswind          float64        `json:"crosswind"`
-	Distance           float64        `json:"distance"`
-	Duration           float64        `json:"duration"`
-	Height             float64        `json:"height"`
-	Drift              float64        `json:"drift"`
-	Landed             bool           `json:"landed"`
-	RequestDigest      string         `json:"requestDigest"`
-	GeometryDigest     string         `json:"geometryDigest"`
-	Aero               model.Aero     `json:"aero"`
-	Samples            []model.Sample `json:"samples"`
+	ID                  string                      `json:"id"`
+	CreatedAt           string                      `json:"createdAt"`
+	FoldEngineVersion   int                         `json:"foldEngineVersion"`
+	FlightModelVersion  int                         `json:"flightModelVersion"`
+	FrozenInputsVersion int                         `json:"frozenInputsVersion"`
+	Model               string                      `json:"model"`
+	PlaneID             string                      `json:"planeId"`
+	PlaneName           string                      `json:"planeName"`
+	PaperID             string                      `json:"paperId"`
+	PaperName           string                      `json:"paperName"`
+	GSM                 float64                     `json:"gsm"`
+	Grade               string                      `json:"grade"`
+	GradeName           string                      `json:"gradeName"`
+	Adjustments         map[string]CreaseAdjustment `json:"adjustments,omitempty"`
+	Trim                paper.TrimConfig            `json:"trim"`
+	Angle               float64                     `json:"angle"`
+	Speed               float64                     `json:"speed"`
+	Wind                float64                     `json:"wind"`
+	Crosswind           float64                     `json:"crosswind"`
+	Distance            float64                     `json:"distance"`
+	Duration            float64                     `json:"duration"`
+	Height              float64                     `json:"height"`
+	Drift               float64                     `json:"drift"`
+	Landed              bool                        `json:"landed"`
+	RequestDigest       string                      `json:"requestDigest"`
+	GeometryDigest      string                      `json:"geometryDigest"`
+	SamplesDigest       string                      `json:"samplesDigest"`
+	Aero                model.Aero                  `json:"aero"`
+	Samples             []model.Sample              `json:"samples"`
+}
+
+// legacyHistoryRecord mirrors the stage-2 v1 record fields used for read-only
+// summary display (never reconstructable).
+type legacyHistoryRecord struct {
+	ID        string  `json:"id"`
+	CreatedAt string  `json:"createdAt"`
+	PlaneID   string  `json:"planeId"`
+	PlaneName string  `json:"planeName"`
+	PaperID   string  `json:"paperId"`
+	PaperName string  `json:"paperName"`
+	GSM       float64 `json:"gsm"`
+	Grade     string  `json:"grade"`
+	GradeName string  `json:"gradeName"`
+	Distance  float64 `json:"distance"`
+	Duration  float64 `json:"duration"`
+	Height    float64 `json:"height"`
+	Drift     float64 `json:"drift"`
+	Landed    bool    `json:"landed"`
 }
 
 // Session is the pure desktop state machine.
@@ -301,6 +408,7 @@ type Session struct {
 	gsm         float64
 	grade       string
 	step        int
+	subOp       int
 	steps       []fold.FoldStep
 	totalSteps  int
 	adjustments fold.Adjustments
@@ -311,10 +419,17 @@ type Session struct {
 	appState                      app.State
 	snapshot                      app.ThrowSnapshot
 
-	lastFlight     *flightRecord
-	history        []historyRecord
-	archived       []string
-	historyCorrupt bool
+	trim paper.TrimConfig
+
+	lastFlight      *flightRecord
+	history         []historyRecord
+	legacyRaw       []json.RawMessage
+	legacyViews     []HistorySummary
+	quarantined     []quarantinedRecord
+	quarantineViews []HistorySummary
+	archived        []string
+	historyCorrupt  bool
+	persist         func(map[string]string) error
 
 	notice      string
 	noticeTone  string
@@ -343,8 +458,12 @@ type flightRecord struct {
 	Height         float64
 	Drift          float64
 	Landed         bool
+	Adjustments    map[string]CreaseAdjustment
+	Trim           paper.TrimConfig
+	Model          string
 	RequestDigest  string
 	GeometryDigest string
+	SamplesDigest  string
 	Aero           model.Aero
 	Samples        []model.Sample
 	Settled        bool
@@ -378,7 +497,7 @@ func NewSession(initStorage *game.MemStorage) *Session {
 	s.loadHistory()
 	s.loadDraft()
 	if s.historyCorrupt {
-		s.setNotice("历史记录文件损坏或版本不符，已忽略损坏内容（原数据未改动）", "warn")
+		s.setNotice("发现旧版或损坏的历史记录，已隔离只读保留原始数据，不混入当前历史且不可回放", "warn")
 	} else if len(s.archived) > 0 {
 		s.setNotice("发现旧版本飞行记录，已只读保留，不混入当前历史", "warn")
 	}
@@ -467,12 +586,12 @@ func historyCandidateKeys() []string {
 func (s *Session) loadHistory() {
 	key := historyCurrentKey()
 	s.archived = nil
-	seen := map[string]bool{}
+	seenKeys := map[string]bool{}
 	for _, k := range historyCandidateKeys() {
-		if k == key || seen[k] {
+		if k == key || seenKeys[k] {
 			continue
 		}
-		seen[k] = true
+		seenKeys[k] = true
 		if s.store.Get(k) != "" {
 			s.archived = append(s.archived, k)
 		}
@@ -482,72 +601,292 @@ func (s *Session) loadHistory() {
 		return
 	}
 	if len(raw) > historyMaxBytes {
-		s.historyCorrupt = true
+		s.quarantineWholeHistory(raw, "历史记录文件过大")
 		return
 	}
-	var env historyEnvelope
-	if err := json.Unmarshal([]byte(raw), &env); err != nil ||
-		env.Version != HistoryVersion ||
-		env.FoldEngineVersion != game.CurrentFoldEngineVersion ||
-		env.FlightModelVersion != game.CurrentFlightModelVersion {
-		s.historyCorrupt = true
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &top); err != nil || top == nil {
+		s.quarantineWholeHistory(raw, "历史记录 JSON 损坏")
 		return
 	}
-	out := make([]historyRecord, 0, len(env.Records))
-	for _, rec := range env.Records {
-		if !s.validHistoryRecord(rec) {
-			s.historyCorrupt = true
-			continue
-		}
-		out = append(out, rec)
-		if len(out) >= HistoryLimit {
-			break
-		}
+	var env rawHistoryEnvelope
+	if err := json.Unmarshal([]byte(raw), &env); err != nil {
+		s.quarantineWholeHistory(raw, "历史记录结构损坏")
+		return
 	}
-	s.history = out
+	if env.FoldEngineVersion != game.CurrentFoldEngineVersion || env.FlightModelVersion != game.CurrentFlightModelVersion {
+		s.quarantineWholeHistory(raw, fmt.Sprintf("历史记录世代不符（f%d-a%d，当前 f%d-a%d）",
+			env.FoldEngineVersion, env.FlightModelVersion,
+			game.CurrentFoldEngineVersion, game.CurrentFlightModelVersion))
+		return
+	}
+	switch env.Version {
+	case HistoryLegacyVersion:
+		// Stage-2 v1 records have no frozen inputs: keep raw read-only evidence.
+		for _, rawRec := range env.Records {
+			s.addLegacyRaw(rawRec)
+		}
+		s.historyCorrupt = true
+	case HistoryVersion:
+		for _, rawRec := range env.LegacyRecords {
+			s.addLegacyRaw(rawRec)
+		}
+		for _, q := range env.QuarantinedRecords {
+			s.addQuarantined(q)
+		}
+		seenID := map[string]bool{}
+		var prevTime time.Time
+		havePrev := false
+		for _, rawRec := range env.Records {
+			if len(s.history) >= HistoryLimit {
+				s.addQuarantinedRaw(rawRec, "超出最近 20 条上限，原样隔离保留")
+				continue
+			}
+			var rec historyRecord
+			if err := strictjson.DecodeWithLimits(string(rawRec), &rec, 4<<20, 32); err != nil {
+				s.addQuarantinedRaw(rawRec, "记录格式无效: "+err.Error())
+				continue
+			}
+			if err := s.validateHistoryRecord(rec, seenID, &prevTime, &havePrev); err != nil {
+				s.addQuarantinedRaw(rawRec, err.Error())
+				continue
+			}
+			seenID[rec.ID] = true
+			if t, perr := time.Parse(time.RFC3339Nano, rec.CreatedAt); perr == nil {
+				prevTime = t.UTC()
+				havePrev = true
+			}
+			s.history = append(s.history, rec)
+		}
+		s.historyCorrupt = s.historyCorrupt || len(s.legacyRaw) > 0 || len(s.quarantined) > 0
+	default:
+		s.quarantineWholeHistory(raw, fmt.Sprintf("不支持的历史记录版本 %d，原样只读保留", env.Version))
+	}
 }
 
-func (s *Session) validHistoryRecord(rec historyRecord) bool {
-	if rec.ID == "" || rec.PlaneID == "" || rec.PaperID == "" || rec.Grade == "" {
+func (s *Session) quarantineWholeHistory(raw, reason string) {
+	s.addQuarantinedRaw(json.RawMessage(raw), reason)
+	s.historyCorrupt = true
+}
+
+func (s *Session) addLegacyRaw(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	rawCopy := append(json.RawMessage(nil), raw...)
+	s.legacyRaw = append(s.legacyRaw, rawCopy)
+	view := HistorySummary{
+		ID:         fmt.Sprintf("legacy-%d", len(s.legacyViews)),
+		Legacy:     true,
+		Replayable: false,
+		Reason:     "旧版只读记录：缺少冻结折痕/调校输入，无法可信重建几何",
+	}
+	var lr legacyHistoryRecord
+	if err := json.Unmarshal(rawCopy, &lr); err == nil {
+		if lr.ID != "" {
+			view.ID = "legacy-" + lr.ID
+		}
+		view.CreatedAt = lr.CreatedAt
+		view.PlaneID, view.PlaneName = lr.PlaneID, lr.PlaneName
+		view.PaperID, view.PaperName = lr.PaperID, lr.PaperName
+		view.GSM, view.Grade, view.GradeName = lr.GSM, lr.Grade, lr.GradeName
+		view.Distance, view.Duration, view.Height, view.Drift, view.Landed = lr.Distance, lr.Duration, lr.Height, lr.Drift, lr.Landed
+	} else {
+		view.PlaneName = "旧版记录（无法解析摘要）"
+	}
+	if view.PlaneName == "" {
+		view.PlaneName = "旧版记录"
+	}
+	s.legacyViews = append(s.legacyViews, view)
+	s.historyCorrupt = true
+}
+
+func (s *Session) addQuarantined(q quarantinedRecord) {
+	if len(q.Raw) > 0 && !json.Valid(q.Raw) {
+		q.RawText = string(q.Raw)
+		q.Raw = nil
+	}
+	if len(q.Raw) == 0 && q.RawText == "" {
+		return
+	}
+	s.quarantined = append(s.quarantined, q)
+	reason := q.Reason
+	if reason == "" {
+		reason = "损坏记录"
+	}
+	s.quarantineViews = append(s.quarantineViews, HistorySummary{
+		ID:         fmt.Sprintf("quarantined-%d", len(s.quarantineViews)),
+		PlaneName:  "隔离记录（只读保留原始数据）",
+		Invalid:    true,
+		Replayable: false,
+		Reason:     reason,
+	})
+	s.historyCorrupt = true
+}
+
+func (s *Session) addQuarantinedRaw(raw json.RawMessage, reason string) {
+	if len(raw) == 0 {
+		s.addQuarantined(quarantinedRecord{Reason: reason, RawText: ""})
+		return
+	}
+	if json.Valid(raw) {
+		s.addQuarantined(quarantinedRecord{Reason: reason, Raw: append(json.RawMessage(nil), raw...)})
+	} else {
+		s.addQuarantined(quarantinedRecord{Reason: reason, RawText: string(raw)})
+	}
+}
+
+func isHex64(v string) bool {
+	if len(v) != 64 {
 		return false
 	}
-	if _, ok := s.planeInfo(rec.PlaneID); !ok {
-		return false
+	_, err := hex.DecodeString(v)
+	return err == nil
+}
+
+func validateHistoryAdjustments(planeID string, adj map[string]CreaseAdjustment) error {
+	if len(adj) == 0 {
+		return nil
 	}
-	if _, ok := s.paperInfo(rec.PaperID); !ok {
-		return false
+	steps, err := fold.LoadPlaneSteps(planeID)
+	if err != nil {
+		return err
 	}
-	if _, ok := s.gradeInfo(rec.Grade); !ok {
-		return false
+	for key, o := range adj {
+		parts := strings.Split(key, ":")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.HasPrefix(parts[0], "+") || strings.HasPrefix(parts[1], "+") {
+			return fmt.Errorf("折痕偏移键 %q 无效", key)
+		}
+		stepIdx, err1 := strconv.Atoi(parts[0])
+		subOp, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || stepIdx < 0 || stepIdx >= len(steps) {
+			return fmt.Errorf("折痕偏移 %q 步数越界", key)
+		}
+		st := steps[stepIdx]
+		opCount := 1
+		if !st.Unfold && len(st.Operations) > 0 {
+			opCount = len(st.Operations)
+		}
+		if subOp < 0 || subOp >= opCount {
+			return fmt.Errorf("折痕偏移 %q 子操作越界", key)
+		}
+		for _, v := range []float64{o.AX, o.AY, o.BX, o.BY} {
+			if !game.Finite(v) {
+				return fmt.Errorf("折痕偏移 %q 含非有限值", key)
+			}
+			if math.Abs(v) > fold.MaxCreaseOffset+1e-12 {
+				return fmt.Errorf("折痕偏移 %q 超出 ±%g 上限", key, fold.MaxCreaseOffset)
+			}
+		}
 	}
-	if !game.ValidGSM(rec.GSM) {
-		return false
+	return nil
+}
+
+// validateHistoryRecord enforces every frozen-input and trajectory invariant on
+// a v2 history record. Records failing validation are quarantined with their
+// raw JSON preserved rather than silently dropped.
+func (s *Session) validateHistoryRecord(rec historyRecord, seen map[string]bool, prev *time.Time, havePrev *bool) error {
+	if rec.ID == "" || strings.ContainsAny(rec.ID, " \t\n\r") {
+		return fmt.Errorf("记录 ID 无效")
+	}
+	if seen[rec.ID] {
+		return fmt.Errorf("记录 ID 重复: %s", rec.ID)
+	}
+	created, err := time.Parse(time.RFC3339Nano, rec.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("记录时间无效: %q", rec.CreatedAt)
+	}
+	created = created.UTC()
+	if *havePrev && created.After(*prev) {
+		return fmt.Errorf("历史时间序列非单调（新记录早于上一条）")
 	}
 	if rec.FoldEngineVersion != game.CurrentFoldEngineVersion || rec.FlightModelVersion != game.CurrentFlightModelVersion {
-		return false
+		return fmt.Errorf("记录世代不符")
 	}
-	for _, v := range []float64{rec.Angle, rec.Speed, rec.Wind, rec.Crosswind,
-		rec.Distance, rec.Duration, rec.Height, rec.Drift} {
+	if rec.FrozenInputsVersion != FrozenInputsVersion {
+		return fmt.Errorf("记录缺少冻结输入（frozenInputsVersion=%d）", rec.FrozenInputsVersion)
+	}
+	if rec.Model != string(aero.ModelLegacyV7) {
+		return fmt.Errorf("记录模型无效: %q", rec.Model)
+	}
+	if _, ok := s.planeInfo(rec.PlaneID); !ok {
+		return fmt.Errorf("记录机型未知: %q", rec.PlaneID)
+	}
+	if _, ok := s.paperInfo(rec.PaperID); !ok {
+		return fmt.Errorf("记录纸张规格未知: %q", rec.PaperID)
+	}
+	if _, ok := s.gradeInfo(rec.Grade); !ok {
+		return fmt.Errorf("记录材质未知: %q", rec.Grade)
+	}
+	if !game.ValidGSM(rec.GSM) {
+		return fmt.Errorf("记录克重无效: %v", rec.GSM)
+	}
+	if _, err := paper.ValidateTrim(rec.Trim); err != nil {
+		return fmt.Errorf("记录调校无效: %w", err)
+	}
+	if err := validateHistoryAdjustments(rec.PlaneID, rec.Adjustments); err != nil {
+		return err
+	}
+	for _, v := range []float64{rec.Angle, rec.Speed, rec.Wind, rec.Crosswind, rec.Distance, rec.Duration, rec.Height, rec.Drift} {
 		if !game.Finite(v) {
-			return false
+			return fmt.Errorf("记录含非有限数值")
 		}
 	}
 	if rec.Angle < MinAngle || rec.Angle > MaxAngle || rec.Speed < MinSpeed || rec.Speed > MaxSpeed ||
 		rec.Wind < -MaxWind || rec.Wind > MaxWind || rec.Crosswind < -MaxCrosswind || rec.Crosswind > MaxCrosswind {
-		return false
+		return fmt.Errorf("记录投掷参数越界")
+	}
+	if rec.Duration <= 0 || rec.Duration > MaxHistoryDuration || rec.Distance < 0 || rec.Distance > MaxHistoryDistance ||
+		rec.Height < 0 || rec.Height > MaxHistoryHeight || math.Abs(rec.Drift) > MaxHistoryDistance {
+		return fmt.Errorf("记录成绩超出合理范围")
+	}
+	if !isHex64(rec.RequestDigest) || !isHex64(rec.GeometryDigest) || !isHex64(rec.SamplesDigest) {
+		return fmt.Errorf("记录摘要格式无效")
 	}
 	if len(rec.Samples) == 0 || len(rec.Samples) > 20000 {
-		return false
+		return fmt.Errorf("记录样本数量无效: %d", len(rec.Samples))
 	}
-	for _, sm := range rec.Samples {
+	const eps = 1e-6
+	maxY := 0.0
+	prevT := -1.0
+	for i, sm := range rec.Samples {
 		for _, v := range []float64{sm.T, sm.X, sm.Y, sm.Z, sm.Pitch, sm.Psi, sm.Phi,
 			sm.VX, sm.VY, sm.VZ, sm.Alpha, sm.Beta, sm.AirSpeed, sm.Q, sm.CL, sm.CD, sm.AX, sm.AY, sm.AZ} {
 			if !game.Finite(v) {
-				return false
+				return fmt.Errorf("样本 %d 含非有限值", i)
 			}
 		}
+		if i > 0 && sm.T < prevT {
+			return fmt.Errorf("样本时间非单调（第 %d 帧）", i)
+		}
+		prevT = sm.T
+		if sm.Y > maxY {
+			maxY = sm.Y
+		}
 	}
-	return true
+	first, last := rec.Samples[0], rec.Samples[len(rec.Samples)-1]
+	if first.T != 0 || first.X != 0 || math.Abs(first.Y-1.5) > eps || first.Z != 0 {
+		return fmt.Errorf("首帧不符合发射条件")
+	}
+	if math.Abs(last.T-rec.Duration) > eps || math.Abs(math.Hypot(last.X, last.Z)-rec.Distance) > eps ||
+		math.Abs(last.Z-rec.Drift) > eps || math.Abs(maxY-rec.Height) > eps {
+		return fmt.Errorf("样本末帧/峰值与摘要不一致")
+	}
+	if rec.Landed && math.Abs(last.Y) > eps {
+		return fmt.Errorf("样本落地但末帧高度非零")
+	}
+	if !rec.Landed && last.Y < -eps {
+		return fmt.Errorf("未落地样本末帧高度为负")
+	}
+	rawSamples, merr := json.Marshal(rec.Samples)
+	if merr != nil {
+		return fmt.Errorf("样本无法序列化: %w", merr)
+	}
+	sum := sha256.Sum256(rawSamples)
+	if hex.EncodeToString(sum[:]) != rec.SamplesDigest {
+		return fmt.Errorf("样本摘要不匹配（记录被修改或损坏）")
+	}
+	return nil
 }
 
 func (s *Session) saveHistory() error {
@@ -556,16 +895,21 @@ func (s *Session) saveHistory() error {
 		FoldEngineVersion:  game.CurrentFoldEngineVersion,
 		FlightModelVersion: game.CurrentFlightModelVersion,
 		Records:            s.history,
+		LegacyRecords:      s.legacyRaw,
+		QuarantinedRecords: s.quarantined,
 	}
 	raw, err := json.Marshal(env)
 	if err != nil {
 		return err
 	}
+	if len(raw) > historyMaxBytes {
+		return fmt.Errorf("历史记录数据过大: %d 字节（上限 %d）", len(raw), historyMaxBytes)
+	}
 	res := game.WriteCurrent(s.store, historyCurrentKey(), historyCandidateKeys(), string(raw))
 	if res.Err != nil {
 		return res.Err
 	}
-	s.historyCorrupt = false
+	s.historyCorrupt = len(s.legacyRaw) > 0 || len(s.quarantined) > 0
 	return nil
 }
 
@@ -576,6 +920,7 @@ func summaryOf(rec historyRecord) HistorySummary {
 		PaperID: rec.PaperID, PaperName: rec.PaperName,
 		GSM: rec.GSM, Grade: rec.Grade, GradeName: rec.GradeName,
 		Distance: rec.Distance, Duration: rec.Duration, Height: rec.Height, Drift: rec.Drift, Landed: rec.Landed,
+		Replayable: true,
 	}
 }
 
@@ -610,30 +955,189 @@ func (s *Session) saveDraft() error {
 	return nil
 }
 
-func (s *Session) cursorSnapshot() draft.Snapshot {
+func (s *Session) opCountAt(stepIdx int) int {
+	if stepIdx < 0 || stepIdx >= len(s.steps) {
+		return 1
+	}
+	st := s.steps[stepIdx]
+	if st.Unfold {
+		return 1
+	}
+	if len(st.Operations) > 0 {
+		return len(st.Operations)
+	}
+	return 1
+}
+
+func (s *Session) cursorNow() fold.Cursor {
+	return fold.Cursor{Step: s.step, SubOp: s.subOp}
+}
+
+func (s *Session) isFoldComplete() bool {
+	return s.totalSteps > 0 && s.step == s.totalSteps && s.subOp == 0
+}
+
+func draftCursorsEqual(a, b fold.Cursor) bool { return a.Step == b.Step && a.SubOp == b.SubOp }
+
+func parseAdjustmentKey(key string) (int, int, bool) {
+	parts := strings.Split(key, ":")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	step, err1 := strconv.Atoi(parts[0])
+	sub, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return step, sub, true
+}
+
+// adjustmentBeforeCursor reports whether the crease op keyed step:subOp has
+// already been folded at cursor (edits only exist for processed operations).
+func adjustmentBeforeCursor(key string, cursor fold.Cursor) bool {
+	step, sub, ok := parseAdjustmentKey(key)
+	if !ok {
+		return false
+	}
+	return step < cursor.Step || (step == cursor.Step && sub < cursor.SubOp)
+}
+
+// editsForCursor maps committed crease offsets to draft edits for ops already
+// processed before cursor (validSnapshot requires edits strictly before cursor).
+func (s *Session) editsForCursor(cursor fold.Cursor) map[string]draft.Edit {
 	edits := map[string]draft.Edit{}
 	for k, o := range s.adjustments {
-		edits[k] = draft.Edit{Score: 1, Offset: &draft.Offset{AX: o.AX, AY: o.AY, BX: o.BX, BY: o.BY}}
+		if !adjustmentBeforeCursor(k, cursor) {
+			continue
+		}
+		oo := o
+		edits[k] = draft.Edit{Score: 1, Offset: &draft.Offset{AX: oo.AX, AY: oo.AY, BX: oo.BX, BY: oo.BY}}
 	}
-	// Edits at or after the completed step are dropped so the snapshot stays valid.
-	for k := range edits {
-		var step, sub int
-		if _, err := fmt.Sscanf(k, "%d:%d", &step, &sub); err != nil || step >= s.step {
-			delete(edits, k)
+	return edits
+}
+
+func (s *Session) snapshotForCursor(cursor fold.Cursor) draft.Snapshot {
+	return draft.Snapshot{Step: cursor.Step, SubOp: cursor.SubOp, Edits: s.editsForCursor(cursor)}
+}
+
+func (s *Session) filterAdjustmentsBeforeCursor(cursor fold.Cursor) {
+	for k := range s.adjustments {
+		if !adjustmentBeforeCursor(k, cursor) {
+			delete(s.adjustments, k)
 		}
 	}
-	return draft.Snapshot{Step: s.step, SubOp: 0, Edits: edits}
+	if len(s.adjustments) == 0 {
+		s.adjustments = nil
+	}
+}
+
+// moveCursorTo advances/moves the fold cursor, updating draft history (with an
+// optional edit keyed at the previous cursor) and dropping stale offsets.
+func (s *Session) moveCursorTo(target fold.Cursor, edit *draft.Edit) {
+	prev := s.cursorNow()
+	prevSnap := s.snapshotForCursor(prev)
+	s.step, s.subOp = target.Step, target.SubOp
+	s.filterAdjustmentsBeforeCursor(target)
+	nextSnap := draft.Snapshot{Step: target.Step, SubOp: target.SubOp}
+	s.draftHist = draft.PushHistory(s.draftHist, draft.SnapshotAt(prevSnap, nextSnap, edit))
+	if s.draftHist.Cursor.Edits == nil {
+		s.draftHist.Cursor.Edits = map[string]draft.Edit{}
+	}
+}
+
+// undoOnce applies draft.UndoHistory; when the undo stack is empty it falls
+// back to the precise previous sub-operation cursor (including the last sub-op
+// of a multi-operation step) while keeping a redo entry.
+func (s *Session) undoOnce() draft.History {
+	cur := s.cursorNow()
+	h := draft.UndoHistory(s.draftHist)
+	if !draftCursorsEqual(fold.Cursor{Step: h.Cursor.Step, SubOp: h.Cursor.SubOp}, cur) {
+		return h
+	}
+	// Fallback: compute exact previous cursor.
+	var prev fold.Cursor
+	switch {
+	case cur.SubOp > 0:
+		prev = fold.Cursor{Step: cur.Step, SubOp: cur.SubOp - 1}
+	case cur.Step > 0:
+		prev = fold.Cursor{Step: cur.Step - 1, SubOp: s.opCountAt(cur.Step-1) - 1}
+	default:
+		return h
+	}
+	curSnap := s.snapshotForCursor(cur)
+	prevSnap := s.snapshotForCursor(prev)
+	return draft.History{
+		Cursor:    prevSnap,
+		UndoStack: append([]draft.Snapshot{}, h.UndoStack...),
+		RedoStack: append(append([]draft.Snapshot{}, h.RedoStack...), curSnap),
+	}
+}
+
+func (s *Session) applyUndoHistory(h draft.History) {
+	s.draftHist = h
+	s.step, s.subOp = h.Cursor.Step, h.Cursor.SubOp
+	s.adjustments = draft.SnapshotAdjustments(h.Cursor)
+}
+
+func (s *Session) cursorSnapshot() draft.Snapshot {
+	return s.snapshotForCursor(s.cursorNow())
+}
+
+// adjustedProgram returns the embedded fold program with committed crease
+// offsets applied (same program the web workshop uses for target resolution).
+func (s *Session) adjustedProgram() ([]fold.FoldStep, error) {
+	steps, err := fold.LoadPlaneSteps(s.planeID)
+	if err != nil {
+		return nil, err
+	}
+	if len(s.adjustments) > 0 {
+		steps = fold.AdjustProgram(steps, s.adjustments)
+	}
+	return steps, nil
+}
+
+func (s *Session) resolveTarget() (*fold.InteractiveTarget, error) {
+	if s.step < 0 || s.step >= len(s.steps) {
+		return nil, nil
+	}
+	program, err := s.adjustedProgram()
+	if err != nil {
+		return nil, err
+	}
+	return fold.ResolveInteractiveTarget(s.sheet(), program, s.cursorNow())
+}
+
+func (s *Session) targetView() *TargetView {
+	t, err := s.resolveTarget()
+	if err != nil || t == nil {
+		return nil
+	}
+	sh := s.sheet()
+	tv := &TargetView{
+		Step: t.Step, SubOp: t.SubOp, OpCount: t.SubOpCount, Kind: t.Kind, Hint: t.Hint,
+		IsUnfold: t.IsUnfold, IsFlip: t.IsFlip, IsWingOpen: t.IsWingOpen,
+		GrabPoint:   [2]float64{t.GrabPoint.X, t.GrabPoint.Y},
+		TargetPoint: [2]float64{t.TargetPoint.X, t.TargetPoint.Y},
+		GrabRadius:  t.GrabRadius, SnapDistance: t.SnapDistance,
+	}
+	if sh.Width > 0 && sh.Height > 0 {
+		tv.CreaseA = [2]float64{t.CreaseA.X / sh.Width, t.CreaseA.Y / sh.Height}
+		tv.CreaseB = [2]float64{t.CreaseB.X / sh.Width, t.CreaseB.Y / sh.Height}
+	}
+	for _, poly := range t.Moving {
+		cp := make(fold.Polygon, len(poly))
+		copy(cp, poly)
+		tv.Moving = append(tv.Moving, cp)
+	}
+	return tv
 }
 
 // --- kernel calls ----------------------------------------------------------
 
 func (s *Session) resolveState() (fold.FoldState, []fold.FoldStep, error) {
-	steps, err := fold.LoadPlaneSteps(s.planeID)
+	steps, err := s.adjustedProgram()
 	if err != nil {
 		return fold.FoldState{}, nil, err
-	}
-	if len(s.adjustments) > 0 {
-		steps = fold.AdjustProgram(steps, s.adjustments)
 	}
 	state, err := fold.Replay(s.sheet(), len(steps), steps)
 	if err != nil {
@@ -642,24 +1146,85 @@ func (s *Session) resolveState() (fold.FoldState, []fold.FoldStep, error) {
 	return state, steps, nil
 }
 
-func (s *Session) runFlight() (*flightRecord, error) {
-	state, _, err := s.resolveState()
-	if err != nil {
-		return nil, err
+func cloneAdjustmentsJSON(in map[string]CreaseAdjustment) map[string]CreaseAdjustment {
+	if len(in) == 0 {
+		return nil
 	}
-	shapeKeep, err := paper.ShapeKeepForGrade(paper.GradeID(s.grade))
-	if err != nil {
-		return nil, err
+	out := make(map[string]CreaseAdjustment, len(in))
+	for k, v := range in {
+		out[k] = v
 	}
-	launch := model.Throw{Angle: s.angle, Speed: s.speed, Wind: s.wind, Crosswind: s.crosswind}
+	return out
+}
+
+func foldAdjustmentsFromJSON(in map[string]CreaseAdjustment) fold.Adjustments {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(fold.Adjustments, len(in))
+	for k, v := range in {
+		out[k] = fold.CreaseOffset{AX: v.AX, AY: v.AY, BX: v.BX, BY: v.BY}
+	}
+	return out
+}
+
+func samplesDigestHex(samples []model.Sample) (string, error) {
+	raw, err := json.Marshal(samples)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s *Session) meshRequest() MeshRequest {
+	return MeshRequest{PlaneID: s.planeID, PaperID: s.paperID, Adjustments: s.currentAdjustmentsJSON()}
+}
+
+// simulateFrozen runs the authoritative kernel pipeline for explicit frozen
+// inputs. It is shared by live throws and history reconstruction so both paths
+// use identical geometry, trim and request-digest rules.
+func simulateFrozen(planeID, paperID string, gsm float64, grade string, adjustments map[string]CreaseAdjustment, trim paper.TrimConfig, launch model.Throw) (*flight.Prepared, aero.Flight, string, string, error) {
+	pp, ok := paperdata.PaperByID(paperID)
+	if !ok {
+		return nil, aero.Flight{}, "", "", fmt.Errorf("未知纸张规格: %q", paperID)
+	}
+	if _, gerr := paper.PaperGrade(paper.GradeID(grade)); gerr != nil {
+		return nil, aero.Flight{}, "", "", fmt.Errorf("未知纸张材质: %q", grade)
+	}
+	steps, err := fold.LoadPlaneSteps(planeID)
+	if err != nil {
+		return nil, aero.Flight{}, "", "", err
+	}
+	if len(adjustments) > 0 {
+		steps = fold.AdjustProgram(steps, foldAdjustmentsFromJSON(adjustments))
+	}
+	state, err := fold.Replay(fold.Sheet{Width: pp.Width, Height: pp.Height}, len(steps), steps)
+	if err != nil {
+		return nil, aero.Flight{}, "", "", err
+	}
+	shapeKeep, err := paper.ShapeKeepForGrade(paper.GradeID(grade))
+	if err != nil {
+		return nil, aero.Flight{}, "", "", err
+	}
 	req := flight.Request{
-		Geometry: state, GSM: s.gsm, ShapeKeep: shapeKeep, Throw: launch, Model: aero.ModelLegacyV7,
+		Geometry: state, GSM: gsm, Trim: trim, ShapeKeep: shapeKeep,
+		Throw: launch, Model: aero.ModelLegacyV7,
 	}
 	prepared, err := flight.Prepare(req)
 	if err != nil {
-		return nil, err
+		return nil, aero.Flight{}, "", "", err
 	}
 	out, err := flight.Run(prepared)
+	if err != nil {
+		return nil, aero.Flight{}, "", "", err
+	}
+	return &prepared, out, req.Digest(), godot.StateDigest(state), nil
+}
+
+func (s *Session) runFlight() (*flightRecord, error) {
+	launch := model.Throw{Angle: s.angle, Speed: s.speed, Wind: s.wind, Crosswind: s.crosswind}
+	prepared, out, digest, geomDigest, err := simulateFrozen(s.planeID, s.paperID, s.gsm, s.grade, s.currentAdjustmentsJSON(), s.trim, launch)
 	if err != nil {
 		return nil, err
 	}
@@ -679,20 +1244,30 @@ func (s *Session) runFlight() (*flightRecord, error) {
 	if g, ok := s.gradeInfo(s.grade); ok {
 		gradeName = g.Name
 	}
+	samples := append([]model.Sample(nil), out.Samples...)
+	samplesDigest, err := samplesDigestHex(samples)
+	if err != nil {
+		return nil, err
+	}
 	rec := &flightRecord{
 		ID:        fmt.Sprintf("h%d-%d", s.seq, now.UnixNano()),
-		CreatedAt: now.Format(time.RFC3339),
+		CreatedAt: now.Format(time.RFC3339Nano),
 		PlaneID:   s.planeID, PlaneName: planeName,
 		PaperID: s.paperID, PaperName: pp.Name,
 		GSM: s.gsm, Grade: s.grade, GradeName: gradeName,
-		Angle: s.angle, Speed: s.speed, Wind: s.wind, Crosswind: s.crosswind,
+		Adjustments: cloneAdjustmentsJSON(s.currentAdjustmentsJSON()),
+		Trim:        s.trim,
+		Model:       string(aero.ModelLegacyV7),
+		Angle:       s.angle, Speed: s.speed, Wind: s.wind, Crosswind: s.crosswind,
 		Distance: out.Distance, Duration: out.Duration, Height: out.Height, Drift: out.Drift, Landed: out.Landed,
-		RequestDigest:  req.Digest(),
-		GeometryDigest: godot.StateDigest(state),
+		RequestDigest:  digest,
+		GeometryDigest: geomDigest,
+		SamplesDigest:  samplesDigest,
 		Aero:           prepared.Aero,
-		Samples:        append([]model.Sample(nil), out.Samples...),
+		Samples:        samples,
 		Settled:        false,
 	}
+	_ = prepared
 	return rec, nil
 }
 
@@ -726,25 +1301,103 @@ func recordToFlight(rec historyRecord) *flightRecord {
 		PlaneID: rec.PlaneID, PlaneName: rec.PlaneName,
 		PaperID: rec.PaperID, PaperName: rec.PaperName,
 		GSM: rec.GSM, Grade: rec.Grade, GradeName: rec.GradeName,
-		Angle: rec.Angle, Speed: rec.Speed, Wind: rec.Wind, Crosswind: rec.Crosswind,
+		Adjustments: cloneAdjustmentsJSON(rec.Adjustments),
+		Trim:        rec.Trim,
+		Model:       rec.Model,
+		Angle:       rec.Angle, Speed: rec.Speed, Wind: rec.Wind, Crosswind: rec.Crosswind,
 		Distance: rec.Distance, Duration: rec.Duration, Height: rec.Height, Drift: rec.Drift, Landed: rec.Landed,
-		RequestDigest: rec.RequestDigest, GeometryDigest: rec.GeometryDigest, Aero: rec.Aero,
-		Samples: rec.Samples, Settled: true,
+		RequestDigest: rec.RequestDigest, GeometryDigest: rec.GeometryDigest, SamplesDigest: rec.SamplesDigest,
+		Aero: rec.Aero, Samples: append([]model.Sample(nil), rec.Samples...), Settled: true,
 	}
 }
 
 func flightToRecord(rec *flightRecord) historyRecord {
+	modelID := rec.Model
+	if modelID == "" {
+		modelID = string(aero.ModelLegacyV7)
+	}
 	return historyRecord{
 		ID: rec.ID, CreatedAt: rec.CreatedAt,
 		FoldEngineVersion: game.CurrentFoldEngineVersion, FlightModelVersion: game.CurrentFlightModelVersion,
+		FrozenInputsVersion: FrozenInputsVersion, Model: modelID,
 		PlaneID: rec.PlaneID, PlaneName: rec.PlaneName,
 		PaperID: rec.PaperID, PaperName: rec.PaperName,
 		GSM: rec.GSM, Grade: rec.Grade, GradeName: rec.GradeName,
+		Adjustments: cloneAdjustmentsJSON(rec.Adjustments), Trim: rec.Trim,
 		Angle: rec.Angle, Speed: rec.Speed, Wind: rec.Wind, Crosswind: rec.Crosswind,
 		Distance: rec.Distance, Duration: rec.Duration, Height: rec.Height, Drift: rec.Drift, Landed: rec.Landed,
-		RequestDigest: rec.RequestDigest, GeometryDigest: rec.GeometryDigest,
-		Aero: rec.Aero, Samples: rec.Samples,
+		RequestDigest: rec.RequestDigest, GeometryDigest: rec.GeometryDigest, SamplesDigest: rec.SamplesDigest,
+		Aero: rec.Aero, Samples: append([]model.Sample(nil), rec.Samples...),
 	}
+}
+
+// replayFrozenRecord reconstructs a v2 history record from its frozen inputs,
+// verifies the geometry digest, request digest, summary and sample digest
+// against stored values, and returns a fresh authoritative flight record. Any
+// mismatch refuses replay instead of faking geometry or reusing stale meshes.
+func replayFrozenRecord(rec historyRecord) (*flightRecord, error) {
+	if rec.FrozenInputsVersion != FrozenInputsVersion {
+		return nil, fmt.Errorf("旧版记录缺少冻结输入，无法可信重建几何")
+	}
+	if err := validateHistoryAdjustments(rec.PlaneID, rec.Adjustments); err != nil {
+		return nil, err
+	}
+	if _, err := paper.ValidateTrim(rec.Trim); err != nil {
+		return nil, err
+	}
+	launch := model.Throw{Angle: rec.Angle, Speed: rec.Speed, Wind: rec.Wind, Crosswind: rec.Crosswind}
+	prepared, out, digest, geomDigest, err := simulateFrozen(rec.PlaneID, rec.PaperID, rec.GSM, rec.Grade, rec.Adjustments, rec.Trim, launch)
+	if err != nil {
+		return nil, err
+	}
+	if geomDigest != rec.GeometryDigest {
+		return nil, fmt.Errorf("几何摘要不匹配（记录 %s，重算 %s）", rec.GeometryDigest, geomDigest)
+	}
+	if digest != rec.RequestDigest {
+		return nil, fmt.Errorf("请求摘要不匹配（记录 %s，重算 %s）", rec.RequestDigest, digest)
+	}
+	const tol = 1e-8
+	if math.Abs(out.Distance-rec.Distance) > tol || math.Abs(out.Duration-rec.Duration) > tol ||
+		math.Abs(out.Height-rec.Height) > tol || math.Abs(out.Drift-rec.Drift) > tol ||
+		out.Landed != rec.Landed || len(out.Samples) != len(rec.Samples) {
+		return nil, fmt.Errorf("重算轨迹与记录摘要不一致")
+	}
+	samplesDigest, err := samplesDigestHex(out.Samples)
+	if err != nil {
+		return nil, err
+	}
+	if samplesDigest != rec.SamplesDigest {
+		return nil, fmt.Errorf("重算样本摘要不匹配（记录 %s，重算 %s）", rec.SamplesDigest, samplesDigest)
+	}
+	fresh := recordToFlight(rec)
+	fresh.Distance, fresh.Duration, fresh.Height, fresh.Drift, fresh.Landed = out.Distance, out.Duration, out.Height, out.Drift, out.Landed
+	fresh.RequestDigest, fresh.GeometryDigest, fresh.SamplesDigest = digest, geomDigest, samplesDigest
+	fresh.Aero = prepared.Aero
+	fresh.Samples = append([]model.Sample(nil), out.Samples...)
+	fresh.Settled = true
+	return fresh, nil
+}
+
+// ActiveFlightOutcome rebuilds the currently active flight outcome from the
+// session's authoritative state (used by the bridge to re-emit real samples
+// after a failed action invalidated its caches; never returns stale UI bytes).
+func (s *Session) ActiveFlightOutcome() *FlightOutcome {
+	if s.lastFlight == nil {
+		return nil
+	}
+	return &FlightOutcome{
+		ID: s.lastFlight.ID, View: *s.flightView(s.lastFlight),
+		Samples:       append([]model.Sample(nil), s.lastFlight.Samples...),
+		RequestDigest: s.lastFlight.RequestDigest, GeometryDigest: s.lastFlight.GeometryDigest,
+		MeshReq: s.meshRequestForRecord(s.lastFlight),
+	}
+}
+
+func (s *Session) meshRequestForRecord(rec *flightRecord) MeshRequest {
+	if rec == nil {
+		return s.meshRequest()
+	}
+	return MeshRequest{PlaneID: rec.PlaneID, PaperID: rec.PaperID, Adjustments: cloneAdjustmentsJSON(rec.Adjustments)}
 }
 
 // cancelToken invalidates outstanding throws when leaving a flight unsettled,
@@ -779,15 +1432,19 @@ func (s *Session) view() StateView {
 			BulkDensity:  prof.BulkDensity,
 		}
 	}
+	complete := s.isFoldComplete()
 	v := StateView{
 		Screen:  s.screen,
 		PlaneID: s.planeID, PlaneName: planeName, PlaneStepCount: s.totalSteps,
 		PaperID: s.paperID, PaperName: pp.Name, PaperWidth: pp.Width, PaperHeight: pp.Height,
 		GSM: s.gsm, Grade: s.grade, GradeName: gradeName, GradeHint: gradeHint, Material: mat,
-		Step: s.step, TotalSteps: s.totalSteps,
-		HasPrev: s.step > 0, HasNext: s.step < s.totalSteps, FoldComplete: s.totalSteps > 0 && s.step == s.totalSteps,
+		Step: s.step, SubOp: s.subOp, TotalSteps: s.totalSteps,
+		HasPrev: !(s.step == 0 && s.subOp == 0), HasNext: !complete,
+		CanUndo: len(s.draftHist.UndoStack) > 0, CanRedo: len(s.draftHist.RedoStack) > 0,
+		FoldComplete:    complete,
 		Adjustments:     s.currentAdjustmentsJSON(),
 		Throw:           ThrowView{Angle: s.angle, Speed: s.speed, Wind: s.wind, Crosswind: s.crosswind},
+		Trim:            s.trim,
 		Bounds:          BoundsView{MinAngle: MinAngle, MaxAngle: MaxAngle, MinSpeed: MinSpeed, MaxSpeed: MaxSpeed, MaxWind: MaxWind, MaxCrosswind: MaxCrosswind},
 		History:         make([]HistorySummary, 0, len(s.history)),
 		HistoryArchived: s.archived,
@@ -800,21 +1457,40 @@ func (s *Session) view() StateView {
 		Notice: s.notice, NoticeTone: s.noticeTone,
 		FoldEngineVersion: game.CurrentFoldEngineVersion, FlightModelVer: game.CurrentFlightModelVersion,
 	}
+	target := s.targetView()
+	v.Target = target
 	if s.step >= 0 && s.step < len(s.steps) {
 		st := s.steps[s.step]
-		opCount := 1
+		opCount := s.opCountAt(s.step)
 		kind := st.Kind
-		if len(st.Operations) > 0 {
-			opCount = len(st.Operations)
-			if kind == "" {
-				kind = st.Operations[0].Kind
+		ops := st.Operations
+		if len(ops) == 0 {
+			opKind := st.FoldOperation.Kind
+			if opKind != "" {
+				kind = opKind
+			}
+		} else {
+			sub := s.subOp
+			if sub >= len(ops) {
+				sub = len(ops) - 1
+			}
+			if ops[sub].Kind != "" {
+				kind = ops[sub].Kind
 			}
 		}
 		sv := &StepView{
-			Index: s.step, Title: st.Title, Description: st.Description,
+			Index: s.step, SubOp: s.subOp, Title: st.Title, Description: st.Description,
 			Kind: kind, Unfold: st.Unfold, OpCount: opCount,
 		}
-		if a, b, err := fold.Line(st.FoldBoundary, s.sheet()); err == nil && sh.Width > 0 && sh.Height > 0 {
+		if target != nil {
+			sv.HasLine = true
+			sv.LineA = target.CreaseA
+			sv.LineB = target.CreaseB
+			sv.Kind = target.Kind
+			if sv.Kind == "" {
+				sv.Kind = kind
+			}
+		} else if a, b, err := fold.Line(st.FoldBoundary, sh); err == nil && sh.Width > 0 && sh.Height > 0 {
 			sv.HasLine = true
 			sv.LineA = [2]float64{a.X / sh.Width, a.Y / sh.Height}
 			sv.LineB = [2]float64{b.X / sh.Width, b.Y / sh.Height}
@@ -826,6 +1502,12 @@ func (s *Session) view() StateView {
 	}
 	for _, rec := range s.history {
 		v.History = append(v.History, summaryOf(rec))
+	}
+	for _, lv := range s.legacyViews {
+		v.History = append(v.History, lv)
+	}
+	for _, qv := range s.quarantineViews {
+		v.History = append(v.History, qv)
 	}
 	return v
 }
@@ -884,6 +1566,15 @@ func (a Action) only(allowed ...string) error {
 	if err := check("crosswind", a.Crosswind != nil); err != nil {
 		return err
 	}
+	if err := check("trim", a.Trim != nil); err != nil {
+		return err
+	}
+	if err := check("dragStart", a.DragStart != nil); err != nil {
+		return err
+	}
+	if err := check("dragEnd", a.DragEnd != nil); err != nil {
+		return err
+	}
 	if err := check("id", a.ID != ""); err != nil {
 		return err
 	}
@@ -912,15 +1603,42 @@ func ValidateThrow(t ThrowView) error {
 	return nil
 }
 
-// Act applies one action and returns the new view plus any newly active
-// flight samples. On error the session state is unchanged.
+// SetPersist installs the persistence callback invoked inside the Act
+// transaction whenever an action reports Dirty. A callback error rolls back
+// the entire session (state, storage snapshot, tokens, history, draft).
+func (s *Session) SetPersist(fn func(map[string]string) error) { s.persist = fn }
+
+// Act applies one action as an atomic transaction: state, in-memory storage,
+// tokens and history are snapshotted first; any error (including persistence
+// failure) restores the complete snapshot so a failed action has no effect,
+// and retrying it applies and persists exactly once.
 func (s *Session) Act(a Action) (Outcome, error) {
+	snap := s.clone()
+	out, err := s.actInner(a)
+	if err != nil {
+		s.restore(snap)
+		return Outcome{State: s.view()}, err
+	}
+	if out.Dirty && s.persist != nil {
+		entries := s.StorageSnapshot()
+		if perr := s.persist(entries); perr != nil {
+			s.restore(snap)
+			return Outcome{State: s.view()}, fmt.Errorf("存档保存失败，操作已回滚: %w", perr)
+		}
+	}
+	return out, nil
+}
+
+func (s *Session) actInner(a Action) (Outcome, error) {
 	s.clearNotice()
-	prevScreen := s.screen
-	prevFlight := s.lastFlight
 	out := Outcome{}
 	var err error
 	dirty := false
+	dragAccepted := false
+	dragRejected := false
+	dragStatus := ""
+	dragProgress := 0.0
+	dragMessage := ""
 
 	switch a.Type {
 	case "open_plane":
@@ -935,7 +1653,9 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		s.planeID = info.ID
 		s.loadSteps()
 		s.step = 0
+		s.subOp = 0
 		s.adjustments = nil
+		s.trim = paper.TrimConfig{}
 		s.draftHist = draft.CreateHistory()
 		s.screen = ScreenPaper
 		s.lastFlight = nil
@@ -983,7 +1703,9 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		}
 		s.screen = ScreenFold
 		s.step = 0
+		s.subOp = 0
 		s.adjustments = nil
+		s.trim = paper.TrimConfig{}
 		s.draftHist = draft.CreateHistory()
 		s.lastFlight = nil
 		s.cancelToken()
@@ -1015,12 +1737,23 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		s.angle, s.speed = d.Angle, d.Speed
 		s.loadSteps()
 		s.draftHist = d.History
-		s.adjustments = draft.SnapshotAdjustments(d.History.Cursor)
-		s.step = d.History.Cursor.Step
-		if s.step < 0 || s.step > s.totalSteps {
+		curStep, curSub := d.History.Cursor.Step, d.History.Cursor.SubOp
+		if curStep < 0 || curStep > s.totalSteps || curSub < 0 {
 			err = fmt.Errorf("草稿步数越界")
 			break
 		}
+		if curStep == s.totalSteps {
+			if curSub != 0 {
+				err = fmt.Errorf("草稿游标越界")
+				break
+			}
+		} else if curSub >= s.opCountAt(curStep) {
+			err = fmt.Errorf("草稿子操作越界")
+			break
+		}
+		s.step, s.subOp = curStep, curSub
+		s.adjustments = draft.SnapshotAdjustments(d.History.Cursor)
+		s.draftHist.Cursor = s.snapshotForCursor(s.cursorNow())
 		s.screen = ScreenFold
 		s.lastFlight = nil
 		s.cancelToken()
@@ -1033,11 +1766,17 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			err = fmt.Errorf("当前不在折纸界面")
 			break
 		}
-		if s.step >= s.totalSteps {
+		if s.isFoldComplete() {
 			err = fmt.Errorf("已完成全部折序")
 			break
 		}
-		s.advanceFold(s.step + 1)
+		ns, no := draft.NextCursor(s.step, s.subOp, s.steps)
+		next := fold.Cursor{Step: ns, SubOp: no}
+		if fold.CursorsEqual(next, s.cursorNow()) {
+			err = fmt.Errorf("已完成全部折序")
+			break
+		}
+		s.moveCursorTo(next, nil)
 		if err = s.saveDraft(); err == nil {
 			dirty = true
 		}
@@ -1049,14 +1788,50 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			err = fmt.Errorf("当前不在折纸界面")
 			break
 		}
-		if s.step <= 0 {
+		if s.step == 0 && s.subOp == 0 {
 			err = fmt.Errorf("已在第一步")
 			break
 		}
-		s.advanceFold(s.step - 1)
+		s.applyUndoHistory(s.undoOnce())
 		if err = s.saveDraft(); err == nil {
 			dirty = true
 		}
+	case "fold_undo":
+		if err = a.only(); err != nil {
+			break
+		}
+		if s.screen != ScreenFold {
+			err = fmt.Errorf("当前不在折纸界面")
+			break
+		}
+		h := draft.UndoHistory(s.draftHist)
+		if draftCursorsEqual(fold.Cursor{Step: h.Cursor.Step, SubOp: h.Cursor.SubOp}, s.cursorNow()) {
+			err = fmt.Errorf("没有可撤销的折纸步骤")
+			break
+		}
+		s.applyUndoHistory(h)
+		if err = s.saveDraft(); err == nil {
+			dirty = true
+		}
+		s.setNotice("已撤销到上一步（草稿已保存）", "info")
+	case "fold_redo":
+		if err = a.only(); err != nil {
+			break
+		}
+		if s.screen != ScreenFold {
+			err = fmt.Errorf("当前不在折纸界面")
+			break
+		}
+		h := draft.RedoHistory(s.draftHist)
+		if draftCursorsEqual(fold.Cursor{Step: h.Cursor.Step, SubOp: h.Cursor.SubOp}, s.cursorNow()) {
+			err = fmt.Errorf("没有可重做的折纸步骤")
+			break
+		}
+		s.applyUndoHistory(h)
+		if err = s.saveDraft(); err == nil {
+			dirty = true
+		}
+		s.setNotice("已重做到下一步（草稿已保存）", "info")
 	case "fold_step":
 		if err = a.only("step"); err != nil {
 			break
@@ -1069,8 +1844,9 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			err = fmt.Errorf("折序步数越界")
 			break
 		}
-		if *a.Step != s.step {
-			s.advanceFold(*a.Step)
+		target := fold.Cursor{Step: *a.Step, SubOp: 0}
+		if !fold.CursorsEqual(target, s.cursorNow()) {
+			s.moveCursorTo(target, nil)
 			if err = s.saveDraft(); err == nil {
 				dirty = true
 			}
@@ -1083,17 +1859,114 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			err = fmt.Errorf("当前不在折纸界面")
 			break
 		}
-		s.advanceFold(0)
+		s.step, s.subOp = 0, 0
 		s.adjustments = nil
+		s.draftHist = draft.CreateHistory()
 		if err = s.saveDraft(); err == nil {
 			dirty = true
 		}
 		s.setNotice("已重置折序并更新草稿", "info")
+	case "fold_drag":
+		if err = a.only("dragStart", "dragEnd"); err != nil {
+			break
+		}
+		if s.screen != ScreenFold {
+			err = fmt.Errorf("当前不在折纸界面")
+			break
+		}
+		if a.DragStart == nil || a.DragEnd == nil {
+			err = fmt.Errorf("缺少拖拽起止坐标")
+			break
+		}
+		if s.isFoldComplete() {
+			err = fmt.Errorf("已完成全部折序，没有可拖动的折痕")
+			break
+		}
+		for i, pt := range []*[2]float64{a.DragStart, a.DragEnd} {
+			if !game.Finite((*pt)[0]) || !game.Finite((*pt)[1]) {
+				err = fmt.Errorf("拖拽坐标必须是有限数")
+				break
+			}
+			if (*pt)[0] < -0.01 || (*pt)[0] > 1.01 || (*pt)[1] < -0.01 || (*pt)[1] > 1.01 {
+				err = fmt.Errorf("拖拽位置在纸张之外（第 %d 个坐标）", i+1)
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+		target, terr := s.resolveTarget()
+		if terr != nil {
+			err = terr
+			break
+		}
+		if target == nil {
+			err = fmt.Errorf("当前没有可拖动的折痕目标")
+			break
+		}
+		sh := s.sheet()
+		startPt := fold.Point{X: a.DragStart[0] * sh.Width, Y: a.DragStart[1] * sh.Height}
+		endPt := fold.Point{X: a.DragEnd[0] * sh.Width, Y: a.DragEnd[1] * sh.Height}
+		if !fold.IsGrabHit(target, startPt) {
+			dragRejected = true
+			dragStatus = string(fold.DragIdle)
+			dragMessage = "未抓到可拖动的纸角/纸边，未改变任何折痕"
+			s.setNotice(dragMessage, "info")
+			break
+		}
+		ev := fold.EvaluateDrag(target, startPt, endPt)
+		dragStatus = string(ev.Status)
+		dragProgress = ev.Progress
+		if !ev.ShouldCommit {
+			dragRejected = true
+			dragMessage = fmt.Sprintf("未到折叠位置（进度 %.0f%%），保持当前步骤", ev.Progress*100)
+			s.setNotice(dragMessage, "info")
+			break
+		}
+		ns, no := draft.NextCursor(s.step, s.subOp, s.steps)
+		next := fold.Cursor{Step: ns, SubOp: no}
+		var edit *draft.Edit
+		quality := 1.0
+		if !target.IsFlip && !target.IsUnfold {
+			quality = fold.FoldAccuracy(target, startPt, endPt)
+			edit = &draft.Edit{Score: quality}
+			dx := endPt.X - target.TargetPoint.X
+			dy := endPt.Y - target.TargetPoint.Y
+			if _, offset, ok := fold.OffsetFromMiss(sh, target.Step, target.SubOp,
+				fold.CreaseOffset{AX: dx, AY: dy, BX: dx, BY: dy}); ok {
+				key := fold.AdjustmentKey(target.Step, target.SubOp)
+				cand := cloneFoldAdjustments(s.adjustments)
+				if cand == nil {
+					cand = fold.Adjustments{}
+				}
+				cand[key] = offset
+				adjProg := fold.AdjustProgram(s.steps, cand)
+				if _, rerr := fold.Replay(sh, len(adjProg), adjProg); rerr == nil {
+					// Commit the miss as real geometry, mirroring web commitWorkshopFold.
+					s.adjustments = cand
+					edit.Offset = &draft.Offset{AX: offset.AX, AY: offset.AY, BX: offset.BX, BY: offset.BY}
+				}
+			}
+		}
+		s.moveCursorTo(next, edit)
+		if err = s.saveDraft(); err == nil {
+			dirty = true
+		}
+		dragAccepted = true
+		if target.IsFlip {
+			s.setNotice("翻面完成（草稿已保存）", "info")
+		} else if target.IsUnfold {
+			s.setNotice("展开完成（草稿已保存）", "info")
+		} else if edit != nil && edit.Offset != nil {
+			s.setNotice(fmt.Sprintf("折叠已记录：折痕精度 %.0f%%，偏差已写入真实几何", quality*100), "info")
+		} else {
+			s.setNotice(fmt.Sprintf("折叠已记录：折痕精度 %.0f%%", quality*100), "info")
+		}
 	case "to_launch":
 		if err = a.only(); err != nil {
 			break
 		}
-		if s.screen != ScreenFold || s.step != s.totalSteps {
+		if s.screen != ScreenFold || !s.isFoldComplete() {
 			err = fmt.Errorf("完成全部折序后才能进入发射台")
 			break
 		}
@@ -1123,6 +1996,24 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			break
 		}
 		s.angle, s.speed, s.wind, s.crosswind = t.Angle, t.Speed, t.Wind, t.Crosswind
+	case "set_trim":
+		if err = a.only("trim"); err != nil {
+			break
+		}
+		if s.screen != ScreenLaunch {
+			err = fmt.Errorf("只能在发射台调整机翼调校")
+			break
+		}
+		if a.Trim == nil {
+			err = fmt.Errorf("缺少调校参数")
+			break
+		}
+		validated, verr := paper.ValidateTrim(*a.Trim)
+		if verr != nil {
+			err = verr
+			break
+		}
+		s.trim = validated
 	case "throw":
 		if err = a.only(); err != nil {
 			break
@@ -1131,7 +2022,7 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			err = fmt.Errorf("只能在发射台投掷")
 			break
 		}
-		if s.step != s.totalSteps || s.totalSteps == 0 {
+		if !s.isFoldComplete() || s.totalSteps == 0 {
 			err = fmt.Errorf("请先完成全部折序")
 			break
 		}
@@ -1261,22 +2152,48 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		var found *historyRecord
 		for i := range s.history {
 			if s.history[i].ID == a.ID {
-				found = &s.history[i]
+				rec := s.history[i]
+				found = &rec
 				break
 			}
 		}
 		if found == nil {
+			for _, lv := range s.legacyViews {
+				if lv.ID == a.ID {
+					err = fmt.Errorf("该记录为旧版只读格式，缺少冻结折痕/调校输入，无法可信重建几何，已拒绝回放")
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
+			for _, qv := range s.quarantineViews {
+				if qv.ID == a.ID {
+					err = fmt.Errorf("该记录已隔离只读保留（%s），无法回放", qv.Reason)
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
 			err = fmt.Errorf("历史记录不存在: %q", a.ID)
+			break
+		}
+		fresh, rerr := replayFrozenRecord(*found)
+		if rerr != nil {
+			err = fmt.Errorf("历史记录无法可信回放: %w", rerr)
 			break
 		}
 		s.planeID, s.paperID, s.gsm, s.grade = found.PlaneID, found.PaperID, found.GSM, found.Grade
 		s.angle, s.speed, s.wind, s.crosswind = found.Angle, found.Speed, found.Wind, found.Crosswind
+		s.adjustments = foldAdjustmentsFromJSON(found.Adjustments)
+		s.trim = found.Trim
 		s.loadSteps()
 		s.step = s.totalSteps
-		s.adjustments = nil
-		s.lastFlight = recordToFlight(*found)
+		s.subOp = 0
+		s.lastFlight = fresh
 		s.screen = ScreenFlight
-		s.setNotice("正在重播历史记录", "info")
+		s.setNotice("正在重播历史记录（已校验几何、请求与样本摘要）", "info")
 	case "discard_draft":
 		if err = a.only(); err != nil {
 			break
@@ -1291,6 +2208,7 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		s.draftHist = draft.CreateHistory()
 		if s.screen == ScreenFold {
 			s.step = 0
+			s.subOp = 0
 			s.adjustments = nil
 		}
 		dirty = true
@@ -1299,27 +2217,43 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		if err = a.only(); err != nil {
 			break
 		}
-		res := game.DeleteCurrent(s.store, historyCurrentKey(), historyCandidateKeys())
-		if res.Err != nil {
-			err = res.Err
+		if len(s.history) == 0 && len(s.legacyRaw) == 0 && len(s.quarantined) == 0 {
 			break
 		}
+		hadRaw := len(s.legacyRaw) > 0 || len(s.quarantined) > 0
 		s.history = nil
-		s.historyCorrupt = false
+		if hadRaw {
+			// Deletes only current valid records; legacy/quarantined evidence is
+			// rewritten into the v2 envelope untouched.
+			if err = s.saveHistory(); err != nil {
+				break
+			}
+			s.setNotice("已清空当前版本飞行记录；旧版/隔离记录只读保留", "info")
+		} else {
+			res := game.DeleteCurrent(s.store, historyCurrentKey(), historyCandidateKeys())
+			if res.Err != nil {
+				err = res.Err
+				break
+			}
+			s.historyCorrupt = false
+			s.setNotice("已清空当前版本飞行历史", "info")
+		}
 		dirty = true
-		s.setNotice("已清空当前版本飞行历史", "info")
 	default:
 		err = fmt.Errorf("未知动作: %q", a.Type)
 	}
 	if err != nil {
-		// Roll back any partial mutation by restoring the previous view screen/active flight.
-		s.screen = prevScreen
-		s.lastFlight = prevFlight
+		// The Act wrapper restores the complete pre-action snapshot.
 		return Outcome{State: s.view()}, err
 	}
 	s.loadDraftQuiet()
 	out.State = s.view()
 	out.Dirty = dirty
+	out.DragAccepted = dragAccepted
+	out.DragRejected = dragRejected
+	out.DragStatus = dragStatus
+	out.DragProgress = dragProgress
+	out.DragMessage = dragMessage
 	// Emit samples once when a new flight becomes active (throw or history
 	// replay); settle/replay_last keep the same flight token.
 	if (a.Type == "throw" || a.Type == "replay_history") && s.lastFlight != nil {
@@ -1327,6 +2261,7 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			ID: s.lastFlight.ID, View: *s.flightView(s.lastFlight),
 			Samples:       append([]model.Sample(nil), s.lastFlight.Samples...),
 			RequestDigest: s.lastFlight.RequestDigest, GeometryDigest: s.lastFlight.GeometryDigest,
+			MeshReq: s.meshRequestForRecord(s.lastFlight),
 		}
 	}
 	// The active samples live only while the flight/result screens show this
@@ -1338,7 +2273,7 @@ func (s *Session) Act(a Action) (Outcome, error) {
 	}
 	// History loading corruption notice (once per session until cleared).
 	if s.historyCorrupt && s.notice == "" {
-		out.State.Notice = "历史记录文件损坏或版本不符，已忽略损坏内容（原数据未改动）"
+		out.State.Notice = "发现旧版或损坏的历史记录，已隔离只读保留原始数据，不混入当前历史且不可回放"
 		out.State.NoticeTone = "warn"
 	} else if len(s.archived) > 0 && s.notice == "" {
 		out.State.Notice = "发现旧版本飞行记录，已只读保留，不混入当前历史"
@@ -1390,6 +2325,105 @@ func (s *Session) geometryDigestHex() string {
 	raw, _ := json.Marshal(state)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// --- transaction snapshot helpers -----------------------------------------
+
+func cloneHistoryRecords(in []historyRecord) []historyRecord {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]historyRecord, len(in))
+	for i, r := range in {
+		cp := r
+		cp.Adjustments = cloneAdjustmentsJSON(r.Adjustments)
+		cp.Samples = append([]model.Sample(nil), r.Samples...)
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneDraftSnapshot(sn draft.Snapshot) draft.Snapshot {
+	cp := sn
+	if sn.Edits != nil {
+		edits := make(map[string]draft.Edit, len(sn.Edits))
+		for k, e := range sn.Edits {
+			if e.Offset != nil {
+				o := *e.Offset
+				e.Offset = &o
+			}
+			edits[k] = e
+		}
+		cp.Edits = edits
+	} else {
+		cp.Edits = map[string]draft.Edit{}
+	}
+	return cp
+}
+
+func cloneDraftHistory(h draft.History) draft.History {
+	out := draft.History{Cursor: cloneDraftSnapshot(h.Cursor)}
+	if h.UndoStack != nil {
+		out.UndoStack = make([]draft.Snapshot, len(h.UndoStack))
+		for i, sn := range h.UndoStack {
+			out.UndoStack[i] = cloneDraftSnapshot(sn)
+		}
+	}
+	if h.RedoStack != nil {
+		out.RedoStack = make([]draft.Snapshot, len(h.RedoStack))
+		for i, sn := range h.RedoStack {
+			out.RedoStack[i] = cloneDraftSnapshot(sn)
+		}
+	}
+	return out
+}
+
+func cloneDraftView(d draft.WorkshopDraft) draft.WorkshopDraft {
+	cp := d
+	cp.History = cloneDraftHistory(d.History)
+	return cp
+}
+
+func cloneFoldAdjustments(in fold.Adjustments) fold.Adjustments {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(fold.Adjustments, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Session) clone() *Session {
+	cp := *s
+	cp.store = game.NewMemStorageFrom(s.StorageSnapshot())
+	cp.steps = append([]fold.FoldStep(nil), s.steps...)
+	cp.adjustments = cloneFoldAdjustments(s.adjustments)
+	cp.draftHist = cloneDraftHistory(s.draftHist)
+	cp.history = cloneHistoryRecords(s.history)
+	cp.legacyRaw = append([]json.RawMessage(nil), s.legacyRaw...)
+	cp.legacyViews = append([]HistorySummary(nil), s.legacyViews...)
+	cp.quarantined = append([]quarantinedRecord(nil), s.quarantined...)
+	cp.quarantineViews = append([]HistorySummary(nil), s.quarantineViews...)
+	cp.archived = append([]string(nil), s.archived...)
+	if s.lastFlight != nil {
+		lf := *s.lastFlight
+		lf.Samples = append([]model.Sample(nil), s.lastFlight.Samples...)
+		lf.Adjustments = cloneAdjustmentsJSON(s.lastFlight.Adjustments)
+		cp.lastFlight = &lf
+	}
+	cp.tokens = s.tokens.Clone()
+	cp.appState = s.appState
+	cp.appState.Tokens = cp.tokens
+	cp.draftView = cloneDraftView(s.draftView)
+	return &cp
+}
+
+func (s *Session) restore(snap *Session) {
+	persist := s.persist
+	*s = *snap
+	s.persist = persist
 }
 
 // View returns the current presentation snapshot (used by adapters and tests).

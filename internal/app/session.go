@@ -191,3 +191,14 @@ func (t *TokenSource) CurrentThrow() uint64 { return t.throw }
 
 // SessionID is the current session token.
 func (t *TokenSource) SessionID() uint64 { return t.session }
+
+// Clone returns an independent copy of the token source. It is used by
+// transactional controllers that roll back state (including tokens) when a
+// persistent action fails.
+func (t *TokenSource) Clone() *TokenSource {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}

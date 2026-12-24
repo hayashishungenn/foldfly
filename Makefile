@@ -12,6 +12,7 @@ UNAME_M := $(shell uname -m)
 KERNEL_GCFLAGS :=
 ifeq ($(UNAME_S)-$(UNAME_M),Darwin-arm64)
 KERNEL_GCFLAGS := -gcflags=foldfly/internal/...=-d=fmahash=n
+TOOLS_GCFLAGS := -gcflags=foldfly/...=-d=fmahash=n
 endif
 GODOT_MACOS ?= $(shell if [ -n "$$GODOT_BIN" ]; then echo "$$GODOT_BIN"; elif [ -x /Applications/Godot.app/Contents/MacOS/Godot ]; then echo /Applications/Godot.app/Contents/MacOS/Godot; else command -v godot; fi)
 
@@ -61,7 +62,7 @@ devserver-app: build-app
 
 numprobe:
 	mkdir -p $(NP_DIR) build
-	go run ./cmd/tools/numprobe > $(NP_DIR)/native.jsonl
+	go run $(TOOLS_GCFLAGS) ./cmd/tools/numprobe > $(NP_DIR)/native.jsonl
 	GOOS=js GOARCH=wasm go build -trimpath -o build/numprobe.wasm ./cmd/tools/numprobe
 	env -i PATH="$$PATH" bash $(GO_WASM_EXEC) build/numprobe.wasm > $(NP_DIR)/wasm.jsonl
 	npx vite-node scripts/numprobe.ts $(NP_DIR)/js.jsonl
@@ -72,13 +73,13 @@ geomarea:
 
 golden-probe: geomarea
 	mkdir -p tests/golden/g3-geometry
-	go run ./cmd/tools/golden-probe > tests/golden/g3-geometry/probe.json
+	go run $(TOOLS_GCFLAGS) ./cmd/tools/golden-probe > tests/golden/g3-geometry/probe.json
 
 calibrate-go:
-	go run ./cmd/tools/calibrate
+	go run $(TOOLS_GCFLAGS) ./cmd/tools/calibrate
 
 flight3d-validation:
-	go run ./cmd/tools/flight3d-validation
+	go run $(TOOLS_GCFLAGS) ./cmd/tools/flight3d-validation
 
 e2e-g2:
 	npx playwright test --config=playwright.g2.config.ts
@@ -142,7 +143,7 @@ godot-storage-test-macos:
 # Headless end-to-end scene playthrough (real Buttons/HSliders, 100 rounds).
 godot-playthrough-macos:
 	rm -rf /tmp/foldfly-test-playthrough
-	FOLDFLY_SAVE_DIR=/tmp/foldfly-test-playthrough "$(GODOT_MACOS)" --headless --path godot --script res://tests/playthrough.gd
+	FOLDFLY_REDUCE_MOTION=1 FOLDFLY_SAVE_DIR=/tmp/foldfly-test-playthrough "$(GODOT_MACOS)" --headless --path godot --script res://tests/playthrough.gd
 
 godot-test-macos: godot-probe-macos godot-probe-main-macos godot-storage-test-macos godot-playthrough-macos
 
@@ -155,4 +156,4 @@ godot-export-macos: godot-bridge-macos
 	codesign --verify --deep --strict build/desktop-macos/FoldFly.app
 
 godot-dmg-macos: godot-export-macos
-	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64.dmg
+	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64-v1.1.0.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64-v1.1.0.dmg
