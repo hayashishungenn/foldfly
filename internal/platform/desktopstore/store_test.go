@@ -985,6 +985,11 @@ func TestSameStoreConcurrentSaveLoadRecover(t *testing.T) {
 				}
 				_ = s.Load()
 				_ = s.Recover()
+				_ = s.Locked()
+				_ = s.ReadOnly()
+				_ = s.Backend()
+				_ = s.LockError()
+				_ = s.LegacyLock()
 				s.SetHook(nil)
 			}
 		}(w)
@@ -1454,5 +1459,319 @@ func TestMarkerClearDirSyncFailureKeepsEvidenceAndFreeze(t *testing.T) {
 			t.Fatalf("marker should be gone after second recover: %v", err)
 		}
 		s.Close()
+	})
+}
+
+// M7: durable marker metadata must survive reload/reconstruction; archive
+// directory-sync failure must restore the marker path (no silent unfreeze);
+// reinstall sync failure cannot be reported as success.
+func TestPendingMarkerMetadataAndArchiveSyncTruth(t *testing.T) {
+	t.Run("metadata_preserved_on_reload_and_reconstruct", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		at := time.Date(2026, 12, 25, 1, 2, 3, 456, time.UTC)
+		s.Now = func() time.Time { return at }
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		if r := s.Save(map[string]string{"v": "2"}); !r.OK {
+			t.Fatal(r)
+		}
+		entries := map[string]string{"v": "3"}
+		_ = entries
+		s.SetHook(func(stage string) error {
+			if stage == "verify_final" {
+				return errors.New("injected-verify")
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "3"})
+		s.SetHook(nil)
+		if r.Status != SaveStatusUnconfirmed {
+			t.Fatalf("setup unconfirmed failed: %+v", r)
+		}
+		markerPath := filepath.Join(dir, PendingName)
+		rawBefore, err := os.ReadFile(markerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m pendingMarker
+		if err := json.Unmarshal(rawBefore, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.PrevMainSHA256 == "" || m.PrevBackupSHA256 == "" || m.CreatedAt != markerTimeText(at) {
+			t.Fatalf("marker missing metadata: %+v", m)
+		}
+		s.Close()
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.Frozen || l.PendingDigest != m.EntriesDigest {
+			t.Fatalf("reload must freeze with marker: %+v", l)
+		}
+		// On-disk read path returns exact original bytes.
+		if got := s2.pendingMarkerRawLocked(); !bytes.Equal(got, rawBefore) {
+			t.Fatalf("pendingMarkerRawLocked changed on-disk marker bytes")
+		}
+		// Fallback reconstruction (marker unreadable/removed) preserves metadata.
+		if err := os.Remove(markerPath); err != nil {
+			t.Fatal(err)
+		}
+		got := s2.pendingMarkerRawLocked()
+		var m2 pendingMarker
+		if err := json.Unmarshal(got, &m2); err != nil {
+			t.Fatalf("reconstructed marker invalid: %v raw=%q", err, got)
+		}
+		if m2.CreatedAt != m.CreatedAt || m2.PrevMainSHA256 != m.PrevMainSHA256 || m2.PrevBackupSHA256 != m.PrevBackupSHA256 || m2.EntriesDigest != m.EntriesDigest || m2.RawSHA256 != m.RawSHA256 {
+			t.Fatalf("reconstructed marker lost metadata: got %+v want %+v", m2, m)
+		}
+		s2.Close()
+	})
+	t.Run("archive_dir_sync_failure_restores_marker_and_keeps_frozen", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		at := time.Unix(1798101234, 0).UTC()
+		s.Now = func() time.Time { return at }
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.SetHook(func(stage string) error {
+			if stage == "verify_final" {
+				return errors.New("injected-verify")
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.Status != SaveStatusUnconfirmed {
+			t.Fatalf("setup failed: %+v", r)
+		}
+		markerPath := filepath.Join(dir, PendingName)
+		markerBefore, err := os.ReadFile(markerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetHook(func(stage string) error {
+			if stage == "archive_marker_dir_sync" {
+				return errors.New("injected-archive-dir-sync")
+			}
+			return nil
+		})
+		acc := s.AcceptCurrent()
+		s.SetHook(nil)
+		if acc.OK || acc.Accepted || !acc.Frozen || !acc.NeedsRecovery || !strings.Contains(acc.Error, "已恢复待确认标记") {
+			t.Fatalf("archive sync failure must fail frozen and restore marker: %+v", acc)
+		}
+		nowMarker, err := os.ReadFile(markerPath)
+		if err != nil || !bytes.Equal(nowMarker, markerBefore) {
+			t.Fatalf("marker path not restored byte-identically: err=%v got=%q", err, nowMarker)
+		}
+		if p, _ := s.PendingInfo(); !p {
+			t.Fatal("archive sync failure cleared in-memory pending")
+		}
+		if r2 := s.Save(map[string]string{"v": "3"}); r2.Status != SaveStatusFrozen {
+			t.Fatalf("store must stay frozen after archive sync failure: %+v", r2)
+		}
+		// Retry succeeds and archives marker as evidence.
+		acc2 := s.AcceptCurrent()
+		if !acc2.OK || !acc2.Accepted || acc2.Frozen {
+			t.Fatalf("accept retry should succeed: %+v", acc2)
+		}
+		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+			t.Fatalf("marker path should be gone after successful accept: %v", err)
+		}
+		entries, _ := os.ReadDir(dir)
+		found := false
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "foldfly_save.pending-resolved-") {
+				raw := mustRead(t, filepath.Join(dir, e.Name()))
+				if raw == string(markerBefore) {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatal("accepted marker evidence archive missing or altered")
+		}
+		s.Close()
+	})
+	t.Run("reinstall_sync_failure_not_reported_as_success", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.SetHook(func(stage string) error {
+			switch stage {
+			case "marker_dir_sync", "marker_clear_dir_sync", "marker_reinstall_dir_sync":
+				return errors.New("injected-" + stage)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusFrozen || !r.Frozen || !r.NeedsRecovery {
+			t.Fatalf("multi sync failure must freeze: %+v", r)
+		}
+		if !strings.Contains(r.Error, "无法恢复标记证据") {
+			t.Fatalf("error must not claim evidence was durably restored: %q", r.Error)
+		}
+		if p, _ := s.PendingInfo(); !p {
+			t.Fatal("in-memory pending missing after reinstall sync failure")
+		}
+		if r2 := s.Save(map[string]string{"v": "3"}); r2.Status != SaveStatusFrozen {
+			t.Fatalf("save after reinstall sync failure must remain frozen: %+v", r2)
+		}
+		s.Close()
+	})
+	t.Run("restore_dir_sync_failure_keeps_frozen_and_retry_no_duplicate_conflict", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		if r := s.Save(map[string]string{"v": "2"}); !r.OK {
+			t.Fatal(r)
+		}
+		mainPath := filepath.Join(dir, SaveName)
+		bakPath := filepath.Join(dir, BackupName)
+		// Make main differ from backup so conflict evidence is created.
+		writeFile(t, mainPath, `{"schema":1,"savedAt":"conflict","entries":{"v":"conflict"}}`)
+		conflictRaw := mustRead(t, mainPath)
+		s.pending = &pendingPublish{entriesDigest: "d", rawSHA256: "h", fromMarker: true}
+		writeFile(t, filepath.Join(dir, PendingName), `{"version":1,"entriesDigest":"`+strings.Repeat("a", 64)+`","rawSha256":"`+strings.Repeat("b", 64)+`"}`)
+		bakHash := mustHash(t, bakPath)
+		s.SetHook(func(stage string) error {
+			if stage == "restore_dir_sync" {
+				return errors.New("injected-restore-dir-sync")
+			}
+			return nil
+		})
+		rest := s.RestoreBackup()
+		s.SetHook(nil)
+		if rest.OK || rest.Restored || rest.Recovered || !rest.Frozen || !rest.NeedsRecovery || !strings.Contains(rest.Error, "目录同步失败") {
+			t.Fatalf("restore dir sync failure must stay frozen: %+v", rest)
+		}
+		if mustHash(t, bakPath) != bakHash {
+			t.Fatal("restore failure modified backup")
+		}
+		if s.pending == nil {
+			t.Fatal("restore failure cleared pending state")
+		}
+		if _, err := os.Stat(filepath.Join(dir, PendingName)); err != nil {
+			t.Fatalf("restore failure lost pending marker: %v", err)
+		}
+		if mustRead(t, mainPath) != mustRead(t, bakPath) {
+			t.Fatal("restore failure should leave main already replaced by verified backup")
+		}
+		conflictsAfterFirst := 0
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "foldfly_save.conflict-") {
+				conflictsAfterFirst++
+				if mustRead(t, filepath.Join(dir, e.Name())) != conflictRaw {
+					t.Fatal("conflict evidence changed")
+				}
+			}
+		}
+		if conflictsAfterFirst != 1 {
+			t.Fatalf("expected exactly 1 conflict archive, got %d", conflictsAfterFirst)
+		}
+		// Retry: main already equals backup, so no duplicate conflict copy; succeeds.
+		rest2 := s.RestoreBackup()
+		if !rest2.OK || !rest2.Restored || rest2.Frozen || rest2.NeedsRecovery {
+			t.Fatalf("restore retry should succeed: %+v", rest2)
+		}
+		entries2, _ := os.ReadDir(dir)
+		conflictsAfterRetry := 0
+		for _, e := range entries2 {
+			if strings.HasPrefix(e.Name(), "foldfly_save.conflict-") {
+				conflictsAfterRetry++
+			}
+		}
+		if conflictsAfterRetry != 1 {
+			t.Fatalf("retry created duplicate conflict archive: %d", conflictsAfterRetry)
+		}
+		s.Close()
+	})
+}
+
+func TestLoadCorruptBackupNoticeAndPreexistingMarkerNeverMisattributed(t *testing.T) {
+	t.Run("corrupt_backup_without_main", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		writeFile(t, filepath.Join(dir, BackupName), "{corrupt-backup")
+		l := s.Load()
+		if l.OK || !l.CorruptBackup || l.NoticeTone != "warn" || !strings.Contains(l.Notice, "备份存档") || l.Empty {
+			t.Fatalf("corrupt backup without main must fail read-only with warning: %+v", l)
+		}
+		if mustRead(t, filepath.Join(dir, BackupName)) != "{corrupt-backup" {
+			t.Fatal("Load modified corrupt backup evidence")
+		}
+		s.Close()
+	})
+	t.Run("corrupt_main_and_corrupt_backup", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		writeFile(t, filepath.Join(dir, SaveName), "{corrupt-main")
+		writeFile(t, filepath.Join(dir, BackupName), "{corrupt-backup")
+		l := s.Load()
+		if l.OK || !l.CorruptMain || !l.CorruptBackup || l.NoticeTone != "warn" || !strings.Contains(l.Notice, "主存档与备份均不可用") {
+			t.Fatalf("corrupt main+backup notice wrong: %+v", l)
+		}
+		s.Close()
+	})
+	t.Run("unsafe_backup_symlink_without_main", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		victim := filepath.Join(dir, "victim.json")
+		writeFile(t, victim, `{"schema":1,"savedAt":"x","entries":{"v":"1"}}`)
+		if err := os.Symlink(victim, filepath.Join(dir, BackupName)); err != nil {
+			t.Fatal(err)
+		}
+		l := s.Load()
+		if l.OK || !l.CorruptBackup || l.NoticeTone != "warn" || !strings.Contains(l.Notice, "路径异常") {
+			t.Fatalf("symlink backup must be reported as unsafe read-only: %+v", l)
+		}
+		if mustHash(t, victim) != sha256Hex([]byte(mustRead(t, victim))) {
+			t.Fatal("unreachable")
+		}
+		s.Close()
+	})
+	t.Run("preexisting_marker_after_open_refused_not_attributed", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		mainBefore := mustHash(t, filepath.Join(dir, SaveName))
+		// A durable marker appears after Open (e.g. another writer/process or
+		// crash recovery edge) with a different expected digest.
+		foreign := pendingMarker{
+			Version: PendingVersion, EntriesDigest: sha256Hex([]byte(`{"x":"y"}`)),
+			RawSHA256: "1111111111111111111111111111111111111111111111111111111111111111",
+			CreatedAt: "2026-12-25T00:00:00Z",
+		}
+		foreignRaw, _ := json.Marshal(foreign)
+		writeFile(t, filepath.Join(dir, PendingName), string(foreignRaw))
+		r := s.Save(map[string]string{"v": "2"})
+		if r.OK || r.Status != SaveStatusFrozen || !r.Frozen || !r.NeedsRecovery || !strings.Contains(r.Error, "已存在的待确认保存标记") {
+			t.Fatalf("pre-existing marker must freeze and not be attributed to new save: %+v", r)
+		}
+		if r.EntriesDigest == entriesDigest(map[string]string{"v": "2"}) {
+			t.Fatalf("frozen result misattributed digest to new save: %+v", r)
+		}
+		if mustHash(t, filepath.Join(dir, SaveName)) != mainBefore {
+			t.Fatal("pre-existing marker refusal modified main")
+		}
+		if mustRead(t, filepath.Join(dir, PendingName)) != string(foreignRaw) {
+			t.Fatal("pre-existing marker bytes were overwritten")
+		}
+		s.Close()
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.Frozen || l.PendingDigest != foreign.EntriesDigest {
+			t.Fatalf("restart must load the pre-existing foreign marker frozen: %+v", l)
+		}
+		s2.Close()
 	})
 }

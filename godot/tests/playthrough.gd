@@ -9,6 +9,7 @@ extends SceneTree
 ## No foreground window is opened and no screen is captured.
 
 const MAIN_SCENE := "res://scenes/main.tscn"
+const SafeWorkspace = preload("res://tests/safe_workspace.gd")
 const Tokens = preload("res://scripts/theme_tokens.gd")
 const DART_DISTANCE := 14.005611015808642
 const DART_DURATION := 2.405608508139446
@@ -19,6 +20,8 @@ var _fails: Array[String] = []
 var _checks := 0
 var main: Node = null
 var save_dir := ""
+var _ws_real := ""
+var _ws_token := ""
 
 func _check(cond: bool, label: String) -> void:
 	_checks += 1
@@ -30,10 +33,15 @@ func _near(a: float, b: float, tol: float, label: String) -> void:
 	_check(absf(a - b) <= tol, "%s (got %s want %s)" % [label, str(a), str(b)])
 
 func _initialize() -> void:
-	save_dir = OS.get_environment("FOLDFLY_SAVE_DIR")
-	if save_dir == "":
-		save_dir = "/tmp/foldfly-playthrough-%d" % OS.get_process_id()
-		OS.set_environment("FOLDFLY_SAVE_DIR", save_dir)
+	var ws: Dictionary = SafeWorkspace.create("playthrough")
+	if not bool(ws.get("ok", false)):
+		print("RESULT failed checks=1 failures=1 playthrough safe_workspace_refused=", str(ws.get("error", "")))
+		quit(1)
+		return
+	save_dir = str(ws.get("root", ""))
+	_ws_real = str(ws.get("real", ""))
+	_ws_token = str(ws.get("token", ""))
+	OS.set_environment("FOLDFLY_SAVE_DIR", save_dir)
 	_run()
 
 func _snap() -> Dictionary:
@@ -132,9 +140,14 @@ func _run() -> void:
 	await _test_persistence_fault_ui()
 	await _test_post_publish_corruption_ui()
 	await _test_pending_marker_accept_ui()
+	await _test_readonly_invalid_store_ui()
+	await _test_persistence_fail_closed_ui()
+	await _test_payload_validation_ui()
 	await _test_hundred_rounds()
 	await _test_corrupt_and_lock_main_level()
 	await _close_main()
+	var cleanup: Dictionary = SafeWorkspace.remove_tree(save_dir, _ws_real, _ws_token)
+	_check(bool(cleanup.get("ok", false)), "safe workspace cleanup removed only own marked playthrough root: " + str(cleanup.get("error", "")))
 	if _fails.is_empty():
 		print("RESULT ok checks=%d failures=0 playthrough" % _checks)
 		quit(0)
@@ -1606,3 +1619,84 @@ func _test_pending_marker_accept_ui() -> void:
 	await _reset_save_to_empty()
 	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
 	print("PENDING marker accept UI checks ok")
+
+# M7 UI: invalid/unreadable store must present an explicit read-only view;
+# dirty actions are rejected without touching corrupt bytes or creating markers.
+func _test_readonly_invalid_store_ui() -> void:
+	await _close_main()
+	var save_path := save_dir.path_join("foldfly_save.json")
+	for aux in ["foldfly_save.json.bak", "foldfly_save.json.bak.tmp", "foldfly_save.pending.json"]:
+		var aux_path := save_dir.path_join(aux)
+		if FileAccess.file_exists(aux_path) or SafeWorkspace._is_link(aux_path):
+			DirAccess.remove_absolute(aux_path)
+	_write_text(save_path, "{corrupt-main-no-backup-ui")
+	await _fresh_main()
+	var snap := _snap()
+	_check(bool(snap.get("read_only", false)) == true, "invalid store UI starts read-only")
+	_check(_status_text_contains("只读") and (_status_text_contains("读取无效") or _status_text_contains("空文件") or _status_text_contains("损坏")), "invalid store UI shows truthful read-only notice: " + str(snap.get("status", "")))
+	_check(_label("ReadOnlyBadge").visible, "invalid store UI shows read-only badge")
+	_check(_read_text(save_path) == "{corrupt-main-no-backup-ui", "invalid store UI preserved corrupt main bytes")
+	await _press("PlaneButton_dart")
+	_check(_st().get("screen", "") == "paper", "invalid store allows read-only navigation")
+	await _press("BeginFoldButton")
+	snap = _snap()
+	_check(_st().get("screen", "") == "paper" and _status_text_contains("只读") and _status_text_contains("回滚"), "invalid store rejects dirty action read-only with rollback notice: " + str(snap.get("status", "")))
+	_check(_read_text(save_path) == "{corrupt-main-no-backup-ui" and not FileAccess.file_exists(save_dir.path_join("foldfly_save.pending.json")), "invalid store dirty rejection left corrupt main + no marker")
+	await _close_main()
+	await _reset_save_to_empty()
+
+# M7 UI: persistence confirmation must fail closed on missing/contradictory
+# response fields; only a fully confirmed recovered outcome clears the freeze.
+func _test_persistence_fail_closed_ui() -> void:
+	await _reset_save_to_empty()
+	main._persist_frozen = true
+	main._error = ""
+	main._save_warning = ""
+	main._apply_persistence({"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": false, "entries_digest": "abc"}})
+	_check(bool(main._persist_frozen), "UI keeps freeze when recovered lacks confirmed flag")
+	main._persist_frozen = true
+	main._apply_persistence({"persistFrozen": true})
+	_check(bool(main._persist_frozen), "UI keeps freeze when persistence fields are missing")
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": "not-a-dict"})
+	_check(bool(main._persist_frozen), "UI keeps freeze when persistence payload is malformed")
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": {"status": "saved", "ok": false, "confirmed": true, "entries_digest": "x"}})
+	_check(bool(main._persist_frozen), "UI keeps freeze on contradictory saved outcome")
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": "x", "error": ""}, "persistFrozen": false, "needsRecovery": false})
+	_check(not bool(main._persist_frozen), "UI clears freeze only on fully confirmed recovered outcome")
+	main._persist_frozen = false
+	main._save_warning = ""
+	main._reset_store_choice()
+	main._render_notice()
+	await _close_main()
+
+# M7 UI: mesh/sample validation helpers reject malformed rows, non-finite
+# values, reversed time, wrong width/duration and mismatched mesh digest.
+func _test_payload_validation_ui() -> void:
+	await _reset_save_to_empty()
+	var good := PackedFloat64Array()
+	good.resize(3 * 14)
+	for i in range(3):
+		good[i * 14] = float(i)
+	var err_good: String = main._validate_sample_rows(good, 3, 14, 2.0)
+	_check(err_good == "", "sample validation accepts finite monotonic rows ending at duration")
+	var bad_end := good.duplicate()
+	_check(main._validate_sample_rows(bad_end, 3, 14, 5.0) != "", "sample validation rejects end time != duration")
+	var reversed := good.duplicate()
+	reversed[14] = 2.0
+	reversed[28] = 1.0
+	_check(main._validate_sample_rows(reversed, 3, 14, 2.0).contains("倒序"), "sample validation rejects reversed time")
+	var nan_rows := good.duplicate()
+	nan_rows[3] = NAN
+	_check(main._validate_sample_rows(nan_rows, 3, 14, 2.0).contains("非有限"), "sample validation rejects NaN values")
+	_check(main._validate_sample_rows(good, 3, 13, 2.0) != "", "sample validation rejects wrong row width")
+	_check(main._validate_sample_rows(good, 0, 14, 2.0) != "", "sample validation rejects zero count")
+	var mp_bad: Dictionary = main._decode_mesh_payload({})
+	_check(not bool(mp_bad.get("ok", true)), "mesh payload rejects empty metadata")
+	var mp_meta := {"ok": true, "token": "x", "vertices": 1, "triangles": 1, "vertexBytes": 24, "normalBytes": 24, "indexBytes": 12, "stateDigest": "aaaa"}
+	var mp_digest: Dictionary = main._decode_mesh_payload(mp_meta, "bbbb")
+	_check(not bool(mp_digest.get("ok", true)) and str(mp_digest.get("error", "")).contains("摘要"), "mesh payload rejects geometry digest mismatch")
+	await _close_main()
+	await _reset_save_to_empty()

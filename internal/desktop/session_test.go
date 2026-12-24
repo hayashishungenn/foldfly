@@ -15,6 +15,7 @@ import (
 
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
+	"foldfly/internal/game/daily"
 	"foldfly/internal/game/draft"
 	"foldfly/internal/model"
 	"foldfly/internal/paper"
@@ -1866,4 +1867,173 @@ func TestFailedPersistWithFrozenOutcomeFreezesSession(t *testing.T) {
 	if outAcc.PersistFrozen || outAcc.Persist.Status != "recovered" || outAcc.State.Screen != ScreenHome || len(s.StorageSnapshot()) != 0 {
 		t.Fatalf("accept after frozen persist failure failed: out=%+v", outAcc.Persist)
 	}
+}
+
+// M7 session state-machine regressions: live throw-token settlement check,
+// daily wind frozen before simulation, replay/back_to_paper/advanceFold
+// consistency, and no_recovery Published contradiction.
+func TestSessionM7StateMachineFixes(t *testing.T) {
+	t.Run("settle_rejects_stale_live_throw_token", func(t *testing.T) {
+		s := NewSession(nil)
+		s.SetClock(fixedClock(t))
+		driveToLaunch(t, s, "dart", "a4", 80, "copy", 20, 15)
+		if out := mustAct(t, s, Action{Type: "throw"}); out.State.Screen != ScreenFlight {
+			t.Fatalf("throw failed: %s", out.State.Screen)
+		}
+		// Advance the live throw token (stale snapshot relative to live state).
+		s.appState.Tokens.NextThrow()
+		if _, err := s.Act(Action{Type: "settle"}); err == nil || !strings.Contains(err.Error(), "快照已失效") {
+			t.Fatalf("settle with stale live throw token must be rejected: %v", err)
+		}
+		if len(s.history) != 0 || s.lastFlight.Settled {
+			t.Fatal("stale-token rejection mutated history/settled state")
+		}
+	})
+	t.Run("daily_wind_frozen_before_simulation", func(t *testing.T) {
+		ref := NewSession(nil)
+		ref.SetClock(fixedClock(t))
+		mustAct(t, ref, Action{Type: "open_daily"})
+		mustAct(t, ref, Action{Type: "start_daily", PlaneID: "dart"})
+		mustAct(t, ref, Action{Type: "begin_fold"})
+		foldToEnd(t, ref)
+		mustAct(t, ref, Action{Type: "to_launch"})
+		mustAct(t, ref, Action{Type: "set_throw", Angle: fptr(20), Speed: fptr(15)})
+		refOut := mustAct(t, ref, Action{Type: "throw"})
+		wantDist := refOut.State.LastFlight.Distance
+		wantWind, wantCross := refOut.State.LastFlight.Wind, refOut.State.LastFlight.Crosswind
+
+		s := NewSession(nil)
+		s.SetClock(fixedClock(t))
+		mustAct(t, s, Action{Type: "open_daily"})
+		mustAct(t, s, Action{Type: "start_daily", PlaneID: "dart"})
+		mustAct(t, s, Action{Type: "begin_fold"})
+		foldToEnd(t, s)
+		mustAct(t, s, Action{Type: "to_launch"})
+		// Simulate any alternative code path corrupting s.wind after start.
+		s.wind, s.crosswind = -4.0, 4.0
+		mustAct(t, s, Action{Type: "set_throw", Angle: fptr(20), Speed: fptr(15)})
+		out := mustAct(t, s, Action{Type: "throw"})
+		lf := out.State.LastFlight
+		if lf.Wind != wantWind || lf.Crosswind != wantCross || math.Abs(lf.Distance-wantDist) > 1e-12 {
+			t.Fatalf("daily throw simulated with non-frozen wind: got wind=%v/%v dist=%v want %v/%v dist=%v", lf.Wind, lf.Crosswind, lf.Distance, wantWind, wantCross, wantDist)
+		}
+	})
+	t.Run("replay_history_resets_daily_tokens_and_draft_history", func(t *testing.T) {
+		s := NewSession(nil)
+		s.SetClock(fixedClock(t))
+		driveToLaunch(t, s, "dart", "a4", 80, "copy", 20, 15)
+		mustAct(t, s, Action{Type: "throw"})
+		first := mustAct(t, s, Action{Type: "settle"})
+		id := first.State.History[0].ID
+		// Start a new unsettled flight and a daily context plus stale draft history.
+		mustAct(t, s, Action{Type: "play_again"})
+		mustAct(t, s, Action{Type: "throw"})
+		s.daily = &dailyRun{Challenge: daily.ForDate("2026-12-25")}
+		s.draftHist = draft.PushHistory(s.draftHist, draft.Snapshot{Step: 1, SubOp: 0, Edits: map[string]draft.Edit{}})
+		if len(s.draftHist.UndoStack) == 0 {
+			t.Fatal("setup draft history missing")
+		}
+		out := mustAct(t, s, Action{Type: "replay_history", ID: id})
+		if out.State.Screen != ScreenFlight || len(s.history) != 1 {
+			t.Fatalf("replay_history failed: screen=%s hist=%d", out.State.Screen, len(s.history))
+		}
+		if s.daily != nil {
+			t.Fatal("replay_history left daily mode active")
+		}
+		if len(s.draftHist.UndoStack) != 0 || len(s.draftHist.RedoStack) != 0 || s.draftHist.Cursor.Step != 0 {
+			t.Fatalf("replay_history left stale draft undo history: %+v", s.draftHist)
+		}
+		if s.tokens.CurrentThrow() != 0 || s.snapshot.SessionID != 0 || s.snapshot.ThrowID != 0 {
+			t.Fatalf("replay_history left outstanding throw token/snapshot: throw=%d snap=%+v", s.tokens.CurrentThrow(), s.snapshot)
+		}
+		if !s.lastFlight.Settled || s.lastFlight.ID != id {
+			t.Fatalf("replayed flight not settled/identity mismatch: %+v", s.lastFlight)
+		}
+	})
+	t.Run("back_to_paper_resets_subop_and_draft_history", func(t *testing.T) {
+		s := NewSession(nil)
+		s.SetClock(fixedClock(t))
+		mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+		mustAct(t, s, Action{Type: "begin_fold"})
+		// Move to a cursor with subOp > 0 if available, otherwise fabricate state.
+		for i := 0; i < 20 && s.subOp == 0 && s.step < s.totalSteps; i++ {
+			mustAct(t, s, Action{Type: "fold_next"})
+		}
+		s.subOp = 1
+		s.draftHist = draft.PushHistory(s.draftHist, draft.Snapshot{Step: s.step, SubOp: 1, Edits: map[string]draft.Edit{}})
+		if s.step == 0 && s.totalSteps == 0 {
+			t.Fatal("dart fold steps missing")
+		}
+		mustAct(t, s, Action{Type: "back_to_paper"})
+		if s.screen != ScreenPaper || s.step != 0 || s.subOp != 0 || len(s.draftHist.UndoStack) != 0 || len(s.draftHist.RedoStack) != 0 || s.draftHist.Cursor.Step != 0 || s.draftHist.Cursor.SubOp != 0 {
+			t.Fatalf("back_to_paper did not reset subOp/draft history: screen=%s step=%d sub=%d hist=%+v", s.screen, s.step, s.subOp, s.draftHist)
+		}
+		if s.adjustments != nil || s.trim != (paper.TrimConfig{}) {
+			t.Fatalf("back_to_paper left adjustments/trim: %+v %+v", s.adjustments, s.trim)
+		}
+	})
+	t.Run("advance_fold_prunes_current_step_and_preserves_scores", func(t *testing.T) {
+		s := NewSession(nil)
+		s.SetClock(fixedClock(t))
+		mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+		mustAct(t, s, Action{Type: "begin_fold"})
+		s.step, s.subOp = 1, 0
+		s.adjustments = fold.Adjustments{
+			"2:0": {AX: 0.01, AY: 0, BX: 0.01, BY: 0},
+			"3:0": {AX: 0.02, AY: 0, BX: 0.02, BY: 0},
+		}
+		s.draftHist = draft.CreateHistory()
+		s.draftHist.Cursor = draft.Snapshot{Step: 1, SubOp: 0, Edits: map[string]draft.Edit{
+			"2:0": {Score: 0.77},
+		}}
+		// Advance to step 3: keeps 2:0 with its original score, drops 3:0, subOp=0.
+		s.advanceFold(3)
+		if s.step != 3 || s.subOp != 0 {
+			t.Fatalf("advanceFold cursor wrong: step=%d sub=%d", s.step, s.subOp)
+		}
+		if _, ok := s.adjustments["3:0"]; ok {
+			t.Fatal("advanceFold kept adjustment at destination step")
+		}
+		if _, ok := s.adjustments["2:0"]; !ok {
+			t.Fatal("advanceFold dropped earlier adjustment")
+		}
+		if e, ok := s.draftHist.Cursor.Edits["2:0"]; !ok || e.Score != 0.77 {
+			t.Fatalf("advanceFold lost recorded edit score: %+v", s.draftHist.Cursor.Edits)
+		}
+		// target == current step with subOp>0 must prune adjustments at that step.
+		s.step, s.subOp = 2, 1
+		s.adjustments = fold.Adjustments{
+			"2:0": {AX: 0.01, AY: 0, BX: 0.01, BY: 0},
+			"1:0": {AX: 0.03, AY: 0, BX: 0.03, BY: 0},
+		}
+		s.draftHist.Cursor = draft.Snapshot{Step: 2, SubOp: 1, Edits: map[string]draft.Edit{"2:0": {Score: 0.5}}}
+		s.advanceFold(2)
+		if s.step != 2 || s.subOp != 0 {
+			t.Fatalf("advanceFold same-step cursor wrong: %d/%d", s.step, s.subOp)
+		}
+		if _, ok := s.adjustments["2:0"]; ok {
+			t.Fatalf("advanceFold same-step kept adjustment at step 2: %+v", s.adjustments)
+		}
+		if _, ok := s.adjustments["1:0"]; !ok {
+			t.Fatal("advanceFold same-step dropped earlier adjustment")
+		}
+	})
+	t.Run("no_recovery_rejects_published_flag", func(t *testing.T) {
+		for _, in := range []PersistOutcome{
+			{Status: "no_recovery", OK: true, Published: true},
+			{Status: "no_recovery", OK: true, MainChanged: true},
+		} {
+			got := normalizePersistOutcome(in)
+			if got.Status != "frozen" || got.OK || !got.Frozen || !got.NeedsRecovery {
+				t.Fatalf("no_recovery with published flags must normalize to frozen: %+v -> %+v", in, got)
+			}
+		}
+	})
+	t.Run("index_failure_refuses_history_overwrite", func(t *testing.T) {
+		s := NewSession(nil)
+		s.indexFailed = true
+		if err := s.saveHistory(); err == nil || !strings.Contains(err.Error(), "索引") {
+			t.Fatalf("saveHistory with failed index must refuse overwrite: %v", err)
+		}
+	})
 }

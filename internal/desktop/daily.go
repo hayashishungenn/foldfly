@@ -360,6 +360,13 @@ func dailyWindFrozenMessage(wantHead, wantCross float64) string {
 	return fmt.Sprintf("每日挑战风场已冻结（%s），不可修改风或侧风", formatDailyWind(wantHead, wantCross))
 }
 
+// supportedDailyRulesVersions lists historical rules versions whose records
+// remain valid read-only evidence. When daily.RulesVersion is bumped, keep the
+// previous version here (their frozen fields are not recomputed under new rules).
+var supportedDailyRulesVersions = map[int]bool{
+	daily.RulesVersion: true,
+}
+
 // dailyMatchCondition validates frozen daily metadata on a loaded history
 // record. Corrupt or mismatched daily fields are quarantined, never re-scored.
 func validateDailyRecordFields(rec historyRecord) error {
@@ -378,8 +385,20 @@ func validateDailyRecordFields(rec historyRecord) error {
 	if !game.Finite(rec.DailyScore) || rec.DailyScore < 0 {
 		return fmt.Errorf("每日挑战记录成绩无效")
 	}
+	if rec.DailyRulesVersion <= 0 {
+		return fmt.Errorf("每日挑战记录规则版本无效: %d", rec.DailyRulesVersion)
+	}
 	if rec.DailyRulesVersion != daily.RulesVersion {
-		return fmt.Errorf("每日挑战记录规则版本不符: %d", rec.DailyRulesVersion)
+		// Older supported rules must stay readable (do not quarantine valid
+		// historical daily records merely because the rules version advanced,
+		// and do not recompute/re-score their frozen result with new rules).
+		if !supportedDailyRulesVersions[rec.DailyRulesVersion] {
+			return fmt.Errorf("每日挑战记录规则版本不受支持: %d", rec.DailyRulesVersion)
+		}
+		if !rec.Landed {
+			return fmt.Errorf("每日挑战记录未着陆却带有每日成绩")
+		}
+		return nil
 	}
 	expected := daily.ForDate(rec.DailyDate)
 	if rec.DailyEvent != expected.Event {

@@ -47,9 +47,17 @@ func (s *Store) pendingMarkerRawLocked() []byte {
 	if s.pending == nil {
 		return nil
 	}
+	if len(s.pending.rawMarker) > 0 {
+		return append([]byte(nil), s.pending.rawMarker...)
+	}
+	if s.pending.markerCorrupt {
+		// Do not fabricate a valid-looking marker for corrupt evidence.
+		return nil
+	}
 	m := pendingMarker{
 		Version: PendingVersion, EntriesDigest: s.pending.entriesDigest,
-		RawSHA256: s.pending.rawSHA256, CreatedAt: markerTimeText(s.now()),
+		RawSHA256: s.pending.rawSHA256, CreatedAt: s.pending.createdAt,
+		PrevMainSHA256: s.pending.prevMainSHA256, PrevBackupSHA256: s.pending.prevBackupSHA256,
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
@@ -78,27 +86,35 @@ func isHex64(v string) bool {
 func (s *Store) loadPendingMarkerLocked() {
 	path := s.pendingPath()
 	exists, raw, unsafe, err := safeRead(path, MaxMarkerBytes)
-	if !exists {
-		return
-	}
 	if unsafe != "" || err != nil {
 		reason := unsafe
 		if reason == "" && err != nil {
 			reason = err.Error()
 		}
-		s.pending = &pendingPublish{markerCorrupt: true, markerErr: "待确认事务标记路径异常/读取失败: " + reason}
+		// Even if exists is false, an unsafe/err result means absence could not
+		// be proven: fail closed and retain whatever raw evidence was readable.
+		s.pending = &pendingPublish{markerCorrupt: true, markerErr: "待确认事务标记路径异常/读取失败: " + reason, rawMarker: append([]byte(nil), raw...)}
+		return
+	}
+	if !exists {
 		return
 	}
 	var m pendingMarker
 	if derr := strictjson.DecodeWithLimits(string(raw), &m, MaxMarkerBytes, 4); derr != nil {
-		s.pending = &pendingPublish{markerCorrupt: true, markerErr: "待确认事务标记损坏: " + derr.Error()}
+		s.pending = &pendingPublish{markerCorrupt: true, markerErr: "待确认事务标记损坏: " + derr.Error(), rawMarker: append([]byte(nil), raw...)}
 		return
 	}
-	if m.Version != PendingVersion || !isHex64(m.EntriesDigest) || !isHex64(m.RawSHA256) {
-		s.pending = &pendingPublish{markerCorrupt: true, markerErr: "待确认事务标记版本或摘要无效"}
+	if m.Version != PendingVersion || !isHex64(m.EntriesDigest) || !isHex64(m.RawSHA256) ||
+		(m.PrevMainSHA256 != "" && !isHex64(m.PrevMainSHA256)) ||
+		(m.PrevBackupSHA256 != "" && !isHex64(m.PrevBackupSHA256)) {
+		s.pending = &pendingPublish{markerCorrupt: true, markerErr: "待确认事务标记版本或摘要无效", rawMarker: append([]byte(nil), raw...)}
 		return
 	}
-	s.pending = &pendingPublish{entriesDigest: m.EntriesDigest, rawSHA256: m.RawSHA256, fromMarker: true}
+	s.pending = &pendingPublish{
+		entriesDigest: m.EntriesDigest, rawSHA256: m.RawSHA256, fromMarker: true,
+		prevMainSHA256: m.PrevMainSHA256, prevBackupSHA256: m.PrevBackupSHA256,
+		createdAt: m.CreatedAt, rawMarker: append([]byte(nil), raw...),
+	}
 }
 
 // writePendingMarkerLocked atomically creates the durable publish-intent
@@ -193,11 +209,17 @@ func (s *Store) reinstallPendingMarkerLocked(raw []byte) bool {
 	} else if !os.IsNotExist(err) {
 		return false
 	}
-	if err := writeExclusiveFile(path, raw); err == nil {
-		_, lerr := os.Lstat(path)
-		return lerr == nil
+	if err := writeExclusiveFile(path, raw); err != nil {
+		return false
 	}
-	return false
+	if herr := s.hook("marker_reinstall_dir_sync"); herr != nil {
+		return false
+	}
+	if serr := syncDir(s.dir); serr != nil {
+		return false
+	}
+	_, lerr := os.Lstat(path)
+	return lerr == nil
 }
 
 // removePendingMarkerConfirmedLocked removes the marker and confirms absence
@@ -249,8 +271,11 @@ func (s *Store) clearPendingMarkerLocked() error {
 	return nil
 }
 
-// archivePendingMarkerLocked renames the durable marker to a resolved-evidence
-// file instead of deleting it, returning the archive base name ("" if absent).
+// archivePendingMarkerLocked atomically moves the durable marker to a
+// resolved-evidence file without ever overwriting an existing file: it creates
+// a hard link at a unique candidate (fails on EEXIST) then removes the marker
+// path. If directory sync fails the marker link is restored so memory and disk
+// stay consistent and frozen.
 func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 	path := s.pendingPath()
 	if _, err := os.Lstat(path); err != nil {
@@ -260,38 +285,81 @@ func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 		return "", err
 	}
 	stamp := s.now().Unix()
-	cand := filepath.Join(s.dir, fmt.Sprintf("%s-%d.json", prefix, stamp))
+	nameFor := func(n int) string {
+		if n == 0 {
+			return fmt.Sprintf("%s-%d.json", prefix, stamp)
+		}
+		return fmt.Sprintf("%s-%d-%d.json", prefix, stamp, n)
+	}
+	var cand string
 	free := false
-	if _, err := os.Lstat(cand); os.IsNotExist(err) {
-		free = true
+	// Probe bounded candidates; non-ENOENT stat errors abort instead of looping.
+	probe := func(c string) (bool, error) {
+		_, err := os.Lstat(c)
+		if err == nil {
+			return false, nil
+		}
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return false, err
 	}
-	if !free {
-		for n := 1; n < 1000; n++ {
-			try := filepath.Join(s.dir, fmt.Sprintf("%s-%d-%d.json", prefix, stamp, n))
-			if _, err := os.Lstat(try); os.IsNotExist(err) {
-				cand = try
-				free = true
-				break
-			}
+	ok, err := probe(filepath.Join(s.dir, nameFor(0)))
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		cand, free = filepath.Join(s.dir, nameFor(0)), true
+	}
+	for n := 1; !free && n < 1000; n++ {
+		c := filepath.Join(s.dir, nameFor(n))
+		ok, err = probe(c)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			cand, free = c, true
 		}
 	}
 	if !free {
-		// Never overwrite an existing evidence file; fall back to a unique
-		// sequence-suffixed name instead of reusing the last candidate.
-		for {
+		for attempts := 0; attempts < 1000; attempts++ {
 			s.seq++
-			try := filepath.Join(s.dir, fmt.Sprintf("%s-%d-u%d.json", prefix, stamp, s.seq))
-			if _, err := os.Lstat(try); os.IsNotExist(err) {
-				cand = try
+			c := filepath.Join(s.dir, fmt.Sprintf("%s-%d-u%d.json", prefix, stamp, s.seq))
+			ok, err = probe(c)
+			if err != nil {
+				return "", err
+			}
+			if ok {
+				cand, free = c, true
 				break
 			}
 		}
 	}
-	if err := os.Rename(path, cand); err != nil {
+	if !free {
+		return "", fmt.Errorf("无法为待确认标记找到唯一归档文件名")
+	}
+	if err := s.hook("archive_marker_link"); err != nil {
 		return "", fmt.Errorf("归档待确认标记失败: %w", err)
 	}
+	if err := os.Link(path, cand); err != nil {
+		return "", fmt.Errorf("归档待确认标记失败（不覆盖已有证据）: %w", err)
+	}
+	if err := os.Remove(path); err != nil {
+		_ = os.Remove(cand)
+		return "", fmt.Errorf("移除已归档待确认标记失败: %w", err)
+	}
+	if herr := s.hook("archive_marker_dir_sync"); herr != nil {
+		// Restore the marker path as a hard link so restart still sees pending.
+		if lerr := os.Link(cand, path); lerr != nil {
+			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复待确认标记: %v (%v)", herr, lerr)
+		}
+		return "", fmt.Errorf("同步标记归档失败，已恢复待确认标记: %w", herr)
+	}
 	if err := syncDir(s.dir); err != nil {
-		return filepath.Base(cand), fmt.Errorf("同步标记归档失败: %w", err)
+		if lerr := os.Link(cand, path); lerr != nil {
+			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复待确认标记: %v (%v)", err, lerr)
+		}
+		return "", fmt.Errorf("同步标记归档失败，已恢复待确认标记: %w", err)
 	}
 	return filepath.Base(cand), nil
 }
@@ -314,8 +382,8 @@ func (s *Store) pendingStateLocked() string {
 	if s.pending == nil {
 		return PendingStateNone
 	}
-	_, mainRaw, unsafe, err := safeRead(s.savePath(), MaxLoadBytes)
-	if unsafe != "" || err != nil {
+	exists, mainRaw, unsafe, err := safeRead(s.savePath(), MaxLoadBytes)
+	if !exists || unsafe != "" || err != nil {
 		return PendingStateStuck
 	}
 	parsed, perr := parseSave(mainRaw)
@@ -335,14 +403,14 @@ func (s *Store) pendingStateLocked() string {
 func (s *Store) AcceptCurrent() RecoverResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res := RecoverResult{Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend}
+	res := RecoverResult{Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend}
 	if s.pending == nil {
 		res.Error = "当前没有待确认的存档发布事务"
 		return res
 	}
 	res.NeedsRecovery, res.Frozen = true, true
 	res.ExpectedEntriesDigest, res.ExpectedMainSHA256 = s.pending.entriesDigest, s.pending.rawSHA256
-	if !s.locked {
+	if !s.locked || s.readOnlyLocked() {
 		res.Error = "只读模式，无法接受当前主档"
 		return res
 	}
@@ -404,8 +472,16 @@ func (s *Store) conflictArchiveName() string {
 			return cand
 		}
 	}
-	s.seq++
-	return filepath.Join(s.dir, fmt.Sprintf("foldfly_save.conflict-%d-u%d.json", stamp, s.seq))
+	for attempt := 0; attempt < 1000; attempt++ {
+		s.seq++
+		cand := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.conflict-%d-u%d.json", stamp, s.seq))
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
+			return cand
+		}
+	}
+	// Last resort: a unique name under the private store dir; writeExclusiveFile
+	// still uses O_EXCL so it can never overwrite existing evidence.
+	return filepath.Join(s.dir, fmt.Sprintf("foldfly_save.conflict-%d-u%d-%d.json", stamp, os.Getpid(), s.now().UnixNano()))
 }
 
 func writeExclusiveFile(path string, raw []byte) error {
@@ -436,14 +512,14 @@ func writeExclusiveFile(path string, raw []byte) error {
 func (s *Store) RestoreBackup() RecoverResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res := RecoverResult{Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend}
+	res := RecoverResult{Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend}
 	if s.pending == nil {
 		res.Error = "当前没有待确认的存档发布事务"
 		return res
 	}
 	res.NeedsRecovery, res.Frozen = true, true
 	res.ExpectedEntriesDigest, res.ExpectedMainSHA256 = s.pending.entriesDigest, s.pending.rawSHA256
-	if !s.locked {
+	if !s.locked || s.readOnlyLocked() {
 		res.Error = "只读模式，无法恢复备份"
 		return res
 	}
@@ -480,18 +556,6 @@ func (s *Store) RestoreBackup() RecoverResult {
 	}
 	conflictName := ""
 	conflictPath := ""
-	if mainExists {
-		conflictPath = s.conflictArchiveName()
-		if werr := writeExclusiveFile(conflictPath, mainRaw); werr != nil {
-			res.Error = "保留当前主档冲突证据失败，拒绝恢复: " + werr.Error()
-			return res
-		}
-		if serr := syncDir(s.dir); serr != nil {
-			res.Error = "同步当前主档冲突证据失败，拒绝恢复: " + serr.Error()
-			return res
-		}
-		conflictName = filepath.Base(conflictPath)
-	}
 	dropConflict := func() {
 		if conflictPath != "" {
 			_ = os.Remove(conflictPath)
@@ -499,14 +563,31 @@ func (s *Store) RestoreBackup() RecoverResult {
 			conflictName = ""
 		}
 	}
+	// If main already equals the verified backup (e.g. retry after a prior
+	// interrupted restore), do not create a redundant conflict copy.
+	if mainExists && !bytes.Equal(mainRaw, bakRaw) {
+		conflictPath = s.conflictArchiveName()
+		if werr := writeExclusiveFile(conflictPath, mainRaw); werr != nil {
+			res.Error = "保留当前主档冲突证据失败，拒绝恢复: " + werr.Error()
+			return res
+		}
+		if serr := syncDir(s.dir); serr != nil {
+			dropConflict()
+			res.Error = "同步当前主档冲突证据失败，拒绝恢复: " + serr.Error()
+			return res
+		}
+		conflictName = filepath.Base(conflictPath)
+	}
 	// Atomically replace main with the backup bytes (exclusive temp → fsync →
 	// verify → replace → dir fsync → byte read-back).
 	tmp, terr := s.newTempPath("foldfly_save.restore.tmp")
 	if terr != nil {
+		dropConflict()
 		res.Error = "创建恢复临时文件失败: " + terr.Error()
 		return res
 	}
 	if werr := writeExclusiveFile(tmp, bakRaw); werr != nil {
+		dropConflict()
 		res.Error = "写入恢复临时文件失败: " + werr.Error()
 		return res
 	}
@@ -522,16 +603,41 @@ func (s *Store) RestoreBackup() RecoverResult {
 		res.Error = "恢复替换主存档失败: " + rerr.Error()
 		return res
 	}
-	if serr := syncDir(s.dir); serr != nil {
-		res.Warning = "备份已恢复到主档，但目录同步失败（断电持久性未保证）: " + serr.Error()
+	syncErr := s.hook("restore_dir_sync")
+	if syncErr == nil {
+		syncErr = syncDir(s.dir)
+	}
+	if serr := syncErr; serr != nil {
+		// Main was replaced but directory durability is not proven: keep the
+		// pending marker and freeze rather than claiming recovery completed.
+		res.OK = false
+		res.Restored = false
+		res.Recovered = false
+		res.Frozen = true
+		res.NeedsRecovery = true
+		res.Warning = ""
+		res.Error = "备份已恢复到主档，但目录同步失败（断电持久性未保证），写入仍保持冻结: " + serr.Error()
+		return res
 	}
 	chkExists, chkRaw, chkUnsafe, chkErr := safeRead(mainPath, MaxLoadBytes)
 	if !chkExists || chkUnsafe != "" || chkErr != nil || !bytes.Equal(chkRaw, bakRaw) {
+		res.OK = false
+		res.Restored = false
+		res.Recovered = false
+		res.Frozen = true
+		res.NeedsRecovery = true
+		res.Warning = ""
 		res.Error = "恢复后主档字节校验失败（备份未改动，冲突证据已保留）"
 		return res
 	}
 	archive, aerr := s.archivePendingMarkerLocked("foldfly_save.pending-restored")
 	if aerr != nil {
+		res.OK = false
+		res.Restored = false
+		res.Recovered = false
+		res.Frozen = true
+		res.NeedsRecovery = true
+		res.Warning = ""
 		res.Error = "主档已恢复，但归档待确认标记失败，写入仍保持冻结: " + aerr.Error()
 		return res
 	}

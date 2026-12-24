@@ -9,13 +9,13 @@ import "fmt"
 // environment variables. Test harnesses must build with
 // `-tags foldfly_testhooks` (make godot-bridge-test-macos).
 func (b *FoldFlyBridge) StoreSetFault(stage string) string {
-	return guard(func() string {
+	return b.guard(func() string {
 		return jsonError(fmt.Errorf("测试故障钩子在正式构建中不可用 (FOLDFLY_CLEAN_BRIDGE)"))
 	})
 }
 
 func (b *FoldFlyBridge) SessionSetClock(rfc3339 string) string {
-	return guard(func() string {
+	return b.guard(func() string {
 		return jsonError(fmt.Errorf("测试时钟钩子在正式构建中不可用 (FOLDFLY_CLEAN_BRIDGE)"))
 	})
 }

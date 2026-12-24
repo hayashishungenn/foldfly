@@ -586,7 +586,7 @@ func TestDailyRecordTamperMatrixQuarantined(t *testing.T) {
 	}{
 		{"tampered_score", func(rec map[string]any) { rec["dailyScore"] = rec["dailyScore"].(float64) + 1.0 }, "分数与原始飞行不一致"},
 		{"not_landed", func(rec map[string]any) { rec["landed"] = false }, "未着陆"},
-		{"wrong_rules_version", func(rec map[string]any) { rec["dailyRulesVersion"] = 2 }, "规则版本不符"},
+		{"wrong_rules_version", func(rec map[string]any) { rec["dailyRulesVersion"] = 2 }, "规则版本不受支持"},
 		{"wrong_wind", func(rec map[string]any) { rec["wind"] = -2.5 }, "风场与冻结日期不符"},
 		{"wrong_event", func(rec map[string]any) { rec["dailyEvent"] = "duration" }, "事件与冻结日期不符"},
 	}

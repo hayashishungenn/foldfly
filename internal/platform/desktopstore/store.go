@@ -78,6 +78,7 @@ type OpenResult struct {
 	NoticeTone    string            `json:"notice_tone,omitempty"`
 	Recovered     bool              `json:"recovered,omitempty"`
 	CorruptMain   bool              `json:"corrupt_main,omitempty"`
+	CorruptBackup bool              `json:"corrupt_backup,omitempty"`
 	Empty         bool              `json:"empty,omitempty"`
 	UnsafePath    bool              `json:"unsafe_path,omitempty"`
 	NeedsRecovery bool              `json:"needs_recovery,omitempty"`
@@ -152,10 +153,14 @@ type pendingPublish struct {
 	// rawSHA256 is the exact byte hash of the document written to the temp
 	// file that was atomically published. Confirmation and recovery require
 	// both semantic (entries digest) and byte-level equality with it.
-	rawSHA256     string
-	fromMarker    bool
-	markerCorrupt bool
-	markerErr     string
+	rawSHA256        string
+	prevMainSHA256   string
+	prevBackupSHA256 string
+	createdAt        string
+	rawMarker        []byte
+	fromMarker       bool
+	markerCorrupt    bool
+	markerErr        string
 }
 
 // Store owns one directory's save file, backup, OS lock and corrupt archive.
@@ -259,9 +264,27 @@ func (s *Store) Close() {
 	s.locked = false
 }
 
-func (s *Store) Dir() string       { return s.dir }
-func (s *Store) Locked() bool      { return s.locked }
-func (s *Store) ReadOnly() bool    { return s.readOnly || !s.locked }
+func (s *Store) Dir() string { return s.dir }
+
+// readOnlyLocked is the internal lock-held variant of ReadOnly (sync.Mutex is
+// not reentrant).
+func (s *Store) readOnlyLocked() bool { return s.readOnly || !s.locked }
+
+// Locked / ReadOnly are safe to call concurrently with Save/Recover/Load/Close.
+func (s *Store) Locked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.locked
+}
+
+func (s *Store) ReadOnly() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readOnlyLocked()
+}
+
+// LockError / Backend / LegacyLock describe immutable state set during Open
+// before the Store pointer is returned, so they need no locking.
 func (s *Store) LockError() string { return s.lockErr }
 func (s *Store) Backend() string   { return s.backend }
 func (s *Store) LegacyLock() bool  { return s.legacyLock }
@@ -495,7 +518,7 @@ func (s *Store) loadLocked() OpenResult {
 	res := OpenResult{
 		Entries:    map[string]string{},
 		Locked:     s.locked,
-		ReadOnly:   s.ReadOnly(),
+		ReadOnly:   s.readOnlyLocked(),
 		LockError:  s.lockErr,
 		Backend:    s.backend,
 		LegacyLock: s.legacyLock,
@@ -526,32 +549,52 @@ func (s *Store) loadLocked() OpenResult {
 	// Main missing/corrupt: try one-generation backup read-only.
 	backupPath := s.backupPath()
 	bakExists, bakRaw, bakUnsafe, bakErr := safeRead(backupPath, MaxLoadBytes)
-	if bakExists && bakUnsafe == "" && bakErr == nil {
-		parsed, err := parseSave(bakRaw)
-		if err == nil {
-			detail := "主存档缺失"
-			if mainExists {
-				if mainProblem == "空文件" {
-					detail = "主存档为空文件"
-				} else {
-					detail = "主存档损坏"
+	if bakExists {
+		if bakUnsafe == "" && bakErr == nil {
+			parsed, err := parseSave(bakRaw)
+			if err == nil {
+				detail := "主存档缺失"
+				if mainExists {
+					if mainProblem == "空文件" {
+						detail = "主存档为空文件"
+					} else {
+						detail = "主存档损坏"
+					}
 				}
+				res.OK = true
+				res.Entries = parsed.Entries
+				res.Recovered = true
+				res.CorruptMain = mainExists
+				res.Notice = detail + "，已从备份恢复（原文件保留，不会自动覆盖）"
+				res.NoticeTone = "warn"
+				return res
 			}
-			res.OK = true
-			res.Entries = parsed.Entries
-			res.Recovered = true
+			reason := "损坏（" + err.Error() + "）"
+			res.OK = false
+			res.CorruptBackup = true
 			res.CorruptMain = mainExists
-			res.Notice = detail + "，已从备份恢复（原文件保留，不会自动覆盖）"
 			res.NoticeTone = "warn"
+			if mainExists {
+				res.Notice = "主存档与备份均不可用（主存档: " + mainProblem + "；备份: " + reason + "），已按空存档只读启动（原文件保留），保存前请先处理"
+			} else {
+				res.Notice = "备份存档" + reason + "，已按空存档只读启动（原文件保留）"
+			}
 			return res
 		}
-		if bakUnsafe == "" {
-			if mainExists {
-				res.Notice = "主存档与备份均已损坏，已按空存档只读启动（原文件保留），保存前请先处理"
-			} else {
-				res.Notice = "备份存档损坏，已按空存档只读启动（原文件保留）"
-			}
+		reason := bakUnsafe
+		if reason == "" && bakErr != nil {
+			reason = "读取失败: " + bakErr.Error()
 		}
+		res.OK = false
+		res.CorruptBackup = true
+		res.CorruptMain = mainExists
+		res.NoticeTone = "warn"
+		if mainExists {
+			res.Notice = "主存档与备份均不可用（主存档: " + mainProblem + "；备份: " + reason + "），已按空存档只读启动（原文件保留），保存前请先处理"
+		} else {
+			res.Notice = "备份存档路径异常或不可用（" + reason + "），已按空存档只读启动（原文件保留）"
+		}
+		return res
 	}
 	if mainExists {
 		reason := mainProblem
@@ -698,6 +741,9 @@ func writeDirectAtomic(target string, raw []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("同步回滚目标目录失败: %w", err)
+	}
 	return nil
 }
 
@@ -717,7 +763,7 @@ func writeDirectAtomic(target string, raw []byte) error {
 func (s *Store) Save(entries map[string]string) SaveResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res := SaveResult{Status: SaveStatusFailed, Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend}
+	res := SaveResult{Status: SaveStatusFailed, Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend}
 	if s.pending != nil {
 		res.Status = SaveStatusFrozen
 		res.NeedsRecovery = true
@@ -737,6 +783,22 @@ func (s *Store) Save(entries map[string]string) SaveResult {
 		} else {
 			res.Error = "只读模式：未持有独占存档锁，未保存"
 		}
+		return res
+	}
+	// A durable marker that was not loaded into pending (e.g. appeared after
+	// Open, or an unreadable marker path) must never be attributed to this new
+	// Save attempt: freeze and report the existing marker as the pending cause.
+	if s.pending == nil && !s.markerAbsentLocked() {
+		s.loadPendingMarkerLocked()
+		if s.pending == nil {
+			s.pending = &pendingPublish{markerCorrupt: true, markerErr: "磁盘存在未加载的待确认标记"}
+		}
+		res.Status = SaveStatusFrozen
+		res.NeedsRecovery = true
+		res.Frozen = true
+		res.EntriesDigest = s.pending.entriesDigest
+		res.Error = "发现已存在的待确认保存标记，写入已冻结；请先核对或显式恢复，禁止自动覆盖"
+		s.fillHashes(&res, s.savePath(), s.backupPath())
 		return res
 	}
 	if entries == nil {
@@ -768,7 +830,7 @@ func (s *Store) Save(entries map[string]string) SaveResult {
 }
 
 func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, backupPath string) SaveResult {
-	res := SaveResult{Status: SaveStatusFailed, Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend, EntriesDigest: entriesDigest(entries)}
+	res := SaveResult{Status: SaveStatusFailed, Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend, EntriesDigest: entriesDigest(entries)}
 	// 1) Preflight main/backup paths (Lstat, no symlink following).
 	mainExists, mainRaw, mainUnsafe, mainReadErr := safeRead(mainPath, MaxLoadBytes)
 	if mainUnsafe != "" {
@@ -1002,6 +1064,16 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		archivedPath = archivePath
 		res.Archived = filepath.Base(archivePath)
 	}
+	// Make the backup rotation / corrupt archive rename durable before
+	// publishing the new main. Failure rolls back both and is a pre-publish
+	// failure (marker cleaned/frozen truthfully by preFail).
+	if rotatedBackup || archivedPath != "" {
+		if derr := syncDir(s.dir); derr != nil {
+			cleanupTmp()
+			note := rollbackPrePublish()
+			return preFail("同步备份/归档目录失败，主存档未修改: " + derr.Error() + note)
+		}
+	}
 
 	// 4) Publish: atomic replace of main with the verified temp file.
 	if err := s.hook("publish_rename"); err != nil {
@@ -1091,7 +1163,7 @@ func (s *Store) Recover() RecoverResult {
 	defer s.mu.Unlock()
 	res := RecoverResult{
 		Locked:        s.locked,
-		ReadOnly:      s.ReadOnly(),
+		ReadOnly:      s.readOnlyLocked(),
 		Backend:       s.backend,
 		NeedsRecovery: s.pending != nil,
 		Frozen:        s.pending != nil,
@@ -1099,6 +1171,17 @@ func (s *Store) Recover() RecoverResult {
 	if s.pending != nil {
 		res.ExpectedEntriesDigest = s.pending.entriesDigest
 		res.ExpectedMainSHA256 = s.pending.rawSHA256
+	}
+	mainPath := s.savePath()
+	backupPath := s.backupPath()
+	if bExists, braw, bUnsafe, bErr := safeRead(backupPath, MaxLoadBytes); bExists && bUnsafe == "" && bErr == nil {
+		res.BackupSHA256 = sha256Hex(braw)
+	}
+	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
+	if mainExists && mainRaw != nil {
+		res.MainSHA256 = sha256Hex(mainRaw)
+	}
+	if s.pending != nil {
 		if s.pending.markerCorrupt {
 			res.Error = "待确认保存标记损坏/异常，无法自动核对；请选择接受当前主档或恢复已验证备份（" + s.pending.markerErr + "）"
 			return res
@@ -1108,12 +1191,6 @@ func (s *Store) Recover() RecoverResult {
 			return res
 		}
 	}
-	mainPath := s.savePath()
-	backupPath := s.backupPath()
-	if bExists, braw, bUnsafe, bErr := safeRead(backupPath, MaxLoadBytes); bExists && bUnsafe == "" && bErr == nil {
-		res.BackupSHA256 = sha256Hex(braw)
-	}
-	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
 	if mainExists && mainUnsafe != "" {
 		res.Error = "主存档路径异常（" + mainUnsafe + "），无法重新加载核对"
 		return res

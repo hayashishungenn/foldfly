@@ -148,19 +148,20 @@ godot-probe-macos:
 	"$(GODOT_MACOS)" --headless --path godot --script res://tests/bridge_contract.gd
 
 # Main-scene boot probe (legacy W1 ping/launch/mesh/sample round trip).
+# Uses a fresh private mktemp directory under the current user's TMPDIR.
 godot-probe-main-macos:
-	rm -rf /tmp/foldfly-probe-main
-	FOLDFLY_SAVE_DIR=/tmp/foldfly-probe-main FOLDFLY_BRIDGE_PROBE=1 "$(GODOT_MACOS)" --headless --path godot --quit-after 3
+	@TMP="$$(mktemp -d "$${TMPDIR:?TMPDIR required}/foldfly-probe-main-XXXXXX")"; \
+	FOLDFLY_SAVE_DIR="$$TMP" FOLDFLY_BRIDGE_PROBE=1 "$(GODOT_MACOS)" --headless --path godot --quit-after 3
 
 # Isolated persistence tests (atomic write, backup rotation, corruption, lock).
+# The test creates and cleans its own private marked TMPDIR workspace.
 godot-storage-test-macos: godot-bridge-test-macos
-	rm -rf /tmp/foldfly-test-storage
-	FOLDFLY_SAVE_DIR=/tmp/foldfly-test-storage "$(GODOT_MACOS)" --headless --path godot --script res://tests/storage_test.gd
+	"$(GODOT_MACOS)" --headless --path godot --script res://tests/storage_test.gd
 
 # Headless end-to-end scene playthrough (real Buttons/HSliders, 100 rounds).
+# The test creates and cleans its own private marked TMPDIR workspace.
 godot-playthrough-macos: godot-bridge-test-macos
-	rm -rf /tmp/foldfly-test-playthrough
-	FOLDFLY_REDUCE_MOTION=1 FOLDFLY_SAVE_DIR=/tmp/foldfly-test-playthrough "$(GODOT_MACOS)" --headless --path godot --script res://tests/playthrough.gd
+	FOLDFLY_REDUCE_MOTION=1 "$(GODOT_MACOS)" --headless --path godot --script res://tests/playthrough.gd
 
 godot-test-macos: godot-probe-macos godot-probe-main-macos godot-storage-test-macos godot-playthrough-macos
 
@@ -174,4 +175,4 @@ godot-export-macos: godot-bridge-macos
 	codesign --verify --deep --strict build/desktop-macos/FoldFly.app
 
 godot-dmg-macos: godot-export-macos
-	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64-v1.3.0.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64-v1.3.0.dmg
+	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64-v1.4.0.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64-v1.4.0.dmg

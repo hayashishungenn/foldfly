@@ -30,7 +30,7 @@ func faultInjectionEnabled() bool {
 
 // StoreSetFault installs or clears a test-only fault hook on the open store.
 func (b *FoldFlyBridge) StoreSetFault(stage string) string {
-	return guard(func() string {
+	return b.guard(func() string {
 		if !faultInjectionEnabled() {
 			return jsonError(fmt.Errorf("故障注入未启用（需要 FOLDFLY_ALLOW_FAULT_INJECTION=1）"))
 		}
@@ -74,7 +74,7 @@ func (b *FoldFlyBridge) StoreSetFault(stage string) string {
 // SessionSetClock installs a deterministic UTC clock on the session for
 // tests (daily date switching, cross-midnight settlement, timestamps).
 func (b *FoldFlyBridge) SessionSetClock(rfc3339 string) string {
-	return guard(func() string {
+	return b.guard(func() string {
 		if !faultInjectionEnabled() {
 			return jsonError(fmt.Errorf("测试时钟未启用（需要 FOLDFLY_ALLOW_FAULT_INJECTION=1）"))
 		}

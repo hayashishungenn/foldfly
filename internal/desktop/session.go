@@ -481,6 +481,7 @@ type Session struct {
 	quarantineViews []HistorySummary
 	archived        []string
 	historyCorrupt  bool
+	indexFailed     bool
 	persist         PersistFunc
 	recoverFn       RecoverFunc
 	acceptFn        RecoverFunc
@@ -549,11 +550,20 @@ func NewSession(initStorage *game.MemStorage) *Session {
 		tokens:    app.NewTokenSource(),
 	}
 	s.appState = app.State{Machine: app.NewMachine(), Session: app.NewSession(), Tokens: s.tokens}
+	indexOK := false
 	if idx, err := fold.LoadPlaneIndex(); err == nil {
 		s.index = idx
 		s.loadSteps()
+		indexOK = true
 	}
-	s.loadHistory()
+	if indexOK {
+		s.loadHistory()
+	} else {
+		// Never quarantine/overwrite valid history just because the embedded
+		// plane index failed to load; keep raw history bytes untouched.
+		s.indexFailed = true
+		s.setNotice("内置机型索引加载失败，历史记录保持原始只读，禁止覆盖", "warn")
+	}
 	s.loadDraft()
 	if s.historyCorrupt {
 		s.setNotice("发现旧版或损坏的历史记录，已隔离只读保留原始数据，不混入当前历史且不可回放", "warn")
@@ -821,6 +831,9 @@ func validateHistoryAdjustments(planeID string, adj map[string]CreaseAdjustment)
 		if err1 != nil || err2 != nil || stepIdx < 0 || stepIdx >= len(steps) {
 			return fmt.Errorf("折痕偏移 %q 步数越界", key)
 		}
+		if key != fmt.Sprintf("%d:%d", stepIdx, subOp) {
+			return fmt.Errorf("折痕偏移键 %q 不是规范形式（应为 %d:%d）", key, stepIdx, subOp)
+		}
 		st := steps[stepIdx]
 		opCount := 1
 		if !st.Unfold && len(st.Operations) > 0 {
@@ -952,6 +965,9 @@ func (s *Session) validateHistoryRecord(rec historyRecord, seen map[string]bool,
 }
 
 func (s *Session) saveHistory() error {
+	if s.indexFailed {
+		return fmt.Errorf("内置机型索引不可用，拒绝覆盖原始历史存档")
+	}
 	env := historyEnvelope{
 		Version:            HistoryVersion,
 		FoldEngineVersion:  game.CurrentFoldEngineVersion,
@@ -1301,6 +1317,9 @@ func (s *Session) runFlight() (*flightRecord, error) {
 		return nil, fmt.Errorf("冻结投掷快照失败")
 	}
 	s.appState = nextState
+	// Keep the standalone token source synchronized with the frozen throw
+	// snapshot so clone/restore and settlement verify the same live token.
+	s.tokens = nextState.Tokens
 	s.snapshot = snap
 	s.seq++
 	now := s.now().UTC()
@@ -1539,6 +1558,9 @@ func (s *Session) view() StateView {
 			}
 		} else {
 			sub := s.subOp
+			if sub < 0 {
+				sub = 0
+			}
 			if sub >= len(ops) {
 				sub = len(ops) - 1
 			}
@@ -1819,7 +1841,7 @@ func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
 		// A clean "nothing to recover" answer is only valid when it carries no
 		// recovery/freeze/error flags at all; anything else is contradictory and
 		// must stay conservatively frozen.
-		if !res.OK || res.Recovered || res.NeedsRecovery || res.Frozen || res.Error != "" || res.Confirmed {
+		if !res.OK || res.Recovered || res.NeedsRecovery || res.Frozen || res.Error != "" || res.Confirmed || res.Published || res.MainChanged {
 			res.Status = "frozen"
 			res.OK = false
 			res.Confirmed = false
@@ -2002,6 +2024,7 @@ func (s *Session) recoverByChoice(kind string) (Outcome, error) {
 		label = "恢复已验证备份"
 	}
 	if fn == nil {
+		s.setNotice("当前存储不支持"+label, "warn")
 		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID()}, fmt.Errorf("当前存储不支持%s", label)
 	}
 	res := normalizePersistOutcome(fn())
@@ -2522,6 +2545,12 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			err = fmt.Errorf("请先完成全部折序")
 			break
 		}
+		if s.daily != nil {
+			// Freeze wind before simulation so the simulated flight and its
+			// recorded metadata cannot diverge (M7).
+			frozen := s.daily.Challenge.Wind
+			s.wind, s.crosswind = frozen.Head, frozen.Cross
+		}
 		if err = ValidateThrow(ThrowView{Angle: s.angle, Speed: s.speed, Wind: s.wind, Crosswind: s.crosswind}); err != nil {
 			break
 		}
@@ -2531,9 +2560,6 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		if s.daily != nil {
-			frozen := s.daily.Challenge.Wind
-			s.wind, s.crosswind = frozen.Head, frozen.Cross
-			rec.Wind, rec.Crosswind = frozen.Head, frozen.Cross
 			s.daily.FlightID = rec.ID
 			s.daily.Result = nil
 		}
@@ -2549,7 +2575,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		}
 		if !s.lastFlight.Settled {
 			// Only the frozen snapshot's throw may settle; a stale token is rejected.
-			if fn, bound := s.lastFlight, s.snapshot.Matches(s.appState.Tokens.SessionID(), s.snapshot.ThrowID); !bound || fn.PlaneID != s.snapshot.PlaneID {
+			if fn, bound := s.lastFlight, s.snapshot.Matches(s.appState.Tokens.SessionID(), s.appState.Tokens.CurrentThrow()); !bound || fn.PlaneID != s.snapshot.PlaneID {
 				err = fmt.Errorf("投掷快照已失效，不能结算")
 				break
 			}
@@ -2633,7 +2659,10 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		}
 		s.lastFlight = nil
 		s.step = 0
+		s.subOp = 0
 		s.adjustments = nil
+		s.trim = paper.TrimConfig{}
+		s.draftHist = draft.CreateHistory()
 		s.screen = ScreenPaper
 	case "back_home":
 		if err = a.only(); err != nil {
@@ -2710,6 +2739,11 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			err = fmt.Errorf("历史记录无法可信回放: %w", rerr)
 			break
 		}
+		// A history replay is a fresh settled flight: cancel any unsettled
+		// throw token, leave daily mode and reset stale fold undo history.
+		s.cancelToken()
+		s.leaveDaily()
+		s.draftHist = draft.CreateHistory()
 		s.planeID, s.paperID, s.gsm, s.grade = found.PlaneID, found.PaperID, found.GSM, found.Grade
 		s.angle, s.speed, s.wind, s.crosswind = found.Angle, found.Speed, found.Wind, found.Crosswind
 		s.adjustments = foldAdjustmentsFromJSON(found.Adjustments)
@@ -2812,6 +2846,7 @@ func (s *Session) loadDraftQuiet() {
 	_, d, info, ok := draft.LoadFrom(s.store)
 	if !ok || info == nil || info.Invalid || !info.Archive.Comparable {
 		s.draftExists = false
+		s.draftView = draft.WorkshopDraft{}
 		return
 	}
 	s.draftExists = true
@@ -2821,23 +2856,36 @@ func (s *Session) loadDraftQuiet() {
 // advanceFold moves the fold cursor, dropping adjustments at or beyond the
 // destination and keeping the draft history consistent.
 func (s *Session) advanceFold(target int) {
-	if target < s.step {
-		for k := range s.adjustments {
-			var step, sub int
-			if _, err := fmt.Sscanf(k, "%d:%d", &step, &sub); err != nil || step >= target {
-				delete(s.adjustments, k)
-			}
+	// Moving the cursor to (target, 0) drops any adjustment on target or later
+	// steps (including a partial sub-operation at the current step).
+	for k := range s.adjustments {
+		var step, sub int
+		if _, err := fmt.Sscanf(k, "%d:%d", &step, &sub); err != nil || step >= target {
+			delete(s.adjustments, k)
 		}
 	}
 	s.step = target
+	s.subOp = 0
 	next := draft.Snapshot{Step: target, SubOp: 0, Edits: map[string]draft.Edit{}}
 	for k, o := range s.adjustments {
-		next.Edits[k] = draft.Edit{Score: 1, Offset: &draft.Offset{AX: o.AX, AY: o.AY, BX: o.BX, BY: o.BY}}
+		// Preserve recorded fold quality/edit metadata when it still exists.
+		e, ok := s.draftHist.Cursor.Edits[k]
+		if !ok || e.Score <= 0 {
+			e = draft.Edit{Score: 1}
+		}
+		e.Offset = &draft.Offset{AX: o.AX, AY: o.AY, BX: o.BX, BY: o.BY}
+		next.Edits[k] = e
 	}
-	s.draftHist = draft.PushHistory(s.draftHist, draft.SnapshotAt(s.draftHist.Cursor, next, nil))
-	if s.draftHist.Cursor.Edits == nil {
-		s.draftHist.Cursor.Edits = map[string]draft.Edit{}
+	hist := draft.PushHistory(s.draftHist, draft.SnapshotAt(s.draftHist.Cursor, next, nil))
+	if hist.Cursor.Step == target && hist.Cursor.SubOp == 0 {
+		// PushHistory is a no-op when the cursor coordinates are unchanged;
+		// still update the pruned edits and reset any stale sub-operation.
+		hist.Cursor = next
 	}
+	if hist.Cursor.Edits == nil {
+		hist.Cursor.Edits = map[string]draft.Edit{}
+	}
+	s.draftHist = hist
 }
 
 // GeometryForScene returns the fold request fields the scene needs to call

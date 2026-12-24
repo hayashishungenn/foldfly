@@ -1,11 +1,15 @@
 extends SceneTree
-## Isolated persistence + bridge-contract tests (stage 3 P0 / stage 4 P0).
-## Run: FOLDFLY_SAVE_DIR=<tmp> godot --headless --path godot --script res://tests/storage_test.gd
+## Isolated persistence + bridge-contract tests (stages 3-7).
+## Creates its own private, uniquely marked synthetic workspace under the
+## user's TMPDIR; ignores external save-directory overrides and never deletes
+## anything outside its own verified test root.
+## Run: godot --headless --path godot --script res://tests/storage_test.gd
 ## Covers: Go OS lock (flock), verified atomic commit/backup, corrupt/empty/
 ## schema recovery, symlink/legacy-lock safety, real independent process lock
 ## contention + kill release, session transaction rollback on real disk
 ## failure, SessionNew invalid/oversized input cache invalidation.
 
+const SafeWorkspace = preload("res://tests/safe_workspace.gd")
 const SAVE_NAME := "foldfly_save.json"
 const BACKUP_NAME := "foldfly_save.json.bak"
 const LOCK_NAME := "foldfly_save.flock"
@@ -14,6 +18,8 @@ const LEGACY_LOCK := "foldfly_save.lock"
 var _fails: Array[String] = []
 var _checks := 0
 var _base := ""
+var _base_real := ""
+var _base_token := ""
 var bridge: Object
 
 func _check(cond: bool, label: String) -> void:
@@ -26,25 +32,15 @@ func _json(raw: String) -> Dictionary:
 	var p = JSON.parse_string(raw)
 	return p if typeof(p) == TYPE_DICTIONARY else {}
 
-func _rm_tree(path: String) -> void:
-	if not DirAccess.dir_exists_absolute(path):
-		if FileAccess.file_exists(path) or _is_link(path):
-			DirAccess.remove_absolute(path)
-		return
-	var d := DirAccess.open(path)
-	if d != null:
-		d.list_dir_begin()
-		var n := d.get_next()
-		while n != "":
-			if n != "." and n != "..":
-				var child := path.path_join(n)
-				if d.current_is_dir():
-					_rm_tree(child)
-				else:
-					DirAccess.remove_absolute(child)
-			n = d.get_next()
-		d.list_dir_end()
-	DirAccess.remove_absolute(path)
+# Safe deletion gate: only the marked synthetic workspace created by this
+# process may be removed; arbitrary paths, root/home, traversal, symlinks and
+# existing unmarked directories are refused before any filesystem mutation.
+func _rm_tree(path: String) -> bool:
+	var res: Dictionary = SafeWorkspace.remove_tree(path, _base_real, _base_token)
+	if not bool(res.get("ok", false)):
+		print("SAFE_REJECT ", path, " : ", str(res.get("error", "")))
+		return false
+	return true
 
 func _is_link(path: String) -> bool:
 	var o: Array = []
@@ -78,21 +74,39 @@ func _sha_of(path: String) -> String:
 func _poll_file(path: String, timeout_ms: int) -> bool:
 	var deadline := Time.get_ticks_msec() + timeout_ms
 	while Time.get_ticks_msec() < deadline:
-		if FileAccess.file_exists(path) and FileAccess.get_file_as_string(path) != "":
-			return true
+		if FileAccess.file_exists(path):
+			var text := FileAccess.get_file_as_string(path)
+			if text != "":
+				var parsed = JSON.parse_string(text)
+				if typeof(parsed) == TYPE_DICTIONARY and not (parsed as Dictionary).is_empty():
+					return true
 		OS.delay_msec(20)
 	return false
+
+func _inode_of(path: String) -> String:
+	var out: Array = []
+	if OS.execute("/usr/bin/stat", ["-f", "%i", path], out, true) != 0:
+		return ""
+	return str(out[0]).strip_edges() if out.size() > 0 else ""
 
 func _pid_alive(pid: int) -> bool:
 	var out: Array = []
 	return OS.execute("/bin/ps", ["-p", str(pid), "-o", "pid="], out, true) == 0
 
 func _initialize() -> void:
-	var env := OS.get_environment("FOLDFLY_SAVE_DIR")
-	_base = env if env != "" else "/tmp/foldfly-storage-test-%d" % OS.get_process_id()
-	_rm_tree(_base)
-	DirAccess.make_dir_recursive_absolute(_base)
+	var ws: Dictionary = SafeWorkspace.create("storage")
+	if not bool(ws.get("ok", false)):
+		print("RESULT failed checks=1 failures=1 storage_tests safe_workspace_refused=", str(ws.get("error", "")))
+		quit(1)
+		return
+	_base = str(ws.get("root", ""))
+	_base_real = str(ws.get("real", ""))
+	_base_token = str(ws.get("token", ""))
+	_test_safe_workspace_gate(_base, _base_real, _base_token)
 	bridge = ClassDB.instantiate("FoldFlyBridge")
+	# M7 P0 gate: cross-store session/cache identity isolation runs before any
+	# ordinary persistence scenario.
+	_test_cross_store_bridge(_base.path_join("crossstore"))
 	_test_store_commit_and_backup(_base.path_join("commit"))
 	_test_store_fault_and_corruption(_base.path_join("corrupt"))
 	_test_store_symlink_and_legacy(_base.path_join("safety"))
@@ -106,12 +120,57 @@ func _initialize() -> void:
 	_test_pending_marker_external_accept_bridge(_base.path_join("external"))
 	_test_marker_dir_sync_bridge(_base.path_join("markersync"))
 	bridge.free()
+	var cleanup: Dictionary = SafeWorkspace.remove_tree(_base, _base_real, _base_token)
+	_check(bool(cleanup.get("ok", false)), "safe workspace cleanup removed only own marked root: " + str(cleanup.get("error", "")))
 	if _fails.is_empty():
 		print("RESULT ok checks=%d failures=0 storage_tests" % _checks)
 		quit(0)
 	else:
 		print("RESULT failed checks=%d failures=%d storage_tests" % [_checks, _fails.size()])
 		quit(1)
+
+# Synthetic sentinel/symlink gate test: proves removal refuses unsafe targets
+# without deleting real files, and that symlinks inside the owned workspace are
+# unlinked without following them.
+func _test_safe_workspace_gate(root: String, root_real: String, token: String) -> void:
+	var sentinel_dir := root.path_join("gate_sentinel")
+	DirAccess.make_dir_absolute(sentinel_dir)
+	_write(sentinel_dir.path_join("keep.txt"), "sentinel-keep")
+	var outside_target := root.path_join("gate_outside")
+	DirAccess.make_dir_absolute(outside_target)
+	_write(outside_target.path_join("keep.txt"), "outside-keep")
+	var link_path := root.path_join("gate_link")
+	OS.execute("/bin/ln", ["-s", outside_target, link_path], [], true)
+	_check(SafeWorkspace._is_link(link_path), "gate synthetic symlink created inside owned workspace")
+	var reject_cases := [
+		["/", root_real, token],
+		[OS.get_environment("HOME"), root_real, token],
+		[root + "/../" + root.get_file(), root_real, token],
+		[sentinel_dir, root_real, token],
+		[link_path, root_real, token],
+		[root, root_real, "wrong-token"],
+		[root, "", token],
+		[root, root_real, ""],
+		[root.path_join("does_not_exist"), root_real, token],
+	]
+	for rc in reject_cases:
+		var res: Dictionary = SafeWorkspace.remove_tree(str(rc[0]), str(rc[1]), str(rc[2]))
+		_check(not bool(res.get("ok", true)), "safe gate rejects unsafe deletion target: " + str(rc[0]))
+	_check(_read(sentinel_dir.path_join("keep.txt")) == "sentinel-keep" and _read(outside_target.path_join("keep.txt")) == "outside-keep", "rejected deletions left synthetic sentinels untouched")
+	_check(SafeWorkspace._is_link(link_path) and not _is_link(sentinel_dir), "rejected symlink deletion left link + target untouched")
+	# A second owned workspace with a symlink child: cleanup must unlink the
+	# symlink itself, never recurse into its target.
+	var ws2: Dictionary = SafeWorkspace.create("symlink-clean")
+	_check(bool(ws2.get("ok", false)), "second safe workspace created")
+	if bool(ws2.get("ok", false)):
+		var r2 := str(ws2.get("root", ""))
+		OS.execute("/bin/ln", ["-s", outside_target, r2.path_join("inside_link")], [], true)
+		var cr: Dictionary = SafeWorkspace.remove_tree(r2, str(ws2.get("real", "")), str(ws2.get("token", "")))
+		_check(bool(cr.get("ok", false)), "owned workspace with symlink child cleaned safely: " + str(cr.get("error", "")))
+		_check(not DirAccess.dir_exists_absolute(r2) and not SafeWorkspace._is_link(r2), "owned workspace root removed")
+		_check(_read(outside_target.path_join("keep.txt")) == "outside-keep" and SafeWorkspace._is_dir(outside_target), "symlink target outside workspace untouched by cleanup")
+	_check(_rm_tree(sentinel_dir) == false, "_rm_tree wrapper refuses existing unmarked subdirectory")
+	_check(_read(sentinel_dir.path_join("keep.txt")) == "sentinel-keep", "refused _rm_tree left sentinel intact")
 
 func _test_store_commit_and_backup(dir: String) -> void:
 	var o := _json(str(bridge.store_open(dir)))
@@ -153,6 +212,12 @@ func LockNameLeftovers(dir: String) -> Array:
 		if f.contains(".tmp-"):
 			out.append(f)
 	return out
+
+func _set_mode(path: String, mode: String) -> bool:
+	return OS.execute("/bin/chmod", [mode, path], [], true) == 0
+
+func _is_root() -> bool:
+	return str(OS.get_environment("USER")) == "root" or str(OS.get_environment("EUID")) == "0"
 
 func _test_store_fault_and_corruption(dir: String) -> void:
 	DirAccess.make_dir_recursive_absolute(dir)
@@ -205,9 +270,9 @@ func _test_store_fault_and_corruption(dir: String) -> void:
 	var rr := _json(str(bridge.store_save('{"v":"1"}')))
 	_check(rr.get("ok", false), "perm baseline save")
 	var sha_before := _sha_of(d4.path_join(SAVE_NAME))
-	OS.execute("/bin/chmod", ["500", d4], [], true)
+	_check(_set_mode(d4, "500"), "perm test chmod 500 succeeded")
 	var rf := _json(str(bridge.store_save('{"v":"2"}')))
-	OS.execute("/bin/chmod", ["700", d4], [], true)
+	_check(_set_mode(d4, "700"), "perm test chmod 700 restored")
 	_check(rf.get("ok", true) == false and rf.get("published", true) == false, "permission-denied save failed: " + str(rf))
 	_check(rf.get("error", "") != "" and _sha_of(d4.path_join(SAVE_NAME)) == sha_before, "permission failure kept main and reported error")
 	var retry := _json(str(bridge.store_save('{"v":"2"}')))
@@ -286,8 +351,8 @@ func _test_real_process_locks(dir: String) -> void:
 	var ready_info := _json(_read(ready))
 	_check(ready_info.get("locked", false) == true and ready_info.get("backend", "") == "flock", "holder acquired OS lock: " + str(ready_info))
 	var lock_path := sdir.path_join(LOCK_NAME)
-	var lock_ino := FileAccess.get_modified_time(lock_path)
-	_check(FileAccess.file_exists(lock_path), "lock file exists while held")
+	var lock_ino := _inode_of(lock_path)
+	_check(lock_ino != "" and FileAccess.file_exists(lock_path), "lock file exists while held (real inode)")
 	# Main app (this process) tries to open while holder owns the OS lock → read-only, no writes.
 	var opened := _json(str(bridge.store_open(sdir)))
 	_check(opened.get("locked", true) == false and opened.get("read_only", false) == true, "second process read-only under active OS lock: " + str(opened))
@@ -304,7 +369,7 @@ func _test_real_process_locks(dir: String) -> void:
 		OS.delay_msec(20)
 		waited += 20
 	_check(not _pid_alive(int(ready_info.get("pid", pid))), "holder process killed")
-	_check(FileAccess.file_exists(lock_path), "lock file remains after holder crash")
+	_check(FileAccess.file_exists(lock_path) and _inode_of(lock_path) == lock_ino, "lock file remains after holder crash with same inode")
 	var after := _json(str(bridge.store_open(sdir)))
 	_check(after.get("locked", false) == true, "new process acquires lock after holder crash: " + str(after))
 	var saved := _json(str(bridge.store_save('{"writer":"after-kill"}')))
@@ -354,9 +419,9 @@ func _test_session_transaction(dir: String) -> void:
 	var state_before := JSON.stringify(last.get("state", {}))
 	var rev_before := str(last.get("samplesRevision", ""))
 	# Real disk failure: make the directory read-only, then try a dirty action.
-	OS.execute("/bin/chmod", ["500", dir], [], true)
+	_check(_set_mode(dir, "500"), "txn chmod 500 succeeded")
 	var fail := _json(str(bridge.session_action('{"type":"fold_next"}')))
-	OS.execute("/bin/chmod", ["700", dir], [], true)
+	_check(_set_mode(dir, "700"), "txn chmod 700 restored")
 	_check(fail.get("ok", true) == false and fail.get("invalidated", false) == true, "dirty action fails + invalidates when save fails: " + str(fail))
 	_check(str(fail.get("error", "")).contains("回滚"), "save failure error states rollback truthfully: " + str(fail.get("error", "")))
 	_check(_sha_of(dir.path_join(SAVE_NAME)) == disk_before, "failed transaction left disk unchanged")
@@ -796,9 +861,9 @@ func _test_daily_challenge_bridge(dir: String) -> void:
 	_check(_sact({"type": "set_throw", "angle": 20.0, "speed": 15.0}).get("ok", false), "duration throw params")
 	_check(_sact({"type": "throw"}).get("ok", false), "duration throw active")
 	var disk_before_fail := _sha_of(main_path)
-	OS.execute("/bin/chmod", ["500", dir], [], true)
+	_check(_set_mode(dir, "500"), "daily chmod 500 succeeded")
 	var settle_fail := _sact({"type": "settle"})
-	OS.execute("/bin/chmod", ["700", dir], [], true)
+	_check(_set_mode(dir, "700"), "daily chmod 700 restored")
 	_check(settle_fail.get("ok", true) == false and settle_fail.get("invalidated", false) and str(settle_fail.get("error", "")).contains("回滚") and str(settle_fail.get("persistence", {}).get("status", "")) == "failed", "daily settle disk failure rolled back with structured failed persistence")
 	_check(_sha_of(main_path) == disk_before_fail, "failed daily settle left disk unchanged")
 	var snap_fail: Dictionary = _json(str(bridge.session_storage())).get("entries", {})
@@ -1088,3 +1153,93 @@ func _test_marker_dir_sync_bridge(dir: String) -> void:
 	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false) and _sact({"type": "begin_fold"}).get("ok", false), "markersync save works after explicit accept")
 	bridge.store_close()
 	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+
+# M7 P0: two synthetic stores A/B. A session/cache/token from A must never
+# persist into B or survive switching/closing/failed open; a new session over
+# B must be created and identity-checked. Read-only invalid stores reject writes.
+func _test_cross_store_bridge(dir: String) -> void:
+	DirAccess.make_dir_recursive_absolute(dir)
+	var dir_a := dir.path_join("store_a")
+	var dir_b := dir.path_join("store_b")
+	var dir_bad := dir.path_join("store_bad")
+	DirAccess.make_dir_recursive_absolute(dir_a)
+	DirAccess.make_dir_recursive_absolute(dir_b)
+	DirAccess.make_dir_recursive_absolute(dir_bad)
+	# Seed B with a real save; corrupt bad store with no backup.
+	var ob := _json(str(bridge.store_open(dir_b)))
+	_check(ob.get("ok", false) and ob.get("locked", false) and int(ob.get("store_generation", 0)) > 0, "crossstore seed B opened with generation")
+	_check(_json(str(bridge.store_save('{"seed":"B"}'))).get("ok", false), "crossstore seed B saved")
+	bridge.store_close()
+	var b_main := dir_b.path_join(SAVE_NAME)
+	var b_before := _sha_of(b_main)
+	_write(dir_bad.path_join(SAVE_NAME), "{corrupt-no-backup")
+	var bad_before := _sha_of(dir_bad.path_join(SAVE_NAME))
+	# Open A and build a session with active state, mesh token and sample token.
+	var oa := _json(str(bridge.store_open(dir_a)))
+	_check(oa.get("ok", false) and oa.get("locked", false) and int(oa.get("store_generation", 0)) > 0, "crossstore A opened")
+	var gen_a := int(oa.get("store_generation", 0))
+	var sa := _json(str(bridge.session_new("{}")))
+	_check(sa.get("ok", false) and int(sa.get("storeGeneration", 0)) == gen_a, "crossstore A session bound to generation")
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "crossstore A open_plane")
+	var af := _sact({"type": "begin_fold"})
+	_check(af.get("ok", false) and bool(af.get("saved", false)) and int(af.get("state", {}).get("step", -1)) == 0, "crossstore A begin_fold persisted draft")
+	var a_main := dir_a.path_join(SAVE_NAME)
+	var a_before := _sha_of(a_main)
+	var am := _json(str(bridge.fold_mesh('{"planeId":"dart","paperId":"a4"}')))
+	var a_mesh_tok := str(am.get("token", ""))
+	_check(am.get("ok", false) and a_mesh_tok != "" and bridge.mesh_vertices(a_mesh_tok).size() > 0, "crossstore A cached real mesh token")
+	var afl := _json(str(bridge.fly('{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15}')))
+	var asm := _json(str(bridge.samples_meta()))
+	var a_sample_rev := str(asm.get("revision", ""))
+	_check(afl.get("ok", false) and a_sample_rev != "" and bridge.samples_chunk(0, 1, a_sample_rev).size() > 0, "crossstore A cached real samples token")
+	# Switch to B without SessionNew: A session/cache/tokens die immediately.
+	var ob2 := _json(str(bridge.store_open(dir_b)))
+	var gen_b := int(ob2.get("store_generation", 0))
+	_check(ob2.get("ok", false) and ob2.get("locked", false) and bool(ob2.get("session_invalidated", false)) and gen_b > gen_a, "crossstore StoreOpen(B) advances generation + reports invalidated A session")
+	var stale_act := _sact({"type": "fold_next"})
+	_check(stale_act.get("ok", true) == false and bool(stale_act.get("invalidated", false)) and str(stale_act.get("error", "")).contains("尚未创建桌面会话"), "crossstore old A session action rejected after switching to B: " + str(stale_act.get("error", "")))
+	_check(str(bridge.mesh_meta()).contains('"ok":false') and bridge.mesh_vertices(a_mesh_tok).size() == 0, "crossstore old mesh meta/token invalid after switch")
+	_check(str(bridge.samples_meta()).contains('"ok":false') and bridge.samples_chunk(0, 1, a_sample_rev).size() == 0, "crossstore old sample meta/token invalid after switch")
+	_check(_sha_of(b_main) == b_before, "crossstore B bytes untouched by stale A session")
+	_check(_sha_of(a_main) == a_before, "crossstore A bytes untouched by switch")
+	var b_status := _json(str(bridge.store_status()))
+	_check(bool(b_status.get("locked", false)) and str(b_status.get("backend", "")) == "flock", "crossstore B lock held after switch")
+	# New session over B, identity-checked and writable to B only.
+	var sb := _json(str(bridge.session_new(JSON.stringify(ob2.get("entries", {})))))
+	_check(sb.get("ok", false) and int(sb.get("storeGeneration", 0)) == gen_b, "crossstore new B session bound to B generation")
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "crossstore B open_plane")
+	var bf := _sact({"type": "begin_fold"})
+	_check(bf.get("ok", false) and bool(bf.get("saved", false)), "crossstore new B session saves to B")
+	_check(_sha_of(b_main) != b_before and _sha_of(a_main) == a_before, "crossstore B changed, A untouched")
+	var b_after_save := _sha_of(b_main)
+	var bm := _json(str(bridge.fold_mesh('{"planeId":"dart","paperId":"a4"}')))
+	var b_mesh_tok := str(bm.get("token", ""))
+	_check(bm.get("ok", false) and b_mesh_tok != "" and bridge.mesh_vertices(b_mesh_tok).size() > 0, "crossstore B cached mesh")
+	# Close store: session + caches gone; direct/action writes rejected.
+	var cl := _json(str(bridge.store_close()))
+	_check(cl.get("ok", false) and bool(cl.get("session_invalidated", false)) and int(cl.get("store_generation", 0)) > gen_b, "crossstore StoreClose invalidates session + advances generation")
+	var after_close := _sact({"type": "fold_next"})
+	_check(after_close.get("ok", true) == false and bool(after_close.get("invalidated", false)), "crossstore action after close rejected/invalidated")
+	_check(str(bridge.mesh_meta()).contains('"ok":false') and bridge.mesh_vertices(b_mesh_tok).size() == 0, "crossstore mesh cache cleared on close")
+	var direct_closed := _json(str(bridge.store_save('{"x":"1"}')))
+	_check(direct_closed.get("ok", true) == false, "crossstore direct store_save after close rejected")
+	_check(_sha_of(b_main) == b_after_save, "crossstore B bytes untouched after close")
+	# Session without any opened store is explicitly read-only; dirty action rolls back.
+	var sn_none := _json(str(bridge.session_new("{}")))
+	_check(sn_none.get("ok", false) and bool(sn_none.get("readOnly", false)), "crossstore session without store is read-only")
+	# Failed load (corrupt main, no backup) is read-only and never writes.
+	var obad := _json(str(bridge.store_open(dir_bad)))
+	_check(obad.get("ok", true) == false and bool(obad.get("corrupt_main", false)) and bool(obad.get("locked", false)), "crossstore corrupt no-backup load reports not-ok but holds lock")
+	var sb2 := _json(str(bridge.session_new(JSON.stringify(obad.get("entries", {})))))
+	_check(sb2.get("ok", false) and bool(sb2.get("readOnly", false)) and str(sb2.get("lockError", "")).contains("只读"), "crossstore invalid-load session is explicitly read-only")
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "crossstore read-only navigation allowed")
+	var bad_dirty := _sact({"type": "begin_fold"})
+	_check(bad_dirty.get("ok", true) == false and bool(bad_dirty.get("invalidated", false)) and str(bad_dirty.get("error", "")).contains("只读"), "crossstore invalid-load dirty action rejected read-only: " + str(bad_dirty.get("error", "")))
+	_check(_sha_of(dir_bad.path_join(SAVE_NAME)) == bad_before and not FileAccess.file_exists(dir_bad.path_join("foldfly_save.pending.json")), "crossstore invalid-load dirty action left corrupt main + no marker")
+	bridge.store_close()
+	# Reopen A: its original draft/bytes are intact and readable.
+	var oa2 := _json(str(bridge.store_open(dir_a)))
+	_check(oa2.get("ok", false) and oa2.get("locked", false) and _sha_of(a_main) == a_before and str(oa2.get("entries", {}).get("foldfly-workshop-draft-v1", "")) != "", "crossstore reopen A sees original bytes/draft")
+	var sa2 := _json(str(bridge.session_new(JSON.stringify(oa2.get("entries", {})))))
+	_check(sa2.get("ok", false) and str(sa2.get("state", {}).get("planeId", "")) == "dart", "crossstore reopened A session valid")
+	bridge.store_close()
