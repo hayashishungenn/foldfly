@@ -72,4 +72,6 @@
 - `stress-final/`：补丁前最终构建压力（10 轮三项全过；30 轮 play30-14 exit=134 崩溃，完整栈 `crash-first-play30-14.log` 与副本 `crash-before-patch-play30-14.log`）；`stress-patched/`：补丁后最终构建压力 10→30 轮三项 120/120 exit 0（`summary.log` 与每轮独立日志）；`bridge-clean-build.log`/`bridge-test-build.log`、`pinner-repro.log`（简化普通 goroutine 复现未触发，仅记录）。
 
 ## 7. 提交与推送
-（见提交后补充；仅本地门禁全部通过后普通提交推送现有 main，不强推；`AGENTS.md` 用户既有改动保留未提交。）
+- 阶段 5 源码/测试/文档/DMG 版本提交：**`892cbc8bcda617e9db8ade586022abe37a3fe0e7`**（父 `a9a24b2ef4ec53f7269c93ac1825dc7135c85eec`），普通推送 `a9a24b2..892cbc8 main -> main` 至 `origin`（`https://github.com/hayashishungenn/foldfly.git`，实际公开仓库）；`git ls-remote origin refs/heads/main` 核对为 `892cbc8bcda617e9db8ade586022abe37a3fe0e7`，未 force。29 个文件，+3720/−204。
+- 工作树中 `AGENTS.md` 为用户既有未提交改动（非本轮），保留未暂存、未提交；仓库无 `.github/workflows`；提交不含 `tests/golden` 改动（门禁生成文件已另存 `out/.../final-g2-numeric-*.arm64.json*` 并恢复基线）、`out/`、`build/`、DMG、根目录 `foldflygodot` 二进制、日志、真实存档或私密数据。
+- 本节 SHA 记录提交随后普通推送，最终远端 main 以 `git ls-remote` 为准。
