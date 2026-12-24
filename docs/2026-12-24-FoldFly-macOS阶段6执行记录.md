@@ -63,4 +63,4 @@
 ## 6. 压力、提交与推送
 - **最终 30 轮三类压力（`stress30/`）**：2026-12-24T13:05:38Z→13:29:14Z，使用最终加固后的测试 tag 桥与最终 DMG 只读挂载副本导出的 clean 桥 app；**30/30 轮 playthrough + 30/30 轮 storage + 30/30 轮导出 app 启动全部 exit 0**（`summary.log` 90 条 `exit=0`，`done fail=0`，无 `crash-first-*`）。三次压力尝试（clean 桥误跑、加固前主动停止的 4 轮部分、最终 30 轮）日志均保留在 `out/.../stage6/`，未删除或跳过失败记录。
 - 最终工作区 `godot/extensions/libfoldfly-darwin-arm64.dylib` 已重建为 clean 桥（`FOLDFLY_CLEAN_BRIDGE=1`、`injected-%s=0`、`FOLDFLY_GODOTGO_PINNER_PATCH=1`）；`make gate-golden` 在压力后再次复跑 exit 0（`final-gate-golden2.log`），`tests/golden` 干净。
-- 提交/推送：待本节补记 SHA（仅本地门禁与压力全部通过后普通提交推送现有 main，不强推；`AGENTS.md` 用户改动保留未暂存）。
+- 阶段 6 源码/测试/文档提交：**`703f700deaf67353c0e3e5b763cfd51ab503d157`**（父 `afbed84809b9f63fdc217831fccc6858224d6fa0`），普通推送 `afbed84..703f700 main -> main` 至 `origin`（`https://github.com/hayashishungenn/foldfly.git`，实际公开仓库）；`git ls-remote origin refs/heads/main` 核对为 `703f700deaf67353c0e3e5b763cfd51ab503d157`，未 force，18 个文件 +1292/−116。工作树中 `AGENTS.md` 为用户既有未提交改动，保留未暂存未提交；提交不含 `tests/golden` 改动、`out/`、`build/`、DMG、根目录二进制、真实存档或私密数据，无 `.github/workflows`。本节 SHA 记录提交随后普通推送，最终远端 main 以 `git ls-remote` 为准。
