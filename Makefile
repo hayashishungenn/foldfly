@@ -156,4 +156,4 @@ godot-export-macos: godot-bridge-macos
 	codesign --verify --deep --strict build/desktop-macos/FoldFly.app
 
 godot-dmg-macos: godot-export-macos
-	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64-v1.1.0.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64-v1.1.0.dmg
+	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64-v1.2.0.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64-v1.2.0.dmg

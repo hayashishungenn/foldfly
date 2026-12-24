@@ -46,6 +46,7 @@ const (
 	ScreenFlight  = "flight"
 	ScreenResult  = "result"
 	ScreenHistory = "history"
+	ScreenDaily   = "daily"
 )
 
 // Gameplay input bounds shared with the web sliders and internal/game.
@@ -204,6 +205,12 @@ type HistorySummary struct {
 	Legacy     bool   `json:"legacy,omitempty"`
 	Invalid    bool   `json:"invalid,omitempty"`
 	Reason     string `json:"reason,omitempty"`
+	// Daily challenge metadata (stage 4 P1): origin date/event/score of the
+	// frozen daily run that produced this record. Never used to re-score.
+	DailyDate    string  `json:"dailyDate,omitempty"`
+	DailyEvent   string  `json:"dailyEvent,omitempty"`
+	DailyScore   float64 `json:"dailyScore,omitempty"`
+	DailyNewBest bool    `json:"dailyNewBest,omitempty"`
 }
 
 // DraftView reports the resumable workshop draft.
@@ -273,6 +280,8 @@ type StateView struct {
 	History           []HistorySummary            `json:"history"`
 	HistoryArchived   []string                    `json:"historyArchived,omitempty"`
 	Draft             DraftView                   `json:"draft"`
+	DailyOffer        *DailyOfferView             `json:"dailyOffer,omitempty"`
+	DailyRun          *DailyRunView               `json:"dailyRun,omitempty"`
 	Notice            string                      `json:"notice,omitempty"`
 	NoticeTone        string                      `json:"noticeTone,omitempty"`
 	FoldEngineVersion int                         `json:"foldEngineVersion"`
@@ -300,12 +309,45 @@ type FlightOutcome struct {
 	MeshReq        MeshRequest
 }
 
+// PersistOutcome is the structured persistence result crossing
+// Store → Session → GDExtension bridge → UI. Callers must branch on Status /
+// OK / Published / Confirmed / NeedsRecovery / Frozen, never on Error text.
+type PersistOutcome struct {
+	Status        string `json:"status"` // saved | failed | unconfirmed | frozen | read_only | recovered
+	OK            bool   `json:"ok"`
+	Published     bool   `json:"published"`
+	MainChanged   bool   `json:"main_changed"`
+	Confirmed     bool   `json:"confirmed"`
+	NeedsRecovery bool   `json:"needs_recovery,omitempty"`
+	Frozen        bool   `json:"frozen,omitempty"`
+	Recovered     bool   `json:"recovered,omitempty"`
+	Warning       string `json:"warning,omitempty"`
+	Notice        string `json:"notice,omitempty"`
+	Error         string `json:"error,omitempty"`
+	MainSHA256    string `json:"main_sha256,omitempty"`
+	BackupSHA256  string `json:"backup_sha256,omitempty"`
+	EntriesDigest string `json:"entries_digest,omitempty"`
+}
+
+// PersistFunc commits the session storage snapshot. It must return a
+// structured outcome describing whether the save was published and confirmed.
+type PersistFunc func(map[string]string) PersistOutcome
+
+// RecoverFunc reloads the persisted main and verifies its digest against the
+// unconfirmed publish. It must never write or rotate files.
+type RecoverFunc func() PersistOutcome
+
 // Outcome is the result of one Action.
 type Outcome struct {
 	State          StateView
 	ActiveFlightID string
 	Flight         *FlightOutcome // non-nil when new samples become active
 	Dirty          bool           // storage changed and should be persisted
+	// Persist carries the structured result when persistence was attempted
+	// (or remains frozen from an unconfirmed publish). PersistFrozen reports
+	// whether the session is currently write-frozen until reload verification.
+	Persist       PersistOutcome
+	PersistFrozen bool
 	// Fold drag result (fold_drag): accepted commits one sub-operation; a
 	// rejected gesture leaves the state unchanged with a hint.
 	DragAccepted bool
@@ -374,6 +416,12 @@ type historyRecord struct {
 	SamplesDigest       string                      `json:"samplesDigest"`
 	Aero                model.Aero                  `json:"aero"`
 	Samples             []model.Sample              `json:"samples"`
+	// Frozen daily challenge origin (optional; absent on free-flight records).
+	DailyDate         string  `json:"dailyDate,omitempty"`
+	DailyEvent        string  `json:"dailyEvent,omitempty"`
+	DailyRulesVersion int     `json:"dailyRulesVersion,omitempty"`
+	DailyScore        float64 `json:"dailyScore,omitempty"`
+	DailyNewBest      bool    `json:"dailyNewBest,omitempty"`
 }
 
 // legacyHistoryRecord mirrors the stage-2 v1 record fields used for read-only
@@ -429,7 +477,11 @@ type Session struct {
 	quarantineViews []HistorySummary
 	archived        []string
 	historyCorrupt  bool
-	persist         func(map[string]string) error
+	persist         PersistFunc
+	recoverFn       RecoverFunc
+	persistFrozen   bool
+	persistInfo     PersistOutcome
+	daily           *dailyRun
 
 	notice      string
 	noticeTone  string
@@ -836,6 +888,9 @@ func (s *Session) validateHistoryRecord(rec historyRecord, seen map[string]bool,
 		rec.Wind < -MaxWind || rec.Wind > MaxWind || rec.Crosswind < -MaxCrosswind || rec.Crosswind > MaxCrosswind {
 		return fmt.Errorf("记录投掷参数越界")
 	}
+	if derr := validateDailyRecordFields(rec); derr != nil {
+		return derr
+	}
 	if rec.Duration <= 0 || rec.Duration > MaxHistoryDuration || rec.Distance < 0 || rec.Distance > MaxHistoryDistance ||
 		rec.Height < 0 || rec.Height > MaxHistoryHeight || math.Abs(rec.Drift) > MaxHistoryDistance {
 		return fmt.Errorf("记录成绩超出合理范围")
@@ -920,7 +975,11 @@ func summaryOf(rec historyRecord) HistorySummary {
 		PaperID: rec.PaperID, PaperName: rec.PaperName,
 		GSM: rec.GSM, Grade: rec.Grade, GradeName: rec.GradeName,
 		Distance: rec.Distance, Duration: rec.Duration, Height: rec.Height, Drift: rec.Drift, Landed: rec.Landed,
-		Replayable: true,
+		Replayable:   true,
+		DailyDate:    rec.DailyDate,
+		DailyEvent:   rec.DailyEvent,
+		DailyScore:   rec.DailyScore,
+		DailyNewBest: rec.DailyNewBest,
 	}
 }
 
@@ -1456,6 +1515,8 @@ func (s *Session) view() StateView {
 		},
 		Notice: s.notice, NoticeTone: s.noticeTone,
 		FoldEngineVersion: game.CurrentFoldEngineVersion, FlightModelVer: game.CurrentFlightModelVersion,
+		DailyOffer: s.dailyOfferView(),
+		DailyRun:   s.dailyRunView(),
 	}
 	target := s.targetView()
 	v.Target = target
@@ -1603,16 +1664,63 @@ func ValidateThrow(t ThrowView) error {
 	return nil
 }
 
-// SetPersist installs the persistence callback invoked inside the Act
-// transaction whenever an action reports Dirty. A callback error rolls back
-// the entire session (state, storage snapshot, tokens, history, draft).
-func (s *Session) SetPersist(fn func(map[string]string) error) { s.persist = fn }
+// SetPersist installs the persistence callbacks invoked inside the Act
+// transaction. save is called whenever an action reports Dirty; recoverFn is
+// called by the `reload_store` action to re-read the main save and verify its
+// digest against an unconfirmed publish.
+//
+// Transaction rules (stage 4 P0):
+//   - Status failed / read_only / frozen (nothing written): roll back the
+//     whole session snapshot and report the error truthfully.
+//   - Status saved (published and read-back confirmed, possibly with a
+//     durability Warning): adopt the applied state and keep the warning.
+//   - Status unconfirmed (published but not confirmed): adopt the applied
+//     state (never show stale memory over a possibly new disk), freeze writes
+//     with PersistFrozen and require reload+digest verification before any
+//     further write. No automatic retry is attempted.
+func (s *Session) SetPersist(save PersistFunc, recoverFn RecoverFunc) {
+	s.persist = save
+	s.recoverFn = recoverFn
+}
 
-// Act applies one action as an atomic transaction: state, in-memory storage,
-// tokens and history are snapshotted first; any error (including persistence
-// failure) restores the complete snapshot so a failed action has no effect,
-// and retrying it applies and persists exactly once.
+func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
+	if res.Status == "" {
+		switch {
+		case res.OK:
+			res.Status = "saved"
+		case res.Published:
+			res.Status = "unconfirmed"
+		case res.Frozen || res.NeedsRecovery:
+			res.Status = "frozen"
+		default:
+			res.Status = "failed"
+		}
+	}
+	if res.Status == "unconfirmed" {
+		res.OK = false
+		res.Published = true
+		res.MainChanged = true
+		res.Confirmed = false
+		res.NeedsRecovery = true
+		res.Frozen = true
+	}
+	if res.Status == "saved" {
+		res.OK = true
+		res.Confirmed = true
+		res.NeedsRecovery = false
+		res.Frozen = false
+	}
+	return res
+}
+
+// Act applies one action as an atomic transaction.
 func (s *Session) Act(a Action) (Outcome, error) {
+	if a.Type == "reload_store" {
+		if err := a.only(); err != nil {
+			return Outcome{State: s.view()}, err
+		}
+		return s.reloadStore()
+	}
 	snap := s.clone()
 	out, err := s.actInner(a)
 	if err != nil {
@@ -1620,13 +1728,107 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		return Outcome{State: s.view()}, err
 	}
 	if out.Dirty && s.persist != nil {
-		entries := s.StorageSnapshot()
-		if perr := s.persist(entries); perr != nil {
+		if s.persistFrozen {
 			s.restore(snap)
-			return Outcome{State: s.view()}, fmt.Errorf("存档保存失败，操作已回滚: %w", perr)
+			res := normalizePersistOutcome(PersistOutcome{
+				Status:        "frozen",
+				NeedsRecovery: true,
+				Frozen:        true,
+				EntriesDigest: s.persistInfo.EntriesDigest,
+				Error:         "存档处于写入冻结：上次发布尚未确认，请先重新加载并核对主存档摘要",
+			})
+			return Outcome{State: s.view(), Persist: res, PersistFrozen: true},
+				fmt.Errorf("存档写入已冻结，本次操作未写入并已回滚：上次发布结果尚未确认，请重新加载并核对主存档摘要后再试")
+		}
+		res := normalizePersistOutcome(s.persist(s.StorageSnapshot()))
+		switch res.Status {
+		case "unconfirmed":
+			// Published but unconfirmed: adopt the applied state, freeze
+			// writes, surface the structured outcome. Never roll back onto
+			// stale memory and never auto-retry the save.
+			s.persistFrozen = true
+			s.persistInfo = res
+			out.Persist = res
+			out.PersistFrozen = true
+			out.State = s.view()
+			return out, nil
+		case "saved":
+			s.persistFrozen = false
+			s.persistInfo = res
+			out.Persist = res
+			out.PersistFrozen = false
+			out.State = s.view()
+			return out, nil
+		default:
+			// Nothing was published (pre-publish failure, read-only lock loss
+			// or frozen refusal): roll back the entire transaction.
+			msg := res.Error
+			if msg == "" {
+				msg = "存档保存失败"
+			}
+			if res.Status == "read_only" && !strings.HasPrefix(msg, "只读") {
+				msg = "只读模式：" + msg
+			}
+			s.restore(snap)
+			return Outcome{State: s.view(), Persist: res, PersistFrozen: s.persistFrozen},
+				fmt.Errorf("存档保存失败，操作已回滚: %s", msg)
 		}
 	}
+	// Non-dirty actions carry no new persistence outcome, except that a
+	// frozen session must keep advertising its frozen state and warning.
+	if s.persistFrozen {
+		out.Persist = s.persistInfo
+		out.PersistFrozen = true
+	}
 	return out, nil
+}
+
+// activeFlightID returns the flight whose authoritative samples may be shown
+// on the current screen (flight or result), or "" otherwise.
+func (s *Session) activeFlightID() string {
+	if (s.screen == ScreenFlight || s.screen == ScreenResult) && s.lastFlight != nil {
+		return s.lastFlight.ID
+	}
+	return ""
+}
+
+// reloadStore re-reads the main save and compares its digest with the
+// unconfirmed publish. Only a verified match clears the write freeze.
+func (s *Session) reloadStore() (Outcome, error) {
+	s.clearNotice()
+	if !s.persistFrozen {
+		s.setNotice("当前存档无需重新加载核对", "info")
+		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID()}, nil
+	}
+	if s.recoverFn == nil {
+		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID()}, fmt.Errorf("当前存储不支持重新加载核对")
+	}
+	res := normalizePersistOutcome(s.recoverFn())
+	if res.Recovered && res.OK && !res.NeedsRecovery {
+		res.Status = "recovered"
+		res.Frozen = false
+		res.NeedsRecovery = false
+		res.Error = ""
+		s.persistFrozen = false
+		s.persistInfo = res
+		notice := res.Notice
+		if notice == "" {
+			notice = "已重新加载主存档并核对摘要一致，写入已恢复"
+		}
+		s.setNotice(notice, "good")
+		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID(), Persist: res, PersistFrozen: false}, nil
+	}
+	// Recovery failed: keep the write freeze and report the structured state.
+	if res.Error == "" {
+		res.Error = "重新加载核对失败，继续保持写入冻结"
+	}
+	res.Status = "unconfirmed"
+	res.OK = false
+	res.Confirmed = false
+	res.NeedsRecovery = true
+	res.Frozen = true
+	s.persistInfo = res
+	return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID(), Persist: res, PersistFrozen: true}, fmt.Errorf("%s", res.Error)
 }
 
 func (s *Session) actInner(a Action) (Outcome, error) {
@@ -1659,6 +1861,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		s.draftHist = draft.CreateHistory()
 		s.screen = ScreenPaper
 		s.lastFlight = nil
+		s.leaveDaily()
 		s.cancelToken()
 	case "select_paper":
 		if err = a.only("paperId", "gsm", "grade"); err != nil {
@@ -1992,6 +2195,18 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		if a.Crosswind != nil {
 			t.Crosswind = *a.Crosswind
 		}
+		if s.daily != nil {
+			frozen := s.daily.Challenge.Wind
+			if a.Wind != nil && *a.Wind != frozen.Head {
+				err = fmt.Errorf("%s", dailyWindFrozenMessage(frozen.Head, frozen.Cross))
+				break
+			}
+			if a.Crosswind != nil && *a.Crosswind != frozen.Cross {
+				err = fmt.Errorf("%s", dailyWindFrozenMessage(frozen.Head, frozen.Cross))
+				break
+			}
+			t.Wind, t.Crosswind = frozen.Head, frozen.Cross
+		}
 		if err = ValidateThrow(t); err != nil {
 			break
 		}
@@ -2034,6 +2249,13 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		if err != nil {
 			break
 		}
+		if s.daily != nil {
+			frozen := s.daily.Challenge.Wind
+			s.wind, s.crosswind = frozen.Head, frozen.Cross
+			rec.Wind, rec.Crosswind = frozen.Head, frozen.Cross
+			s.daily.FlightID = rec.ID
+			s.daily.Result = nil
+		}
 		s.lastFlight = rec
 		s.screen = ScreenFlight
 	case "settle":
@@ -2051,16 +2273,25 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 				break
 			}
 			s.lastFlight.Settled = true
-			rec := flightToRecord(s.lastFlight)
-			s.history = append([]historyRecord{rec}, s.history...)
-			if len(s.history) > HistoryLimit {
-				s.history = s.history[:HistoryLimit]
+			if s.daily != nil && s.lastFlight.ID == s.daily.FlightID {
+				var dailyDirty bool
+				dailyDirty, err = s.settleDailyFlight(s.daily, s.lastFlight)
+				if err != nil {
+					break
+				}
+				dirty = dailyDirty
+			} else {
+				rec := flightToRecord(s.lastFlight)
+				s.history = append([]historyRecord{rec}, s.history...)
+				if len(s.history) > HistoryLimit {
+					s.history = s.history[:HistoryLimit]
+				}
+				if err = s.saveHistory(); err != nil {
+					break
+				}
+				dirty = true
+				s.setNotice("已记录本次飞行", "info")
 			}
-			if err = s.saveHistory(); err != nil {
-				break
-			}
-			dirty = true
-			s.setNotice("已记录本次飞行", "info")
 		}
 		s.screen = ScreenResult
 	case "replay_last":
@@ -2131,6 +2362,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			s.cancelToken()
 		}
 		s.lastFlight = nil
+		s.leaveDaily()
 		s.screen = ScreenHome
 	case "open_history":
 		if err = a.only(); err != nil {
@@ -2140,7 +2372,20 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			s.cancelToken()
 		}
 		s.lastFlight = nil
+		s.leaveDaily()
 		s.screen = ScreenHistory
+	case "open_daily":
+		if err = a.only(); err != nil {
+			break
+		}
+		s.openDaily()
+	case "start_daily":
+		if err = a.only("planeId"); err != nil {
+			break
+		}
+		if err = s.startDaily(a.PlaneID); err != nil {
+			break
+		}
 	case "replay_history":
 		if err = a.only("id"); err != nil {
 			break
@@ -2413,6 +2658,14 @@ func (s *Session) clone() *Session {
 		lf.Adjustments = cloneAdjustmentsJSON(s.lastFlight.Adjustments)
 		cp.lastFlight = &lf
 	}
+	if s.daily != nil {
+		dr := *s.daily
+		if s.daily.Result != nil {
+			rr := *s.daily.Result
+			dr.Result = &rr
+		}
+		cp.daily = &dr
+	}
 	cp.tokens = s.tokens.Clone()
 	cp.appState = s.appState
 	cp.appState.Tokens = cp.tokens
@@ -2422,8 +2675,10 @@ func (s *Session) clone() *Session {
 
 func (s *Session) restore(snap *Session) {
 	persist := s.persist
+	recoverFn := s.recoverFn
 	*s = *snap
 	s.persist = persist
+	s.recoverFn = recoverFn
 }
 
 // View returns the current presentation snapshot (used by adapters and tests).

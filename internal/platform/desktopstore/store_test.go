@@ -580,3 +580,258 @@ func TestStaleTempAndJSONRoundTrip(t *testing.T) {
 	_ = fmt.Sprintf
 	_ = time.Now
 }
+
+// ---------------------------------------------------------------------------
+// Stage 4 P0: published-but-unconfirmed truth, write freeze and digest recovery
+// ---------------------------------------------------------------------------
+
+func TestConfirmedDurabilityWarningIsSaved(t *testing.T) {
+	dir := t.TempDir()
+	s := newStore(t, dir)
+	if r := s.Save(map[string]string{"v": "1"}); r.Status != SaveStatusSaved || !r.OK || !r.Confirmed || r.NeedsRecovery || r.Frozen {
+		t.Fatalf("initial save not confirmed-saved: %+v", r)
+	}
+	s.Hook = func(stage string) error {
+		if stage == "dir_sync" {
+			return syscall.EIO
+		}
+		return nil
+	}
+	r := s.Save(map[string]string{"v": "2"})
+	s.Hook = nil
+	if r.Status != SaveStatusSaved || !r.OK || !r.Published || !r.Confirmed || r.NeedsRecovery || r.Frozen {
+		t.Fatalf("dir_sync failure with confirmed read-back must stay saved: %+v", r)
+	}
+	if !strings.Contains(r.Warning, "目录同步失败") || r.Error != "" {
+		t.Fatalf("dir_sync warning text wrong: %+v", r)
+	}
+	if r.MainSHA256 != mustHash(t, filepath.Join(dir, SaveName)) {
+		t.Fatalf("main hash mismatch: result=%s disk=%s", r.MainSHA256, mustHash(t, filepath.Join(dir, SaveName)))
+	}
+	if r.EntriesDigest != entriesDigest(map[string]string{"v": "2"}) {
+		t.Fatalf("entries digest wrong: %+v", r)
+	}
+	// Save is not frozen: another save rotates v2 into backup and confirms v3.
+	r3 := s.Save(map[string]string{"v": "3"})
+	if r3.Status != SaveStatusSaved || !r3.OK || !r3.Confirmed {
+		t.Fatalf("save after durability warning failed: %+v", r3)
+	}
+	if got := mustRead(t, filepath.Join(dir, BackupName)); !strings.Contains(got, `"v":"2"`) {
+		t.Fatalf("backup is not previous confirmed generation: %s", got)
+	}
+}
+
+func TestVerifyFinalUnconfirmedFreezesAndRecovers(t *testing.T) {
+	dir := t.TempDir()
+	s := newStore(t, dir)
+	if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+		t.Fatal(r)
+	}
+	mainPath := filepath.Join(dir, SaveName)
+	bakPath := filepath.Join(dir, BackupName)
+
+	s.Hook = func(stage string) error {
+		if stage == "verify_final" {
+			return errors.New("injected-verify-final")
+		}
+		return nil
+	}
+	r := s.Save(map[string]string{"v": "2"})
+	s.Hook = nil
+	// Structured fields: published, unconfirmed, frozen, hashes and digest present.
+	if r.OK || r.Status != SaveStatusUnconfirmed || !r.Published || !r.MainChanged || r.Confirmed || !r.NeedsRecovery || !r.Frozen {
+		t.Fatalf("verify_final must be structured unconfirmed: %+v", r)
+	}
+	if !strings.Contains(r.Error, "已替换") || !strings.Contains(r.Error, "injected-verify-final") {
+		t.Fatalf("unconfirmed error not truthful: %+v", r)
+	}
+	mainHash2 := mustHash(t, mainPath)
+	bakHash1 := mustHash(t, bakPath)
+	if r.MainSHA256 != mainHash2 || r.BackupSHA256 != bakHash1 {
+		t.Fatalf("hashes do not match disk: %+v main=%s backup=%s", r, mainHash2, bakHash1)
+	}
+	if r.EntriesDigest != entriesDigest(map[string]string{"v": "2"}) {
+		t.Fatalf("expected entries digest missing: %+v", r)
+	}
+	if got := mustRead(t, mainPath); !strings.Contains(got, `"v":"2"`) {
+		t.Fatalf("main not actually replaced by the published content: %s", got)
+	}
+	if got := mustRead(t, bakPath); !strings.Contains(got, `"v":"1"`) {
+		t.Fatalf("backup must keep previous valid generation: %s", got)
+	}
+
+	// A second write attempt while pending is refused untouched (no auto retry,
+	// no rotation, main/backup byte-identical).
+	beforeMain, beforeBak := mustHash(t, mainPath), mustHash(t, bakPath)
+	r2 := s.Save(map[string]string{"v": "999"})
+	if r2.OK || r2.Published || r2.MainChanged || r2.Status != SaveStatusFrozen || !r2.Frozen || !r2.NeedsRecovery {
+		t.Fatalf("second save while frozen must be refused with structured frozen result: %+v", r2)
+	}
+	if r2.EntriesDigest != r.EntriesDigest {
+		t.Fatalf("frozen refusal lost expected digest: %+v", r2)
+	}
+	if mustHash(t, mainPath) != beforeMain || mustHash(t, bakPath) != beforeBak {
+		t.Fatalf("frozen refusal modified files: main %s->%s backup %s->%s", beforeMain, mustHash(t, mainPath), beforeBak, mustHash(t, bakPath))
+	}
+	if len(tempLeftovers(t, dir)) != 0 {
+		t.Fatalf("frozen refusal left temp files: %v", tempLeftovers(t, dir))
+	}
+
+	// Recovery reloads the main from disk, matches the pending digest and unlocks.
+	rec := s.Recover()
+	if !rec.OK || !rec.Recovered || !rec.MatchesPending || rec.NeedsRecovery || rec.Frozen {
+		t.Fatalf("recover should confirm main digest and lift freeze: %+v", rec)
+	}
+	if rec.MainSHA256 != mainHash2 || rec.BackupSHA256 != bakHash1 || rec.EntriesDigest != r.EntriesDigest {
+		t.Fatalf("recover hashes/digests wrong: %+v", rec)
+	}
+	if rec.Entries["v"] != "2" {
+		t.Fatalf("recover did not reload published entries: %+v", rec.Entries)
+	}
+	// After recovery a new save proceeds and rotates v2 to backup.
+	r3 := s.Save(map[string]string{"v": "3"})
+	if !r3.OK || r3.Status != SaveStatusSaved || !r3.Confirmed || r3.Frozen {
+		t.Fatalf("save after successful recovery failed: %+v", r3)
+	}
+	if got := mustRead(t, mainPath); !strings.Contains(got, `"v":"3"`) {
+		t.Fatalf("main not v3 after recovered save: %s", got)
+	}
+	if got := mustRead(t, bakPath); !strings.Contains(got, `"v":"2"`) {
+		t.Fatalf("backup not v2 after recovered save: %s", got)
+	}
+	// Recover with no pending publish only reloads.
+	clean := s.Recover()
+	if !clean.OK || clean.Recovered || clean.NeedsRecovery || clean.Frozen || clean.Entries["v"] != "3" {
+		t.Fatalf("clean reload result wrong: %+v", clean)
+	}
+}
+
+func TestRealReadBackCorruptionStaysFrozenAndPreservesEvidence(t *testing.T) {
+	dir := t.TempDir()
+	s := newStore(t, dir)
+	if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+		t.Fatal(r)
+	}
+	mainPath := filepath.Join(dir, SaveName)
+	bakPath := filepath.Join(dir, BackupName)
+	// Real on-disk anomaly: after the atomic publish, the main file is corrupted
+	// externally before final read-back. Save must detect the actual bytes.
+	s.Hook = func(stage string) error {
+		if stage == "post_publish" {
+			return os.WriteFile(mainPath, []byte("{corrupted-by-external-writer"), 0o600)
+		}
+		return nil
+	}
+	r := s.Save(map[string]string{"v": "2"})
+	s.Hook = nil
+	if r.OK || r.Status != SaveStatusUnconfirmed || !r.Published || !r.MainChanged || r.Confirmed || !r.NeedsRecovery || !r.Frozen {
+		t.Fatalf("real read-back corruption must be structured unconfirmed: %+v", r)
+	}
+	if !strings.Contains(r.Error, "已替换") || !strings.Contains(r.Error, "回读") {
+		t.Fatalf("corruption error not truthful: %+v", r)
+	}
+	mainRaw := mustRead(t, mainPath)
+	mainHash := mustHash(t, mainPath)
+	bakHash := mustHash(t, bakPath)
+	if !strings.Contains(mustRead(t, bakPath), `"v":"1"`) {
+		t.Fatalf("backup must hold previous valid generation: %s", mustRead(t, bakPath))
+	}
+	if mainRaw != "{corrupted-by-external-writer" || r.MainSHA256 != mainHash || r.BackupSHA256 != bakHash {
+		t.Fatalf("hashes do not reflect real disk: %+v raw=%q", r, mainRaw)
+	}
+
+	// Recovery against the corrupted main fails and keeps the freeze; nothing is written.
+	rec := s.Recover()
+	if rec.OK || rec.Recovered || rec.MatchesPending || !rec.NeedsRecovery || !rec.Frozen || rec.Error == "" {
+		t.Fatalf("recover must fail on corrupted main and keep freeze: %+v", rec)
+	}
+	if !strings.Contains(rec.Error, "无法解析") || rec.MainSHA256 != mainHash || rec.BackupSHA256 != bakHash {
+		t.Fatalf("recover error/hash wrong: %+v", rec)
+	}
+	r2 := s.Save(map[string]string{"v": "3"})
+	if r2.OK || r2.Status != SaveStatusFrozen || !r2.Frozen {
+		t.Fatalf("save after failed recovery must stay frozen: %+v", r2)
+	}
+	if mustRead(t, mainPath) != mainRaw || mustHash(t, bakPath) != bakHash {
+		t.Fatalf("failed recovery/frozen save modified evidence: main=%q bak=%s", mustRead(t, mainPath), mustHash(t, bakPath))
+	}
+
+	// Restart: a fresh store (after the previous instance closed/released its
+	// lock) loads the backup fallback and reports the corrupt main, never
+	// silently deleting it.
+	s.Close()
+	s2 := newStore(t, dir)
+	loaded := s2.Load()
+	if !loaded.OK || !loaded.Recovered || !loaded.CorruptMain || loaded.Entries["v"] != "1" {
+		t.Fatalf("restart should fall back to one-generation backup: %+v", loaded)
+	}
+	if !strings.Contains(loaded.Notice, "从备份恢复") {
+		t.Fatalf("restart notice must explain backup fallback: %q", loaded.Notice)
+	}
+	if mustRead(t, mainPath) != mainRaw || mustHash(t, bakPath) != bakHash {
+		t.Fatalf("Load must not modify main or backup: main=%q bak=%s", mustRead(t, mainPath), mustHash(t, bakPath))
+	}
+}
+
+func TestReadBackMismatchAndDigestRecovery(t *testing.T) {
+	dir := t.TempDir()
+	s := newStore(t, dir)
+	if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+		t.Fatal(r)
+	}
+	mainPath := filepath.Join(dir, SaveName)
+	bakPath := filepath.Join(dir, BackupName)
+	// A lock-ignoring external writer replaces main with a *valid but different*
+	// document between publish and read-back.
+	other := `{"schema":1,"savedAt":"external","entries":{"v":"other"}}`
+	s.Hook = func(stage string) error {
+		if stage == "post_publish" {
+			return os.WriteFile(mainPath, []byte(other), 0o600)
+		}
+		return nil
+	}
+	r := s.Save(map[string]string{"v": "2"})
+	s.Hook = nil
+	if r.OK || r.Status != SaveStatusUnconfirmed || !r.Published || r.Confirmed {
+		t.Fatalf("valid-but-different read-back must be unconfirmed: %+v", r)
+	}
+	if !strings.Contains(r.Error, "entries 与预期不一致") {
+		t.Fatalf("mismatch error wrong: %+v", r)
+	}
+	otherHash := mustHash(t, mainPath)
+	bakHash := mustHash(t, bakPath)
+	if !strings.Contains(mustRead(t, bakPath), `"v":"1"`) {
+		t.Fatalf("backup must hold previous valid generation: %s", mustRead(t, bakPath))
+	}
+	rec := s.Recover()
+	if rec.OK || rec.Recovered || rec.MatchesPending || !rec.NeedsRecovery || !rec.Frozen {
+		t.Fatalf("digest mismatch must keep freeze: %+v", rec)
+	}
+	if !strings.Contains(rec.Error, "不一致") || !strings.Contains(rec.Error, r.EntriesDigest) || !strings.Contains(rec.Error, rec.EntriesDigest) {
+		t.Fatalf("recovery error must name both digests: %+v (expected %s)", rec, r.EntriesDigest)
+	}
+	if rec.MainSHA256 != otherHash || rec.BackupSHA256 != bakHash {
+		t.Fatalf("recovery hashes wrong: %+v", rec)
+	}
+	if r2 := s.Save(map[string]string{"v": "9"}); r2.OK || r2.Status != SaveStatusFrozen {
+		t.Fatalf("save must stay frozen after digest mismatch: %+v", r2)
+	}
+	if mustRead(t, mainPath) != other || mustHash(t, bakPath) != bakHash {
+		t.Fatalf("evidence modified while frozen")
+	}
+	// Once the main actually holds the intended entries again (verified by
+	// reload + digest comparison), recovery lifts the freeze.
+	intended := `{"schema":1,"savedAt":"restored","entries":{"v":"2"}}`
+	writeFile(t, mainPath, intended)
+	rec2 := s.Recover()
+	if !rec2.OK || !rec2.Recovered || !rec2.MatchesPending || rec2.NeedsRecovery || rec2.Frozen {
+		t.Fatalf("recover with matching digest should unlock: %+v", rec2)
+	}
+	if rec2.EntriesDigest != r.EntriesDigest || rec2.Entries["v"] != "2" {
+		t.Fatalf("recovered digest/entries wrong: %+v", rec2)
+	}
+	r3 := s.Save(map[string]string{"v": "4"})
+	if !r3.OK || r3.Status != SaveStatusSaved || !r3.Confirmed {
+		t.Fatalf("save after digest recovery failed: %+v", r3)
+	}
+}

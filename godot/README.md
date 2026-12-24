@@ -30,11 +30,11 @@ make godot-import-macos          # 安全导入入口（已有缓存备份/失�
 make godot-fresh-import-repro-macos  # 隔离 temp 目录复现 F4：首次 134、二次 0
 make godot-probe-macos           # 桥合约（345 断言 / 100 轮 / 性能 / Go 堆）
 make godot-probe-main-macos      # 主场景启动探针（FOLDFLY_BRIDGE_PROBE=1）
-make godot-storage-test-macos    # 真实多进程存储/锁/回滚测试（155 断言）
-make godot-playthrough-macos     # 无头场景全流程（778 断言，FOLDFLY_REDUCE_MOTION=1）
+make godot-storage-test-macos    # 真实多进程存储/锁/回滚/持久化真相/每日挑战测试（318 断言）
+make godot-playthrough-macos     # 无头场景全流程（920 断言，FOLDFLY_REDUCE_MOTION=1）
 make godot-test-macos            # 以上探针 + 场景测试
 make godot-export-macos          # build/desktop-macos/FoldFly.app（ad-hoc 签名）
-make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.1.0.dmg（含 Applications 链接）
+make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.2.0.dmg（含 Applications 链接）
 ```
 
 ## 桥契约（schema 4）与缓存身份
@@ -52,9 +52,22 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.1.
   `preview` 是纯 Go 预演（不签发 token、不写历史）；`throw_control` 把蓄力拖拽位移映射为角度/力度。
 - `cancel()` 只丢弃缓存的样本并如实返回 `synchronous=true`（Go 调用是同步的，不声称可中断）。
 - 桌面会话（`session_new` / `session_action`）由 `internal/desktop` 驱动，
-  屏幕流程：home → paper → fold → launch → flight → result / history。
+  屏幕流程：home → daily / paper → fold → launch → flight → result / history。
   `SessionNew` 非法/超限输入真正清空内存存储与全部缓存；会话动作内部经持久化回调保存，
-  写盘失败时整笔动作回滚并恢复快照；飞行中失败后 `replay_last`/`settle`/`replay_history` 从会话权威样本重新发出数据。
+  结构化的 `persistence` 结果（status/ok/published/main_changed/confirmed/needs_recovery/frozen/
+  entries_digest）跨 Store → Session → 桥 JSON → UI：发布前失败整笔回滚；发布后确认成功
+  （`dir_sync` 失败带 `warning`）采用状态并提示；发布后回读未确认（`unconfirmed`）采用状态、
+  冻结写入并保留主档/备份，禁止自动重试覆盖；`reload_store` 动作重新读取主档比对摘要一致后
+  才解除冻结（`recovered`）。UI 显示“写入冻结”徽章与“重新加载并核对存档”按钮。
+- 每日挑战（`open_daily` / `start_daily`，状态 `dailyOffer` / `dailyRun` / 历史 `daily*` 字段）：
+  仅调用 Go `internal/game/daily` + `challenge` + `winds`；开始挑战冻结 UTC 日期、规则版本、事件、
+  seed、风场、目标线与单位，跨 UTC 午夜仍计入开始日期；`set_throw`/`throw` 强制冻结风场不可修改。
+  有效着陆才写入带每日标记的历史记录与 `foldfly-daily-best-YYYY-MM-DD` 最佳（同一次 `Store.Save`
+  原子提交）；取消、未着陆、历史回放与重复 settle 不写纪录；损坏的每日最佳原值在成功替换前只读
+  展示，替换时另存到 `.corrupt[.N]` 旁键；旧日期键不迁移。
+- 测试专用钩子（仅在进程环境 `FOLDFLY_ALLOW_FAULT_INJECTION=1` 时生效，运行时通过 libc
+  `getenv` 检查，生产启动不设置）：`store_set_fault(stage)` 注入提交阶段故障；`session_set_clock(rfc3339)`
+  注入确定性 UTC 时钟。
 
 ## 存档（`internal/platform/desktopstore`）
 
@@ -78,10 +91,16 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.1.
   「动画：开/关」或 `FOLDFLY_REDUCE_MOTION=1`；折叠页步骤/精度可用；发射台调 trim 滑杆、蓄力垫按住后拉回投掷
   （拉距 <22px 不投掷）；3D 预览可拖动旋转；按钮/滑杆高度 ≥44px。
 - 键盘：折纸页 ←/→ 步进、空格下一步；发射台空格投掷；飞行页空格暂停/继续；Esc 返回上级。
-- 未接入：每日挑战/PB、生涯、机库、自定义、分享入口（仅 Go 包实现，UI 未放假按钮）。
+- 已接入每日挑战/PB：主菜单入口、挑战卡（日期/规则/事件/seed/风场/目标/今日最佳）、真实选纸→折纸→
+  发射台（风场锁定）→试飞→结算成绩与最佳纪录、返回挑战卡/机库、刷新隔日挑战、损坏纪录提示。
+- 未接入：生涯、机库、自定义、分享入口（仅 Go 包实现，UI 未放假按钮）。
 - 无头测试环境使用 dummy 渲染器：布局/信号/姿态/数据全部真实执行，但**真实 GPU 画面、帧率与截图未验证**（需前台窗口，按约束未测）。
 - 正式安装到 `/Applications`、Developer ID 与公证未做（ad-hoc 签名）；Windows 锁运行时未在实机验证（仅 GOOS=windows 交叉编译）。
 - 已知 F4：全新 `.godot` 的首次无头 `--import` 在编辑器退出时信号 11（exit 134），最小复现指向
   godot-go v0.3.75 `ClassDBRegisterClass` 与 Godot 4.8 headless 编辑器退出交互；导入产物有效，第二次导入退出 0，
   运行与导出应用稳定。详见 `docs/2026-12-24-FoldFly-macOS阶段2执行记录.md`。
-- 阶段 3 详情与证据见 `docs/2026-12-24-FoldFly-macOS阶段3执行记录.md`。
+- 阶段 3 详情与证据见 `docs/2026-12-24-FoldFly-macOS阶段3执行记录.md`；
+  阶段 4（事务真相修复 + 每日挑战）见 `docs/2026-12-24-FoldFly-macOS阶段4执行记录.md`。
+- 阶段 4 观察到 1 次无头 playthrough 中 Go 运行时 `fatal error: invalid pointer found on stack`
+  （`runtime.(*Pinner).Pin`，exit 134，cgo 跨边界偶发）；该次输出随后被复跑日志覆盖未单独留存，
+  相同二进制之后连续完整通过；原因未定位，列为已知风险。

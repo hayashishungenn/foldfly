@@ -34,6 +34,7 @@ package main
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../godot_headers_placeholder
+#include <stdlib.h>
 */
 import "C"
 
@@ -43,6 +44,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 
 	"foldfly/internal/desktop"
@@ -97,7 +99,22 @@ type FoldFlyBridge struct {
 	sessionFlightID      string
 	sessionFlightMeshReq *desktop.MeshRequest
 	store                *desktopstore.Store
-	lastSaveWarning      string
+}
+
+// persistWarningText extracts only the human-facing warning for the envelope's
+// legacy saveWarning field; structured consumers must use Persistence.
+func persistWarningText(p desktop.PersistOutcome) string {
+	switch p.Status {
+	case "saved":
+		return p.Warning
+	case "unconfirmed", "frozen":
+		if p.Error != "" {
+			return p.Error
+		}
+		return p.Warning
+	default:
+		return ""
+	}
 }
 
 // GetClassName/GetParentClassName are declared on the outer type: the
@@ -519,18 +536,80 @@ func (b *FoldFlyBridge) Cancel() string {
 // --- desktop session controller + OS-locked store (schema 4) --------------
 
 type sessionEnvelope struct {
-	OK              bool              `json:"ok"`
-	State           desktop.StateView `json:"state"`
-	SaveDirty       bool              `json:"saveDirty"`
-	Saved           bool              `json:"saved"`
-	SaveWarning     string            `json:"saveWarning,omitempty"`
-	FlightID        string            `json:"flightId"`
-	SamplesRevision string            `json:"samplesRevision"`
-	SampleCount     int               `json:"sampleCount"`
-	GeometryDigest  string            `json:"samplesGeometryDigest,omitempty"`
-	ReadOnly        bool              `json:"readOnly"`
-	LockError       string            `json:"lockError,omitempty"`
-	StoreBackend    string            `json:"storeBackend,omitempty"`
+	OK              bool                    `json:"ok"`
+	State           desktop.StateView       `json:"state"`
+	SaveDirty       bool                    `json:"saveDirty"`
+	Saved           bool                    `json:"saved"`
+	SaveWarning     string                  `json:"saveWarning,omitempty"`
+	Persistence     *desktop.PersistOutcome `json:"persistence,omitempty"`
+	PersistFrozen   bool                    `json:"persistFrozen,omitempty"`
+	NeedsRecovery   bool                    `json:"needsRecovery,omitempty"`
+	FlightID        string                  `json:"flightId"`
+	SamplesRevision string                  `json:"samplesRevision"`
+	SampleCount     int                     `json:"sampleCount"`
+	GeometryDigest  string                  `json:"samplesGeometryDigest,omitempty"`
+	ReadOnly        bool                    `json:"readOnly"`
+	LockError       string                  `json:"lockError,omitempty"`
+	StoreBackend    string                  `json:"storeBackend,omitempty"`
+}
+
+// sessionErrorEnvelope keeps the legacy ok=false/invalidated shape while also
+// carrying the structured persistence result, so the UI can distinguish a
+// clean rollback (nothing written) from a frozen/unconfirmed publish without
+// parsing error text.
+type sessionErrorEnvelope struct {
+	OK            bool                    `json:"ok"`
+	Error         string                  `json:"error"`
+	Invalidated   bool                    `json:"invalidated,omitempty"`
+	Persistence   *desktop.PersistOutcome `json:"persistence,omitempty"`
+	PersistFrozen bool                    `json:"persistFrozen,omitempty"`
+	NeedsRecovery bool                    `json:"needsRecovery,omitempty"`
+}
+
+func persistOutcomeFromSave(res desktopstore.SaveResult) desktop.PersistOutcome {
+	out := desktop.PersistOutcome{
+		Status:        res.Status,
+		OK:            res.OK,
+		Published:     res.Published,
+		MainChanged:   res.MainChanged,
+		Confirmed:     res.Confirmed,
+		NeedsRecovery: res.NeedsRecovery,
+		Frozen:        res.Frozen,
+		Warning:       res.Warning,
+		Error:         res.Error,
+		MainSHA256:    res.MainSHA256,
+		BackupSHA256:  res.BackupSHA256,
+		EntriesDigest: res.EntriesDigest,
+	}
+	return out
+}
+
+func persistOutcomeFromRecover(res desktopstore.RecoverResult) desktop.PersistOutcome {
+	status := "failed"
+	switch {
+	case res.Recovered && res.OK:
+		status = "recovered"
+	case res.Frozen || res.NeedsRecovery:
+		status = "unconfirmed"
+	case res.OK:
+		status = "saved"
+	}
+	if res.Error != "" && res.Frozen {
+		status = "unconfirmed"
+	}
+	return desktop.PersistOutcome{
+		Status:        status,
+		OK:            res.OK && res.Recovered,
+		Confirmed:     res.OK && res.Recovered,
+		Recovered:     res.Recovered,
+		NeedsRecovery: res.NeedsRecovery,
+		Frozen:        res.Frozen,
+		Notice:        res.Notice,
+		Error:         res.Error,
+		MainSHA256:    res.MainSHA256,
+		BackupSHA256:  res.BackupSHA256,
+		EntriesDigest: res.EntriesDigest,
+	}
 }
 
 // StoreOpen opens the native save directory with an OS-level exclusive lock
@@ -547,7 +626,6 @@ func (b *FoldFlyBridge) StoreOpen(dir string) string {
 		}
 		st := desktopstore.Open(dir)
 		b.store = st
-		b.lastSaveWarning = ""
 		return jsonString(st.Load())
 	})
 }
@@ -614,24 +692,62 @@ func (b *FoldFlyBridge) StoreSave(entriesJSON string) string {
 }
 
 // persistEntries is invoked by the desktop session transaction for dirty
-// actions (bridge mutex already held).
-func (b *FoldFlyBridge) persistEntries(entries map[string]string) error {
+// actions (bridge mutex already held). It returns the structured Store result
+// unchanged — unconfirmed publishes are NOT flattened into an error.
+func (b *FoldFlyBridge) persistEntries(entries map[string]string) desktop.PersistOutcome {
 	if b.store == nil {
-		return fmt.Errorf("存档存储尚未打开")
+		return desktop.PersistOutcome{Status: "failed", Error: "存档存储尚未打开"}
 	}
-	res := b.store.Save(entries)
-	if !res.OK {
-		msg := res.Error
-		if msg == "" {
-			msg = "存档保存失败"
-		}
-		if res.ReadOnly {
-			return fmt.Errorf("只读模式：%s", msg)
-		}
-		return fmt.Errorf("%s", msg)
+	return persistOutcomeFromSave(b.store.Save(entries))
+}
+
+// recoverEntries reloads the main save and compares its digest with the
+// pending unconfirmed publish (bridge mutex already held).
+func (b *FoldFlyBridge) recoverEntries() desktop.PersistOutcome {
+	if b.store == nil {
+		return desktop.PersistOutcome{Status: "failed", Error: "存档存储尚未打开", NeedsRecovery: true, Frozen: true}
 	}
-	b.lastSaveWarning = res.Warning
-	return nil
+	return persistOutcomeFromRecover(b.store.Recover())
+}
+
+// faultInjectionEnabled reads the gate through libc so a test harness that
+// sets the variable in-process (Godot OS.set_environment → setenv) is seen;
+// production launches never set it.
+func faultInjectionEnabled() bool {
+	key := C.CString("FOLDFLY_ALLOW_FAULT_INJECTION")
+	defer C.free(unsafe.Pointer(key))
+	return C.GoString(C.getenv(key)) == "1"
+}
+
+// StoreSetFault installs or clears a test-only fault hook on the open store.
+// It is refused unless FOLDFLY_ALLOW_FAULT_INJECTION=1 is set in the process
+// environment, so production runs cannot inject save failures.
+func (b *FoldFlyBridge) StoreSetFault(stage string) string {
+	return guard(func() string {
+		if !faultInjectionEnabled() {
+			return jsonError(fmt.Errorf("故障注入未启用（需要 FOLDFLY_ALLOW_FAULT_INJECTION=1）"))
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.store == nil {
+			return jsonError(fmt.Errorf("存档存储尚未打开"))
+		}
+		if stage == "" {
+			b.store.Hook = nil
+		} else {
+			st := stage
+			b.store.Hook = func(got string) error {
+				if got == st {
+					return fmt.Errorf("injected-%s", st)
+				}
+				return nil
+			}
+		}
+		return jsonString(struct {
+			OK    bool   `json:"ok"`
+			Stage string `json:"stage"`
+		}{OK: true, Stage: stage})
+	})
 }
 
 // SessionNew creates the native desktop session over a persisted key/value
@@ -653,8 +769,42 @@ func (b *FoldFlyBridge) SessionNew(storageJSON string) string {
 		defer b.mu.Unlock()
 		b.invalidateAllLocked()
 		b.session = desktop.NewSession(game.NewMemStorageFrom(entries))
-		b.lastSaveWarning = ""
+		b.session.SetPersist(b.persistEntries, b.recoverEntries)
 		return jsonString(sessionEnvelope{OK: true, State: b.session.View()})
+	})
+}
+
+// SessionSetClock installs a deterministic UTC clock on the session for
+// tests (daily date switching, cross-midnight settlement, timestamps). It is
+// refused unless FOLDFLY_ALLOW_FAULT_INJECTION=1 is set; an empty string
+// restores the real UTC clock.
+func (b *FoldFlyBridge) SessionSetClock(rfc3339 string) string {
+	return guard(func() string {
+		if !faultInjectionEnabled() {
+			return jsonError(fmt.Errorf("测试时钟未启用（需要 FOLDFLY_ALLOW_FAULT_INJECTION=1）"))
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.session == nil {
+			return jsonError(fmt.Errorf("尚未创建桌面会话"))
+		}
+		if rfc3339 == "" {
+			b.session.SetClock(func() time.Time { return time.Now().UTC() })
+			return jsonString(struct {
+				OK  bool   `json:"ok"`
+				Now string `json:"now"`
+			}{OK: true, Now: time.Now().UTC().Format(time.RFC3339Nano)})
+		}
+		t, err := time.Parse(time.RFC3339Nano, rfc3339)
+		if err != nil {
+			return jsonError(fmt.Errorf("测试时钟格式无效: %w", err))
+		}
+		fixed := t.UTC()
+		b.session.SetClock(func() time.Time { return fixed })
+		return jsonString(struct {
+			OK  bool   `json:"ok"`
+			Now string `json:"now"`
+		}{OK: true, Now: fixed.Format(time.RFC3339Nano)})
 	})
 }
 
@@ -722,12 +872,18 @@ func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
 		if b.session == nil {
 			return jsonInvalidated(fmt.Errorf("尚未创建桌面会话"))
 		}
-		b.lastSaveWarning = ""
-		b.session.SetPersist(b.persistEntries)
+		b.session.SetPersist(b.persistEntries, b.recoverEntries)
 		out, err := b.session.Act(act)
 		if err != nil {
 			b.invalidateAllLocked()
-			return jsonInvalidated(err)
+			env := sessionErrorEnvelope{OK: false, Error: err.Error(), Invalidated: true, PersistFrozen: out.PersistFrozen}
+			if out.Persist.Status != "" {
+				p := out.Persist
+				env.Persistence = &p
+				env.NeedsRecovery = p.NeedsRecovery || p.Frozen
+				env.PersistFrozen = env.PersistFrozen || p.Frozen
+			}
+			return jsonString(env)
 		}
 		if out.Flight != nil {
 			b.setFlightSamplesLocked(out.Flight, out.State)
@@ -746,10 +902,16 @@ func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
 			}
 		}
 		env := sessionEnvelope{
-			OK: true, State: out.State, SaveDirty: out.Dirty, Saved: out.Dirty && b.store != nil,
-			SaveWarning: b.lastSaveWarning,
+			OK: true, State: out.State, SaveDirty: out.Dirty, PersistFrozen: out.PersistFrozen,
+			Saved:       out.Dirty && b.store != nil && out.Persist.OK && out.Persist.Status == "saved",
+			SaveWarning: persistWarningText(out.Persist),
 			FlightID:    out.ActiveFlightID, SamplesRevision: b.samplesToken,
 			SampleCount: len(b.samples), GeometryDigest: b.flightGeometryDigest,
+		}
+		if out.Persist.Status != "" {
+			p := out.Persist
+			env.Persistence = &p
+			env.NeedsRecovery = p.NeedsRecovery
 		}
 		if b.store != nil {
 			env.ReadOnly = b.store.ReadOnly()
@@ -1056,6 +1218,8 @@ func registerBridgeTypes() {
 		core.ClassDBBindMethod(t, "StoreClose", "store_close", nil, nil)
 		core.ClassDBBindMethod(t, "StoreStatus", "store_status", nil, nil)
 		core.ClassDBBindMethod(t, "StoreSave", "store_save", []string{"entries_json"}, nil)
+		core.ClassDBBindMethod(t, "StoreSetFault", "store_set_fault", []string{"stage"}, nil)
+		core.ClassDBBindMethod(t, "SessionSetClock", "session_set_clock", []string{"rfc3339"}, nil)
 		// fold animation frames, launch preview and slingshot control
 		core.ClassDBBindMethod(t, "FoldAnimFrames", "fold_anim_frames", []string{"request_json"}, nil)
 		core.ClassDBBindMethod(t, "Preview", "preview", []string{"request_json"}, nil)

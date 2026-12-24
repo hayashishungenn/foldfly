@@ -85,11 +85,15 @@ var _clear_history_armed := false
 var _read_only := false
 var _lock_warning := ""
 var _save_count := 0
+var _persist_frozen := false
+var _persistence := {}
 
 # named node references
 var _notice_label: Label
 var _screen_tag: Label
 var _readonly_badge: Label
+var _frozen_badge: Label
+var _reload_store_button: Button
 var _home_button: Button
 var _history_button: Button
 var _fold_canvas
@@ -164,6 +168,25 @@ var _history_empty: Label
 var _history_count: Label
 var _clear_history_button: Button
 var _back_from_history: Button
+var _daily_entry_card: PanelContainer
+var _daily_entry_label: Label
+var _daily_entry_button: Button
+var _back_from_daily: Button
+var _daily_refresh_button: Button
+var _daily_date_label: Label
+var _daily_event_label: Label
+var _daily_rule_label: Label
+var _daily_target_label: Label
+var _daily_wind_label: Label
+var _daily_best_label: Label
+var _daily_corrupt_label: Label
+var _daily_locked_note: Label
+var _launch_daily_hint: Label
+var _result_daily_box: VBoxContainer
+var _result_daily_score: Label
+var _result_daily_best: Label
+var _result_daily_meta: Label
+var _back_to_daily_button: Button
 
 func _ready() -> void:
 	get_window().title = "一纸冲天 FoldFly"
@@ -214,6 +237,8 @@ func _save_dir() -> String:
 	return OS.get_user_data_dir()
 
 func _init_session() -> void:
+	_persist_frozen = false
+	_persistence = {}
 	var opened := _json(str(bridge.store_open(_save_dir())))
 	_read_only = (not bool(opened.get("locked", false))) or bool(opened.get("read_only", true))
 	_lock_warning = str(opened.get("lock_error", ""))
@@ -318,15 +343,23 @@ func _build_ui() -> void:
 	_panels["flight"] = _build_flight_panel()
 	_panels["result"] = _build_result_panel()
 	_panels["history"] = _build_history_panel()
+	_panels["daily"] = _build_daily_panel()
 	for key in _panels:
 		var p: Control = _panels[key]
 		host.add_child(p)
 		p.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 		p.visible = false
+	var notice_row := _hbox("NoticeRow", 10)
 	_notice_label = _mk_lbl("NoticeLabel", "", 14, Tokens.PENCIL, false, false)
 	_notice_label.custom_minimum_size = Vector2(0, 22)
+	_notice_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_notice_label.clip_text = true
-	page.add_child(_notice_label)
+	notice_row.add_child(_notice_label)
+	_reload_store_button = _mk_btn("ReloadStoreButton", "重新加载并核对存档")
+	_reload_store_button.pressed.connect(_on_reload_store)
+	_reload_store_button.visible = false
+	notice_row.add_child(_reload_store_button)
+	page.add_child(notice_row)
 
 func _build_topbar() -> Control:
 	var bar := _hbox("TopBar", 12)
@@ -346,6 +379,10 @@ func _build_topbar() -> Control:
 	_readonly_badge.visible = false
 	_readonly_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	bar.add_child(_readonly_badge)
+	_frozen_badge = _mk_lbl("FrozenBadge", "写入冻结", 13, Tokens.MARK_RED, true, false)
+	_frozen_badge.visible = false
+	_frozen_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	bar.add_child(_frozen_badge)
 	_history_button = _mk_btn("HistoryButton", "飞行记录")
 	_history_button.pressed.connect(_on_top_history)
 	bar.add_child(_history_button)
@@ -360,6 +397,16 @@ func _build_home_panel() -> Control:
 	head.add_child(_mk_lbl("HomeTitle", "选一架经典机型", 24, Tokens.INK))
 	head.add_child(_mk_lbl("HomeSub", "按历史经典折序，从真实纸张折起——成绩由 Go 几何气动内核计算，不受帧率影响。", 14, Tokens.PENCIL))
 	v.add_child(head)
+	_daily_entry_card = _panel("DailyEntryCard", "SoftCard")
+	var der := _hbox("DailyEntryRow", 12)
+	_daily_entry_label = _mk_lbl("DailyEntryLabel", "", 14, Tokens.INK, false, true)
+	_daily_entry_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	der.add_child(_daily_entry_label)
+	_daily_entry_button = _mk_btn("DailyChallengeButton", "每日挑战 →", "PrimaryButton")
+	_daily_entry_button.pressed.connect(_on_open_daily)
+	der.add_child(_daily_entry_button)
+	_daily_entry_card.add_child(der)
+	v.add_child(_daily_entry_card)
 	_draft_banner = _panel("DraftBanner", "SoftCard")
 	var dh := _hbox("DraftRow", 10)
 	_draft_label = _mk_lbl("DraftLabel", "", 14, Tokens.INK, false, false)
@@ -410,7 +457,7 @@ func _build_paper_panel() -> Control:
 	var v := _vbox("PaperPanel", 8)
 	var head := _hbox("PaperHead", 12)
 	_back_from_paper = _mk_btn("BackToHomeFromPaper", "← 返回机库")
-	_back_from_paper.pressed.connect(func(): _act({"type": "back_home"}))
+	_back_from_paper.pressed.connect(_on_back_from_paper)
 	head.add_child(_back_from_paper)
 	_paper_title = _mk_lbl("PaperTitle", "选纸与材质", 24, Tokens.INK, false, false)
 	_paper_title.clip_text = true
@@ -645,6 +692,9 @@ func _build_launch_panel() -> Control:
 		_slider_values[str(spec["id"])] = {"label": val, "unit": str(spec["unit"])}
 		side.add_child(row)
 	side.add_child(_mk_lbl("ThrowRangeHint", "边界：角度 0–75° · 力度 6–28 m/s · 风与侧风 ±4 m/s。越界值由内核拒绝。", 12, Tokens.PENCIL))
+	_launch_daily_hint = _mk_lbl("LaunchDailyHint", "", 13, Tokens.mark_red_text(), false, true)
+	_launch_daily_hint.visible = false
+	side.add_child(_launch_daily_hint)
 	side.add_child(_mk_lbl("TrimTitle", "机翼调校（trim，经 paper.ValidateTrim）", 16, Tokens.INK))
 	var trim_specs := [
 		{"id": "DihedralLeft", "label": "左上反角", "min": -20.0, "max": 20.0, "step": 0.5},
@@ -773,6 +823,15 @@ func _build_result_panel() -> Control:
 	cv.add_child(_result_challenge_distance)
 	_result_challenge_duration = _mk_lbl("ResultChallengeDuration", "", 15, Tokens.INK)
 	cv.add_child(_result_challenge_duration)
+	_result_daily_box = _vbox("ResultDailyBox", 4)
+	_result_daily_score = _mk_lbl("ResultDailyScore", "", 18, Tokens.INK, false, true)
+	_result_daily_box.add_child(_result_daily_score)
+	_result_daily_best = _mk_lbl("ResultDailyBest", "", 15, Tokens.INK, false, true)
+	_result_daily_box.add_child(_result_daily_best)
+	_result_daily_meta = _mk_lbl("ResultDailyMeta", "", 13, Tokens.PENCIL, true)
+	_result_daily_box.add_child(_result_daily_meta)
+	_result_daily_box.visible = false
+	cv.add_child(_result_daily_box)
 	_result_aero = _mk_lbl("ResultAero", "", 13, Tokens.PENCIL, true)
 	cv.add_child(_result_aero)
 	card.add_child(cv)
@@ -790,6 +849,10 @@ func _build_result_panel() -> Control:
 	_history_from_result = _mk_btn("HistoryFromResultButton", "查看飞行记录")
 	_history_from_result.pressed.connect(func(): _act({"type": "open_history"}))
 	actions.add_child(_history_from_result)
+	_back_to_daily_button = _mk_btn("BackToDailyButton", "返回挑战卡")
+	_back_to_daily_button.pressed.connect(_on_open_daily)
+	_back_to_daily_button.visible = false
+	actions.add_child(_back_to_daily_button)
 	v.add_child(actions)
 	v.add_child(_spacer())
 	return v
@@ -833,13 +896,41 @@ func _json(raw: String) -> Dictionary:
 		return {"ok": false, "error": "无法解析内核返回数据"}
 	return parsed
 
+func _apply_persistence(res: Dictionary) -> void:
+	var p: Dictionary = res.get("persistence", {})
+	var status := str(p.get("status", ""))
+	var frozen := bool(res.get("persistFrozen", false)) or bool(p.get("frozen", false)) or bool(p.get("needs_recovery", false)) or bool(res.get("needsRecovery", false))
+	if status == "recovered":
+		_persist_frozen = false
+	elif status != "":
+		_persist_frozen = frozen
+	if p.is_empty():
+		if not _persist_frozen:
+			_save_warning = ""
+		return
+	_persistence = p.duplicate(true)
+	match status:
+		"saved":
+			_save_warning = str(p.get("warning", ""))
+		"unconfirmed":
+			_save_warning = str(p.get("error", "")) if str(p.get("error", "")) != "" else str(p.get("warning", ""))
+		"frozen":
+			_save_warning = str(p.get("error", ""))
+		"recovered", "failed", "read_only":
+			_save_warning = ""
+		_:
+			_save_warning = str(p.get("warning", ""))
+
+func _on_reload_store() -> void:
+	_act({"type": "reload_store"})
+
 func _act(action: Dictionary, from_playback: bool = false) -> Dictionary:
 	if bridge == null:
 		return {"ok": false, "error": "桥未就绪"}
 	var res := _json(str(bridge.session_action(JSON.stringify(action))))
 	if not res.get("ok", false):
 		_error = str(res.get("error", "操作失败"))
-		_save_warning = ""
+		_apply_persistence(res)
 		_render_notice()
 		# Bridge caches are invalidated on a failed action (state was rolled
 		# back inside the Go session transaction). Rebuild visible geometry from
@@ -860,7 +951,7 @@ func _act(action: Dictionary, from_playback: bool = false) -> Dictionary:
 		_read_only = bool(res.get("readOnly", _read_only))
 		_lock_warning = str(res.get("lockError", _lock_warning))
 		_store_backend = str(res.get("storeBackend", _store_backend))
-	_save_warning = str(res.get("saveWarning", ""))
+	_apply_persistence(res)
 	if bool(res.get("saved", false)):
 		_save_count += 1
 		_store_notice = ""
@@ -933,6 +1024,11 @@ func _render_notice() -> void:
 	elif _store_notice != "":
 		text = _store_notice
 		tone = _store_notice_tone
+	elif _persist_frozen:
+		text = "存档写入已冻结：上次发布结果尚未确认，请重新加载并核对主存档摘要"
+		tone = "bad"
+	if _persist_frozen and tone == "info":
+		tone = "warn"
 	_status_text = text
 	_status_tone = tone
 	_notice_label.text = text
@@ -944,6 +1040,10 @@ func _render_notice() -> void:
 	_notice_label.add_theme_color_override("font_color", color)
 	if _readonly_badge != null:
 		_readonly_badge.visible = _read_only
+	if _frozen_badge != null:
+		_frozen_badge.visible = _persist_frozen
+	if _reload_store_button != null:
+		_reload_store_button.visible = _persist_frozen
 
 # =========================================================================
 # State -> UI
@@ -970,6 +1070,7 @@ func _apply_state(_animate_enter: bool) -> void:
 	_screen_tag.text = {
 		"home": "机库", "paper": "选纸", "fold": "折纸",
 		"launch": "发射台", "flight": "试飞", "result": "结算", "history": "飞行记录",
+		"daily": "每日挑战",
 	}.get(screen, "")
 	_home_button.disabled = (screen == "home")
 	_home_button.visible = screen != "flight"
@@ -997,8 +1098,18 @@ func _apply_state(_animate_enter: bool) -> void:
 		"history":
 			_clear_history_armed = false
 			_update_history()
+		"daily":
+			_update_daily()
 
 func _update_home() -> void:
+	var offer: Dictionary = state.get("dailyOffer", {})
+	if not offer.is_empty():
+		_daily_entry_label.text = "每日挑战 · UTC %s · %s · %s\n风场：%s · 今日最佳 %s" % [
+			str(offer.get("date", "")), str(offer.get("eventName", "")), str(offer.get("targetText", "")),
+			str(offer.get("windText", "")), str(offer.get("bestDisplay", "")),
+		]
+		if bool(offer.get("bestCorrupt", false)):
+			_daily_entry_label.text += " · 原纪录损坏（保留）"
 	var draft: Dictionary = state.get("draft", {})
 	var has_draft: bool = bool(draft.get("exists", false))
 	_draft_banner.visible = has_draft
@@ -1010,7 +1121,13 @@ func _update_home() -> void:
 		]
 
 func _update_paper() -> void:
-	_paper_title.text = "选纸与材质 · " + str(state.get("planeName", ""))
+	var paper_daily: Dictionary = state.get("dailyRun", {})
+	var in_daily: bool = not paper_daily.is_empty()
+	_back_from_paper.text = "← 返回挑战卡" if in_daily else "← 返回机库"
+	if in_daily:
+		_paper_title.text = "每日挑战 · 选纸 · " + str(state.get("planeName", ""))
+	else:
+		_paper_title.text = "选纸与材质 · " + str(state.get("planeName", ""))
 	for id in _paper_buttons:
 		(_paper_buttons[id] as Button).set_pressed_no_signal(id == str(state.get("paperId", "")))
 	for w in _weight_buttons:
@@ -1206,6 +1323,19 @@ func _update_launch() -> void:
 		(_sliders[k] as HSlider).set_value_no_signal(values[k])
 		_updating_slider = false
 		_update_slider_label(k, values[k])
+	var launch_daily: Dictionary = state.get("dailyRun", {})
+	var daily_locked: bool = not launch_daily.is_empty()
+	for k in ["Wind", "Crosswind"]:
+		var wsl: HSlider = _sliders.get(k, null)
+		if wsl != null:
+			wsl.editable = not daily_locked
+	if _launch_daily_hint != null:
+		_launch_daily_hint.visible = daily_locked
+		if daily_locked:
+			_launch_daily_hint.text = "每日挑战 · %s · 风场已冻结：%s；风与侧风不可修改（开始日期 %s，规则 v%d）" % [
+				str(launch_daily.get("eventName", "")), str(launch_daily.get("windText", "")),
+				str(launch_daily.get("date", "")), int(launch_daily.get("rulesVersion", 0)),
+			]
 	var tr: Dictionary = state.get("trim", {})
 	var tr_values := {
 		"DihedralLeft": float(tr.get("dihedralLeft", 0.0)), "DihedralRight": float(tr.get("dihedralRight", 0.0)),
@@ -1251,7 +1381,41 @@ func _update_result() -> void:
 	if typeof(lf) != TYPE_DICTIONARY:
 		return
 	var landed: bool = bool(lf.get("landed", false))
+	var daily_run: Dictionary = state.get("dailyRun", {})
+	var daily_res: Dictionary = daily_run.get("result", {}) if not daily_run.is_empty() else {}
+	var in_daily: bool = not daily_run.is_empty()
 	_result_title.text = "试飞完成 · 调整参数，再挑战一次" if landed else "模拟达到时限 · 未计入纪录"
+	if in_daily:
+		if not daily_res.is_empty() and bool(daily_res.get("scored", false)):
+			_result_title.text = "每日挑战完成 · %s" % str(daily_res.get("eventName", daily_run.get("eventName", "")))
+		elif not daily_res.is_empty():
+			_result_title.text = "每日挑战 · 未计入纪录"
+		else:
+			_result_title.text = "每日挑战 · 已投掷"
+	_result_daily_box.visible = in_daily
+	_back_to_daily_button.visible = in_daily
+	if in_daily:
+		_result_challenge_distance.visible = false
+		_result_challenge_duration.visible = false
+		if daily_res.is_empty():
+			_result_daily_score.text = "每日挑战进行中"
+			_result_daily_best.text = "今日最佳：%s" % str(daily_run.get("bestDisplay", ""))
+			_result_daily_meta.text = "UTC %s · %s · 风场 %s" % [str(daily_run.get("date", "")), str(daily_run.get("eventName", "")), str(daily_run.get("windText", ""))]
+		elif bool(daily_res.get("scored", false)):
+			var tag := "新最佳纪录" if bool(daily_res.get("newBest", false)) else "未超过最佳"
+			_result_daily_score.text = "本次成绩 %s（%s） · %s" % [str(daily_res.get("scoreDisplay", "")), str(daily_res.get("eventName", "")), tag]
+			_result_daily_best.text = "今日最佳（%s）：%s · %s" % [str(daily_res.get("date", "")), str(daily_res.get("bestDisplay", "")), str(daily_res.get("message", ""))]
+			var meta := "UTC %s · 规则 v%d · %s · 风场 %s" % [str(daily_run.get("date", "")), int(daily_run.get("rulesVersion", 0)), str(daily_run.get("eventName", "")), str(daily_run.get("windText", ""))]
+			if str(daily_res.get("corruptArchivedKey", "")) != "":
+				meta += " · 原损坏纪录已另存 " + str(daily_res.get("corruptArchivedKey", ""))
+			_result_daily_meta.text = meta
+		else:
+			_result_daily_score.text = "未得分：%s" % str(daily_res.get("message", ""))
+			_result_daily_best.text = "今日最佳（%s）：%s" % [str(daily_run.get("date", "")), str(daily_res.get("bestDisplay", ""))]
+			_result_daily_meta.text = "UTC %s · %s · 风场 %s" % [str(daily_run.get("date", "")), str(daily_run.get("eventName", "")), str(daily_run.get("windText", ""))]
+	else:
+		_result_challenge_distance.visible = true
+		_result_challenge_duration.visible = true
 	_result_meta.text = "%s · %s %d gsm · %s · 角度 %.0f° · 力度 %.0f m/s · 风 %+.0f · 侧风 %+.0f" % [
 		str(lf.get("planeName", "")), str(lf.get("paperName", "")), int(round(float(lf.get("gsm", 0)))),
 		str(lf.get("gradeName", "")), float(lf.get("angle", 0)), float(lf.get("speed", 0)),
@@ -1318,6 +1482,8 @@ func _update_history() -> void:
 			var title := "%s · %s %d gsm · %s" % [
 				str(h.get("planeName", "")), str(h.get("paperName", "")), int(round(float(h.get("gsm", 0)))), str(h.get("gradeName", "")),
 			]
+			if str(h.get("dailyDate", "")) != "":
+				title = "每日挑战 %s · %s" % [str(h.get("dailyDate", "")), title]
 			if legacy:
 				title = "旧版只读 · " + title
 			info.add_child(_mk_lbl("HistoryTitle_%d" % i, title, 17, Tokens.INK, false, false))
@@ -1353,6 +1519,22 @@ func _on_top_home() -> void:
 func _on_top_history() -> void:
 	_stop_auto()
 	_act({"type": "open_history"})
+
+func _on_open_daily() -> void:
+	_stop_auto()
+	_stop_playback()
+	_act({"type": "open_daily"})
+
+func _on_daily_start(plane_id: String) -> void:
+	_stop_auto()
+	_act({"type": "start_daily", "planeId": plane_id})
+
+func _on_back_from_paper() -> void:
+	var paper_daily: Dictionary = state.get("dailyRun", {})
+	if not paper_daily.is_empty():
+		_act({"type": "open_daily"})
+	else:
+		_act({"type": "back_home"})
 
 func _on_plane_pressed(id: String) -> void:
 	_stop_auto()
@@ -1546,6 +1728,9 @@ func _on_charge_released(anchor: Vector2, pointer: Vector2) -> void:
 func _on_slider_changed(value: float, which: String) -> void:
 	if _updating_slider:
 		return
+	if (which == "Wind" or which == "Crosswind") and not (state.get("dailyRun", {}) as Dictionary).is_empty():
+		_update_launch()
+		return
 	_update_slider_label(which, value)
 	var field := which.to_lower()
 	var action := {"type": "set_throw"}
@@ -1636,7 +1821,8 @@ func _unhandled_input(event: InputEvent) -> void:
 	match key.keycode:
 		KEY_ESCAPE:
 			match _current_screen:
-				"paper": _act({"type": "back_home"})
+				"paper": _on_back_from_paper()
+				"daily": _act({"type": "back_home"})
 				"fold": _on_top_home()
 				"launch": _act({"type": "back_to_fold"})
 				"flight": _on_cancel_flight()
@@ -1806,6 +1992,13 @@ func get_debug_snapshot() -> Dictionary:
 		"save_count": _save_count,
 		"save_failed": _error != "" and _read_only,
 		"save_warning": _save_warning,
+		"persist_frozen": _persist_frozen,
+		"persistence": _persistence.duplicate(true),
+		"daily_entry_text": _daily_entry_label.text if _daily_entry_label != null else "",
+		"daily_offer": state.get("dailyOffer", {}).duplicate(true),
+		"daily_run": state.get("dailyRun", {}).duplicate(true),
+		"reload_button_visible": _reload_store_button != null and _reload_store_button.visible,
+		"frozen_badge_visible": _frozen_badge != null and _frozen_badge.visible,
 		"store_backend": _store_backend,
 		"visible_panels": visible_panels,
 		"fold_canvas": fold_summary,
@@ -1895,3 +2088,80 @@ func _probe_bridge() -> void:
 				" chunks=", probe.samples_chunk(0, int(fly.get("sampleCount", 0)), srev).size(),
 				" stale_read=", probe.samples_chunk(0, 1, "stale").size())
 	probe.free()
+
+
+# =========================================================================
+# Daily challenge (stage 4 P1): Go owns seed, wind, target, score and best.
+# =========================================================================
+
+func _build_daily_panel() -> Control:
+	var v := _vbox("DailyPanel", 8)
+	var head := _hbox("DailyHead", 12)
+	_back_from_daily = _mk_btn("BackFromDailyButton", "← 返回机库")
+	_back_from_daily.pressed.connect(func(): _act({"type": "back_home"}))
+	head.add_child(_back_from_daily)
+	head.add_child(_mk_lbl("DailyTitle", "每日挑战", 24, Tokens.INK, false, false))
+	head.add_child(_spacer())
+	_daily_refresh_button = _mk_btn("DailyRefreshButton", "刷新今日")
+	_daily_refresh_button.pressed.connect(_on_open_daily)
+	head.add_child(_daily_refresh_button)
+	v.add_child(head)
+	var scroll := ScrollContainer.new()
+	scroll.name = "DailyScroll"
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	var body := _vbox("DailyBody", 10)
+	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(body)
+	var card := _panel("DailyCard", "Card")
+	var cv := _vbox("DailyCardBody", 6)
+	_daily_date_label = _mk_lbl("DailyDateLabel", "", 14, Tokens.PENCIL, true, false)
+	cv.add_child(_daily_date_label)
+	_daily_event_label = _mk_lbl("DailyEventLabel", "", 24, Tokens.INK)
+	cv.add_child(_daily_event_label)
+	_daily_rule_label = _mk_lbl("DailyRuleLabel", "", 15, Tokens.INK)
+	cv.add_child(_daily_rule_label)
+	_daily_target_label = _mk_lbl("DailyTargetLabel", "", 15, Tokens.INK)
+	cv.add_child(_daily_target_label)
+	_daily_wind_label = _mk_lbl("DailyWindLabel", "", 15, Tokens.INK)
+	cv.add_child(_daily_wind_label)
+	_daily_best_label = _mk_lbl("DailyBestLabel", "", 15, Tokens.INK, false, true)
+	cv.add_child(_daily_best_label)
+	_daily_corrupt_label = _mk_lbl("DailyCorruptLabel", "", 13, Tokens.mark_red_text(), false, true)
+	_daily_corrupt_label.visible = false
+	cv.add_child(_daily_corrupt_label)
+	_daily_locked_note = _mk_lbl("DailyLockedNote", "开始挑战时冻结 UTC 日期、规则版本、事件、seed、风场、目标线与评分单位；完成时即使已过 UTC 午夜，仍计入开始日期。风场在发射台锁定，不可修改。", 13, Tokens.PENCIL)
+	cv.add_child(_daily_locked_note)
+	card.add_child(cv)
+	body.add_child(card)
+	body.add_child(_mk_lbl("DailyPlaneHint", "选择机型开始挑战（纸张与材质在下一步自选；每日挑战与自由飞行分开，不写入自由飞行最佳）", 14, Tokens.INK))
+	var grid := GridContainer.new()
+	grid.name = "DailyPlaneGrid"
+	grid.columns = 3
+	grid.add_theme_constant_override("h_separation", 8)
+	grid.add_theme_constant_override("v_separation", 8)
+	var order := ["dart", "suzanne", "mach5", "skyking", "nakamura", "zerofighter", "blackburn"]
+	for id in order:
+		var info: Dictionary = _planes_by_id.get(id, {})
+		var btn := _mk_btn("DailyPlaneButton_" + id, "用「" + str(info.get("name", id)) + "」挑战")
+		btn.pressed.connect(_on_daily_start.bind(id))
+		grid.add_child(btn)
+	body.add_child(grid)
+	v.add_child(scroll)
+	return v
+
+func _update_daily() -> void:
+	var offer: Dictionary = state.get("dailyOffer", {})
+	if offer.is_empty():
+		return
+	_daily_date_label.text = "UTC %s · 规则 v%d · seed %d" % [str(offer.get("date", "")), int(offer.get("rulesVersion", 0)), int(offer.get("seed", 0))]
+	_daily_event_label.text = "今日项目：%s" % str(offer.get("eventName", ""))
+	_daily_rule_label.text = "规则：" + str(offer.get("ruleText", ""))
+	_daily_target_label.text = "目标 / 参考：" + str(offer.get("targetText", ""))
+	_daily_wind_label.text = "冻结风场：" + str(offer.get("windText", ""))
+	_daily_best_label.text = "今日最佳（%s）：%s" % [str(offer.get("date", "")), str(offer.get("bestDisplay", ""))]
+	var corrupt: bool = bool(offer.get("bestCorrupt", false))
+	_daily_corrupt_label.visible = corrupt
+	if corrupt:
+		_daily_corrupt_label.text = "今日最佳纪录损坏，原值保留未覆盖；下一次有效成绩会另存原值后重建最佳。原值：" + str(offer.get("bestCorruptRaw", ""))

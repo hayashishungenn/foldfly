@@ -1,5 +1,5 @@
 extends SceneTree
-## Isolated persistence + bridge-contract tests (stage 3 P0).
+## Isolated persistence + bridge-contract tests (stage 3 P0 / stage 4 P0).
 ## Run: FOLDFLY_SAVE_DIR=<tmp> godot --headless --path godot --script res://tests/storage_test.gd
 ## Covers: Go OS lock (flock), verified atomic commit/backup, corrupt/empty/
 ## schema recovery, symlink/legacy-lock safety, real independent process lock
@@ -100,6 +100,8 @@ func _initialize() -> void:
 	_test_session_transaction(_base.path_join("txn"))
 	_test_session_invalid_inputs()
 	_test_session_flight_error_recovery(_base.path_join("recover"))
+	_test_persistence_truth_and_recovery(_base.path_join("truth"))
+	_test_daily_challenge_bridge(_base.path_join("daily"))
 	bridge.free()
 	if _fails.is_empty():
 		print("RESULT ok checks=%d failures=0 storage_tests" % _checks)
@@ -492,3 +494,368 @@ func _test_session_flight_error_recovery(dir: String) -> void:
 	var settle := _json(str(bridge.session_action('{"type":"settle"}')))
 	_check(settle.get("ok", false) and int(settle.get("state", {}).get("history", []).size()) == 1, "settle after error recovery records once")
 	bridge.store_close()
+
+func _sha_text(t: String) -> String:
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	ctx.update(t.to_utf8_buffer())
+	return ctx.finish().hex_encode()
+
+func _history_records(entries: Dictionary) -> Array:
+	var raw := str(entries.get("foldfly-flight-history-v1-f6-a7", "{}"))
+	var env := _json(raw)
+	var recs = env.get("records", [])
+	return recs if typeof(recs) == TYPE_ARRAY else []
+
+# Stage 4 P0: structured persistence truth across Store → Session → bridge.
+# Covers dir_sync warning (saved+confirmed), verify_final unconfirmed (adopt
+# state, freeze writes, hashes/digests vs real disk), refused second write,
+# rollback of a frozen dirty action, reload mismatch (evidence preserved),
+# reload digest match (unlock), post-recovery save + backup rotation, duplicate
+# settle and restart consistency.
+func _test_persistence_truth_and_recovery(dir: String) -> void:
+	DirAccess.make_dir_recursive_absolute(dir)
+	var main_path := dir.path_join(SAVE_NAME)
+	var bak_path := dir.path_join(BACKUP_NAME)
+	var history_key := "foldfly-flight-history-v1-f6-a7"
+	# Fault injection is gated: refused unless explicitly enabled.
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+	var o := _json(str(bridge.store_open(dir)))
+	_check(o.get("locked", false), "p4 store open locked")
+	var denied := _json(str(bridge.store_set_fault("dir_sync")))
+	_check(denied.get("ok", true) == false and str(denied.get("error", "")).contains("未启用"), "store_set_fault refused without env gate: " + str(denied))
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "1")
+	var s := _json(str(bridge.session_new("{}")))
+	_check(s.get("ok", false), "p4 session created")
+	_check(_json(str(bridge.session_action('{"type":"open_plane","planeId":"dart"}'))).get("ok", false), "p4 open_plane")
+	_check(_json(str(bridge.session_action('{"type":"begin_fold"}'))).get("ok", false), "p4 begin_fold")
+	# 1) dir_sync failure after publish but with confirmed read-back: saved + warning, not frozen.
+	var main_before := _sha_of(main_path)
+	_check(_json(str(bridge.store_set_fault("dir_sync"))).get("ok", false), "p4 arm dir_sync")
+	var step := _json(str(bridge.session_action('{"type":"fold_next"}')))
+	var sp: Dictionary = step.get("persistence", {})
+	_check(step.get("ok", false) and bool(step.get("saved", false)) and int(step.get("state", {}).get("step", -1)) == 1, "dir_sync action saved and adopted")
+	_check(sp.get("status", "") == "saved" and sp.get("ok", false) and sp.get("published", false) and sp.get("confirmed", false) and not bool(sp.get("frozen", false)), "dir_sync structured saved+confirmed: " + str(sp))
+	_check(str(sp.get("warning", "")).contains("目录同步失败") and str(step.get("saveWarning", "")).contains("目录同步失败"), "dir_sync warning surfaced structurally and in legacy field")
+	_check(not bool(step.get("persistFrozen", false)) and not bool(step.get("needsRecovery", false)) and not bool(sp.get("needs_recovery", false)), "dir_sync does not freeze")
+	_check(_sha_of(main_path) != main_before, "dir_sync main actually updated")
+	_check(_json(str(bridge.store_set_fault(""))).get("ok", false), "p4 clear fault")
+	# Finish folding + launch + throw (throw is not dirty).
+	var guard := 0
+	var completed := false
+	while guard < 20 and not completed:
+		var nx := _json(str(bridge.session_action('{"type":"fold_next"}')))
+		if not nx.get("ok", false):
+			break
+		completed = bool(nx.get("state", {}).get("foldComplete", false))
+		guard += 1
+	_check(completed, "p4 fold complete")
+	_check(_json(str(bridge.session_action('{"type":"to_launch"}'))).get("ok", false), "p4 to_launch")
+	_check(_json(str(bridge.session_action('{"type":"set_throw","angle":20,"speed":15}'))).get("ok", false), "p4 set_throw")
+	var thr := _json(str(bridge.session_action('{"type":"throw"}')))
+	_check(thr.get("ok", false) and str(thr.get("samplesRevision", "")) != "", "p4 throw active")
+	var pre_settle_sha := _sha_of(main_path)
+	_check(FileAccess.file_exists(bak_path), "p4 backup exists before settle")
+
+	# 2) verify_final failure: published but unconfirmed; adopt state, freeze writes.
+	_check(_json(str(bridge.store_set_fault("verify_final"))).get("ok", false), "p4 arm verify_final")
+	var settle := _json(str(bridge.session_action('{"type":"settle"}')))
+	var p: Dictionary = settle.get("persistence", {})
+	var digest := str(p.get("entries_digest", ""))
+	_check(settle.get("ok", false) and str(settle.get("error", "")) == "", "unconfirmed settle is not reported as rollback error")
+	_check(str(settle.get("state", {}).get("screen", "")) == "result" and int(settle.get("state", {}).get("history", []).size()) == 1, "unconfirmed settle adopted result+history")
+	_check(settle.get("saved", true) == false and bool(settle.get("persistFrozen", false)) and bool(settle.get("needsRecovery", false)), "unconfirmed settle marks saved=false, frozen, needsRecovery")
+	_check(p.get("status", "") == "unconfirmed" and p.get("published", false) and p.get("main_changed", false) and not p.get("confirmed", true) and p.get("needs_recovery", false) and p.get("frozen", false), "unconfirmed structured result: " + str(p))
+	_check(str(p.get("error", "")).contains("回读") and str(settle.get("saveWarning", "")).contains("回读"), "unconfirmed error truthful about read-back")
+	var main_sha := _sha_of(main_path)
+	var bak_sha := _sha_of(bak_path)
+	_check(main_sha == str(p.get("main_sha256", "")) and bak_sha == str(p.get("backup_sha256", "")), "unconfirmed result hashes match real disk")
+	_check(bak_sha == pre_settle_sha, "backup rotated to previous valid generation (pre-settle main)")
+	var disk_doc := _json(_read(main_path))
+	var disk_entries: Dictionary = disk_doc.get("entries", {})
+	_check(_history_records(disk_entries).size() == 1, "real disk main holds the published history record")
+	_check(_history_records(_json(str(bridge.session_storage())).get("entries", {})).size() == 1, "in-memory session storage holds the same single record")
+	_check(_json(str(bridge.store_set_fault(""))).get("ok", false), "p4 clear fault hook")
+
+	# 3) Second write attempts are refused while frozen; no auto-retry.
+	var direct := _json(str(bridge.store_save('{"x":"1"}')))
+	_check(direct.get("status", "") == "frozen" and direct.get("frozen", false) and direct.get("needs_recovery", false) and not direct.get("ok", true) and not direct.get("published", true), "direct store_save frozen refusal: " + str(direct))
+	_check(str(direct.get("entries_digest", "")) == digest, "frozen direct refusal carries expected digest")
+	_check(_sha_of(main_path) == main_sha and _sha_of(bak_path) == bak_sha, "frozen direct refusal left main+backup bytes unchanged")
+	# Duplicate settle via replay_last: same flight token re-emitted, no new record, no save.
+	var replay1 := _json(str(bridge.session_action('{"type":"replay_last"}')))
+	_check(replay1.get("ok", false) and str(replay1.get("samplesRevision", "")) != "" and int(replay1.get("sampleCount", 0)) > 0, "replay_last while frozen re-emits authoritative samples")
+	_check(bool(replay1.get("persistFrozen", false)) and (replay1.get("persistence", {}) as Dictionary).get("status", "") == "unconfirmed", "replay while frozen keeps structured frozen state")
+	var settle_dup := _json(str(bridge.session_action('{"type":"settle"}')))
+	_check(settle_dup.get("ok", false) and settle_dup.get("saved", true) == false and int(settle_dup.get("state", {}).get("history", []).size()) == 1, "duplicate settle adds no record and does not save")
+	_check(_sha_of(main_path) == main_sha and _sha_of(bak_path) == bak_sha, "duplicate settle left disk unchanged")
+	# A new flight while frozen: throw is non-dirty and allowed; settle is dirty → rejected and rolled back.
+	var pa := _json(str(bridge.session_action('{"type":"play_again"}')))
+	_check(pa.get("ok", false) and bool(pa.get("persistFrozen", false)) and (pa.get("persistence", {}) as Dictionary).get("status", "") == "unconfirmed", "play_again while frozen stays frozen")
+	var thr2 := _json(str(bridge.session_action('{"type":"throw"}')))
+	_check(thr2.get("ok", false) and str(thr2.get("state", {}).get("screen", "")) == "flight", "second throw while frozen active (non-dirty)")
+	var frozen := _json(str(bridge.session_action('{"type":"settle"}')))
+	var fp: Dictionary = frozen.get("persistence", {})
+	_check(frozen.get("ok", true) == false and frozen.get("invalidated", false) and str(frozen.get("error", "")).contains("冻结") and str(frozen.get("error", "")).contains("回滚"), "dirty settle while frozen rejected+rollback: " + str(frozen))
+	_check(bool(frozen.get("persistFrozen", false)) and bool(frozen.get("needsRecovery", false)) and fp.get("status", "") == "frozen" and fp.get("frozen", false) and fp.get("needs_recovery", false), "frozen error carries structured persistence: " + str(fp))
+	_check(_sha_of(main_path) == main_sha and _sha_of(bak_path) == bak_sha, "frozen settle left main+backup untouched")
+	_check(_history_records(_json(str(bridge.session_storage())).get("entries", {})).size() == 1, "frozen settle rolled back in-memory storage to 1 record")
+
+	# 4) Reload mismatch: tampered but valid main keeps the freeze and preserves evidence.
+	var orig_bytes := FileAccess.get_file_as_bytes(main_path)
+	var tamper := '{"schema":1,"savedAt":"tamper","entries":{"x":"1"}}'
+	_write(main_path, tamper)
+	var bad_reload := _json(str(bridge.session_action('{"type":"reload_store"}')))
+	var brp: Dictionary = bad_reload.get("persistence", {})
+	_check(bad_reload.get("ok", true) == false and str(bad_reload.get("error", "")).contains("不一致"), "reload mismatch fails truthfully")
+	_check(bool(bad_reload.get("persistFrozen", false)) and brp.get("status", "") == "unconfirmed" and brp.get("needs_recovery", false) and brp.get("frozen", false), "reload mismatch keeps structured freeze")
+	_check(str(brp.get("error", "")).contains(digest), "mismatch error names expected digest")
+	_check(_sha_of(main_path) == _sha_text(tamper) and _sha_of(bak_path) == bak_sha, "tamper evidence and backup preserved byte-identically")
+	_check(_json(str(bridge.store_save('{"x":"2"}'))).get("status", "") == "frozen", "store still frozen after failed reload")
+	# Restore the actually published main bytes; reload compares digest and unlocks.
+	var fw := FileAccess.open(main_path, FileAccess.WRITE)
+	fw.store_buffer(orig_bytes)
+	fw.flush()
+	fw.close()
+	_check(_sha_of(main_path) == main_sha, "restored published main bytes match original hash")
+	var good_reload := _json(str(bridge.session_action('{"type":"reload_store"}')))
+	var grp: Dictionary = good_reload.get("persistence", {})
+	_check(good_reload.get("ok", false) and not bool(good_reload.get("persistFrozen", false)) and not bool(good_reload.get("needsRecovery", false)), "reload digest match clears frozen")
+	_check(grp.get("status", "") == "recovered" and grp.get("recovered", false) and grp.get("ok", false) and not bool(grp.get("needs_recovery", false)) and grp.get("entries_digest", "") == digest, "recovered structured result matches pending digest: " + str(grp))
+	_check(str(good_reload.get("state", {}).get("notice", "")).contains("核对摘要一致") and str(good_reload.get("state", {}).get("noticeTone", "")) == "good", "recovery notice good")
+
+	# 5) After recovery: replay the second flight, settle it → confirmed save (history 2), backup rotates.
+	var replay2 := _json(str(bridge.session_action('{"type":"replay_last"}')))
+	_check(replay2.get("ok", false) and str(replay2.get("samplesRevision", "")) != "" and int(replay2.get("sampleCount", 0)) > 0, "replay after recovery re-emits real samples")
+	var settle2 := _json(str(bridge.session_action('{"type":"settle"}')))
+	var sp2: Dictionary = settle2.get("persistence", {})
+	_check(settle2.get("ok", false) and bool(settle2.get("saved", false)) and int(settle2.get("state", {}).get("history", []).size()) == 2, "post-recovery settle saved with 2 records")
+	_check(sp2.get("status", "") == "saved" and sp2.get("ok", false) and sp2.get("published", false) and sp2.get("confirmed", false) and not bool(sp2.get("frozen", false)), "post-recovery save structured saved+confirmed: " + str(sp2))
+	var main2_sha := _sha_of(main_path)
+	_check(main2_sha != main_sha and _sha_of(bak_path) == main_sha, "post-recovery save rotated unconfirmed main into backup")
+	var disk2: Dictionary = _json(_read(main_path)).get("entries", {})
+	var recs2 := _history_records(disk2)
+	_check(recs2.size() == 2 and str(recs2[0].get("id", "")) != str(recs2[1].get("id", "")), "disk main has 2 unique record ids")
+	# Duplicate settle of the settled flight again: no new record, no save, disk unchanged.
+	_check(_json(str(bridge.session_action('{"type":"replay_last"}'))).get("ok", false), "replay settled flight again")
+	var settle_dup2 := _json(str(bridge.session_action('{"type":"settle"}')))
+	_check(settle_dup2.get("ok", false) and settle_dup2.get("saved", true) == false and int(settle_dup2.get("state", {}).get("history", []).size()) == 2, "duplicate settle after recovery no record/no save")
+	_check(_sha_of(main_path) == main2_sha, "duplicate settle after recovery left disk unchanged")
+
+	# 6) Restart consistency: fresh store + session see exactly the 2 persisted records.
+	bridge.store_close()
+	var o2 := _json(str(bridge.store_open(dir)))
+	var entries2: Dictionary = o2.get("entries", {})
+	var recs_restart := _history_records(entries2)
+	_check(o2.get("ok", false) and o2.get("locked", false) and recs_restart.size() == 2, "restart loads 2 records")
+	_check(str(recs_restart[0].get("id", "")) != str(recs_restart[1].get("id", "")), "restart records unique")
+	_check(not entries2.has("x"), "refused/frozen direct saves never reached disk")
+	var s2 := _json(str(bridge.session_new(JSON.stringify(entries2))))
+	_check(s2.get("ok", false) and int(s2.get("state", {}).get("history", []).size()) == 2 and not bool(s2.get("persistFrozen", false)), "restarted session sees 2 records, not frozen")
+	bridge.store_close()
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+
+# ---------------------------------------------------------------------------
+# Stage 4 P1: daily challenge + PB through the Go session/bridge with a
+# deterministic injected UTC clock.
+# ---------------------------------------------------------------------------
+
+func _sact(action: Dictionary) -> Dictionary:
+	return _json(str(bridge.session_action(JSON.stringify(action))))
+
+func _daily_set_clock(rfc: String) -> Dictionary:
+	return _json(str(bridge.session_set_clock(rfc)))
+
+func _daily_fold_to_launch(plane: String) -> void:
+	var st := _sact({"type": "start_daily", "planeId": plane})
+	_check(st.get("ok", false) and str(st.get("state", {}).get("screen", "")) == "paper", "daily start " + plane)
+	_check(_sact({"type": "begin_fold"}).get("ok", false), "daily begin_fold")
+	var done := false
+	for i in 30:
+		var nx := _sact({"type": "fold_next"})
+		if not nx.get("ok", false):
+			break
+		if bool(nx.get("state", {}).get("foldComplete", false)):
+			done = true
+			break
+	_check(done, "daily fold complete")
+	var tl := _sact({"type": "to_launch"})
+	_check(tl.get("ok", false) and str(tl.get("state", {}).get("screen", "")) == "launch", "daily to_launch")
+
+func _daily_throw_settle(angle: float, speed: float) -> Dictionary:
+	var st := _sact({"type": "set_throw", "angle": angle, "speed": speed})
+	_check(st.get("ok", false), "daily set_throw %.0f/%.0f" % [angle, speed])
+	var th := _sact({"type": "throw"})
+	_check(th.get("ok", false) and str(th.get("state", {}).get("screen", "")) == "flight", "daily throw")
+	return _sact({"type": "settle"})
+
+func _daily_pb_keys(entries: Dictionary, date: String) -> Dictionary:
+	return {
+		"key": "foldfly-daily-best-" + date,
+		"value": str(entries.get("foldfly-daily-best-" + date, "")),
+	}
+
+func _test_daily_challenge_bridge(dir: String) -> void:
+	DirAccess.make_dir_recursive_absolute(dir)
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "1")
+	var main_path := dir.path_join(SAVE_NAME)
+	var hist_key := "foldfly-flight-history-v1-f6-a7"
+	# Gate: clock injection refused without the test env; enabled via libc getenv.
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+	var s0 := _json(str(bridge.store_open(dir)))
+	_check(s0.get("locked", false), "daily store open locked")
+	# Seed corrupt daily PB + an older corrupt archive + old daily best for another day.
+	var seed_entries := '{"foldfly-daily-best-2026-12-26":"bad-record!","foldfly-daily-best-2026-12-26.corrupt":"older-corrupt","foldfly-daily-best-2026-12-24":"2.0000"}'
+	var s := _json(str(bridge.session_new(seed_entries)))
+	_check(s.get("ok", false), "daily seeded session")
+	var denied := _json(str(bridge.session_set_clock("2026-12-26T10:00:00Z")))
+	_check(denied.get("ok", true) == false and str(denied.get("error", "")).contains("未启用"), "session clock injection refused without gate: " + str(denied))
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "1")
+	_check(_daily_set_clock("2026-12-26T10:00:00Z").get("ok", false), "daily clock set 2026-12-26")
+
+	# --- Event 1: distance, higher is better, corrupt PB archived. ---
+	var od := _sact({"type": "open_daily"})
+	var offer: Dictionary = od.get("state", {}).get("dailyOffer", {})
+	_check(od.get("ok", false) and str(od.get("state", {}).get("screen", "")) == "daily", "open_daily shows daily screen")
+	_check(str(offer.get("date", "")) == "2026-12-26" and str(offer.get("event", "")) == "distance" and str(offer.get("eventName", "")) == "距离赛", "distance day offer from Go: " + str(offer.get("event", "")))
+	_check(int(offer.get("seed", 0)) == 283313739 and float(offer.get("windHead", 0.0)) == 3.0 and float(offer.get("windCross", 0.0)) == -2.0, "distance day seed/wind frozen from Go")
+	_check(str(offer.get("windText", "")) == "顺风 3.0 m/s · 左侧风 2.0 m/s" and str(offer.get("unit", "")) == "m" and not bool(offer.get("lowerBetter", true)), "distance day Go display/unit/direction")
+	_check(str(offer.get("targetText", "")).contains("88.31") and str(offer.get("ruleText", "")).contains("距离越远越好"), "distance day target/rule text from Go")
+	_check(bool(offer.get("bestCorrupt", false)) and not bool(offer.get("bestPresent", true)) and str(offer.get("bestCorruptRaw", "")) == "bad-record!" and str(offer.get("bestDisplay", "")).contains("损坏"), "corrupt daily best surfaced read-only: " + str(offer.get("bestDisplay", "")))
+	_daily_fold_to_launch("dart")
+	var la := _sact({"type": "set_throw", "wind": 1.0})
+	_check(la.get("ok", true) == false and str(la.get("error", "")).contains("冻结"), "daily wind change rejected by Go")
+	var lc := _sact({"type": "set_throw", "crosswind": 0.0})
+	_check(lc.get("ok", true) == false and str(lc.get("error", "")).contains("冻结"), "daily crosswind change rejected by Go")
+	# throw/angle/speed allowed with frozen wind.
+	var r1 := _daily_throw_settle(20.0, 15.0)
+	var d1: Dictionary = r1.get("state", {}).get("dailyRun", {})
+	var res1: Dictionary = d1.get("result", {})
+	_check(r1.get("ok", false) and bool(r1.get("saved", false)) and bool(res1.get("scored", false)) and bool(res1.get("newBest", false)), "distance first flight scored as new best")
+	_check(str(res1.get("date", "")) == "2026-12-26" and str(res1.get("event", "")) == "distance" and str(res1.get("unit", "")) == "m", "distance result metadata from Go")
+	_check(str(res1.get("scoreDisplay", "")) == "22.3245 m" and str(res1.get("bestDisplay", "")) == "22.3245 m", "distance score matches Go kernel: " + str(res1.get("scoreDisplay", "")))
+	_check(str(res1.get("corruptArchivedKey", "")) == "foldfly-daily-best-2026-12-26.corrupt.1" and str(res1.get("message", "")).contains("已另存"), "corrupt PB archived to free side key")
+	var entries: Dictionary = _json(str(bridge.session_storage())).get("entries", {})
+	_check(str(entries.get("foldfly-daily-best-2026-12-26", "")) == "22.3245", "distance PB stored four decimals")
+	_check(str(entries.get("foldfly-daily-best-2026-12-26.corrupt", "")) == "older-corrupt" and str(entries.get("foldfly-daily-best-2026-12-26.corrupt.1", "")) == "bad-record!", "corrupt raw + older archive preserved byte-for-byte")
+	_check(str(entries.get("foldfly-daily-best-2026-12-24", "")) == "2.0000", "unrelated old daily best untouched")
+	_check(int(r1.get("state", {}).get("history", []).size()) == 1 and str(r1.get("state", {}).get("history", [])[0].get("dailyDate", "")) == "2026-12-26", "daily history metadata saved")
+	# Worse attempt: lower speed → less distance; no PB update, history grows, one save.
+	var pa := _sact({"type": "play_again"})
+	_check(pa.get("ok", false) and str(pa.get("state", {}).get("screen", "")) == "launch" and str(pa.get("state", {}).get("dailyRun", {}).get("date", "")) == "2026-12-26", "play_again keeps frozen daily run")
+	var r2 := _daily_throw_settle(20.0, 10.0)
+	var res2: Dictionary = r2.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(r2.get("ok", false) and bool(res2.get("scored", false)) and not bool(res2.get("newBest", true)) and str(res2.get("scoreDisplay", "")) == "13.5078 m" and float(res2.get("bestValue", 0.0)) == 22.3245, "worse distance flight does not beat best")
+	_check(int(r2.get("state", {}).get("history", []).size()) == 2 and str(r2.get("persistence", {}).get("status", "")) == "saved", "worse attempt appends history with atomic saved persistence")
+	_check(_json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-26", "") == "22.3245", "worse attempt kept PB raw")
+	# Better attempt: higher speed → farther; PB updates, history appended in same save, backup rotates.
+	var sha_before_better := _sha_of(main_path)
+	_sact({"type": "play_again"})
+	var r3 := _daily_throw_settle(20.0, 20.0)
+	var res3: Dictionary = r3.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(r3.get("ok", false) and bool(res3.get("scored", false)) and bool(res3.get("newBest", false)) and str(res3.get("scoreDisplay", "")) == "26.4596 m" and str(res3.get("bestDisplay", "")) == "26.4596 m", "better distance flight updates best")
+	_check(int(r3.get("state", {}).get("history", []).size()) == 3 and bool(r3.get("saved", false)) and _sha_of(main_path) != sha_before_better, "better attempt saved")
+	_check(_json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-26", "") == "26.4596", "PB updated to better distance")
+	_check(_sha_of(bak_path_for(main_path)) == sha_before_better, "backup holds previous confirmed generation")
+	# Duplicate settle: replay_last + settle → no new record, no save, disk unchanged.
+	var sha_after_better := _sha_of(main_path)
+	var rp := _sact({"type": "replay_last"})
+	_check(rp.get("ok", false) and str(rp.get("samplesRevision", "")) != "", "replay last daily flight re-emits samples")
+	var rdu := _sact({"type": "settle"})
+	_check(rdu.get("ok", false) and rdu.get("saved", true) == false and int(rdu.get("state", {}).get("history", []).size()) == 3 and _sha_of(main_path) == sha_after_better, "duplicate daily settle writes nothing")
+	# --- Event 2: accuracy (lower is better), 2026-12-25. ---
+	_check(_daily_set_clock("2026-12-25T10:00:00Z").get("ok", false), "daily clock set 2026-12-25")
+	var od2 := _sact({"type": "open_daily"})
+	var offer2: Dictionary = od2.get("state", {}).get("dailyOffer", {})
+	_check(str(offer2.get("date", "")) == "2026-12-25" and str(offer2.get("event", "")) == "accuracy" and float(offer2.get("targetLine", 0.0)) == 22.0 and bool(offer2.get("lowerBetter", false)), "accuracy day offer: target 22, lower better")
+	_check(str(offer2.get("windText", "")) == "顺风 2.0 m/s · 左侧风 2.0 m/s" and str(offer2.get("targetText", "")).contains("目标线 22 m"), "accuracy day wind/target text")
+	_check(str(offer2.get("bestDisplay", "")) == "暂无纪录" and (od2.get("state", {}) as Dictionary).get("dailyRun", {}).is_empty(), "accuracy day has fresh PB and no active old run")
+	_daily_fold_to_launch("dart")
+	var a1 := _daily_throw_settle(20.0, 15.0)
+	var ares1: Dictionary = a1.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(a1.get("ok", false) and bool(ares1.get("newBest", false)) and str(ares1.get("scoreDisplay", "")) == "2.4178 m", "accuracy first flight best (lower): " + str(ares1.get("scoreDisplay", "")))
+	_sact({"type": "play_again"})
+	var a2 := _daily_throw_settle(20.0, 10.0)
+	var ares2: Dictionary = a2.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(a2.get("ok", false) and bool(ares2.get("scored", false)) and not bool(ares2.get("newBest", true)) and str(ares2.get("scoreDisplay", "")) == "10.1932 m" and float(ares2.get("bestValue", 0.0)) == 2.4178, "accuracy larger miss does not beat best")
+	_sact({"type": "play_again"})
+	var a3 := _daily_throw_settle(20.0, 20.0)
+	var ares3: Dictionary = a3.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(a3.get("ok", false) and bool(ares3.get("newBest", false)) and str(ares3.get("scoreDisplay", "")) == "1.1624 m" and str(ares3.get("bestDisplay", "")) == "1.1624 m", "accuracy smaller miss updates best")
+	_check(_json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-25", "") == "1.1624", "accuracy PB stored lower value")
+	# --- Event 3: duration (higher is better), 2026-12-24, with real persistence failure rollback. ---
+	_check(_daily_set_clock("2026-12-24T10:00:00Z").get("ok", false), "daily clock set 2026-12-24")
+	var od3 := _sact({"type": "open_daily"})
+	var offer3: Dictionary = od3.get("state", {}).get("dailyOffer", {})
+	_check(str(offer3.get("event", "")) == "duration" and str(offer3.get("unit", "")) == "s", "duration day offer")
+	_check(str(offer3.get("bestDisplay", "")) == "2.0000 s" and str(offer3.get("bestRaw", "")) == "2.0000", "pre-existing old daily best loaded without migration")
+	_daily_fold_to_launch("dart")
+	_check(_sact({"type": "set_throw", "angle": 20.0, "speed": 15.0}).get("ok", false), "duration throw params")
+	_check(_sact({"type": "throw"}).get("ok", false), "duration throw active")
+	var disk_before_fail := _sha_of(main_path)
+	OS.execute("/bin/chmod", ["500", dir], [], true)
+	var settle_fail := _sact({"type": "settle"})
+	OS.execute("/bin/chmod", ["700", dir], [], true)
+	_check(settle_fail.get("ok", true) == false and settle_fail.get("invalidated", false) and str(settle_fail.get("error", "")).contains("回滚") and str(settle_fail.get("persistence", {}).get("status", "")) == "failed", "daily settle disk failure rolled back with structured failed persistence")
+	_check(_sha_of(main_path) == disk_before_fail, "failed daily settle left disk unchanged")
+	var snap_fail: Dictionary = _json(str(bridge.session_storage())).get("entries", {})
+	_check(int(_history_records(snap_fail).size()) == 6 and str(snap_fail.get("foldfly-daily-best-2026-12-24", "")) == "2.0000", "failed daily settle rolled back PB + history atomically (old PB intact)")
+	var retry := _json(str(bridge.session_action('{"type":"settle"}')))
+	var retry_res: Dictionary = retry.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(retry.get("ok", false) and bool(retry.get("saved", false)) and bool(retry_res.get("newBest", false)) and str(retry_res.get("scoreDisplay", "")) == "3.0445 s", "daily settle retry succeeds after disk restored and beats old PB")
+	var entries_after: Dictionary = _json(str(bridge.session_storage())).get("entries", {})
+	_check(_history_records(entries_after).size() == 7 and str(entries_after.get("foldfly-daily-best-2026-12-24", "")) == "3.0445", "retry saved history + PB together")
+	# Worse duration flight (2.7551 s) does not beat 3.0445 s; better (3.9326 s) updates PB.
+	_sact({"type": "play_again"})
+	var dw := _daily_throw_settle(20.0, 10.0)
+	var dw_res: Dictionary = dw.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(dw.get("ok", false) and bool(dw_res.get("scored", false)) and not bool(dw_res.get("newBest", true)) and str(dw_res.get("scoreDisplay", "")) == "2.7551 s" and _json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-24", "") == "3.0445", "worse duration flight keeps best")
+	_sact({"type": "play_again"})
+	var db := _daily_throw_settle(45.0, 25.0)
+	var db_res: Dictionary = db.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(db.get("ok", false) and bool(db_res.get("newBest", false)) and str(db_res.get("scoreDisplay", "")) == "3.9326 s" and _json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-24", "") == "3.9326", "better duration flight updates best")
+	_check(int(db.get("state", {}).get("history", []).size()) == 9, "nine daily history records after duration attempts")
+	# --- Cross-midnight run: 2026-12-31 23:59:50 → settle 2027-01-01 00:00:10 ---
+	_check(_daily_set_clock("2026-12-31T23:59:50Z").get("ok", false), "daily clock set 2026-12-31 23:59:50")
+	var od4 := _sact({"type": "open_daily"})
+	var offer4: Dictionary = od4.get("state", {}).get("dailyOffer", {})
+	_check(str(offer4.get("date", "")) == "2026-12-31" and str(offer4.get("event", "")) == "accuracy" and float(offer4.get("targetLine", 0.0)) == 11.0, "cross-midnight offer accuracy target 11")
+	_daily_fold_to_launch("dart")
+	_check(_sact({"type": "set_throw", "angle": 20.0, "speed": 15.0}).get("ok", false) and _sact({"type": "throw"}).get("ok", false), "cross-midnight throw active")
+	# Cancel a flight before settle: writes nothing, daily run stays active.
+	var hist_before_cancel := _history_records(_json(str(bridge.session_storage())).get("entries", {})).size()
+	var disk_before_cancel := _sha_of(main_path)
+	_check(_sact({"type": "cancel_flight"}).get("ok", false), "cancel daily flight")
+	_check(_history_records(_json(str(bridge.session_storage())).get("entries", {})).size() == hist_before_cancel and _sha_of(main_path) == disk_before_cancel and str(_json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-31", "")) == "", "cancelled daily flight wrote nothing")
+	_check(_sact({"type": "throw"}).get("ok", false), "re-throw after cancel")
+	_check(_daily_set_clock("2027-01-01T00:00:10Z").get("ok", false), "clock crosses UTC midnight")
+	var cm := _sact({"type": "settle"})
+	var cmres: Dictionary = cm.get("state", {}).get("dailyRun", {}).get("result", {})
+	_check(cm.get("ok", false) and bool(cmres.get("scored", false)) and str(cmres.get("date", "")) == "2026-12-31" and str(cmres.get("event", "")) == "accuracy", "cross-midnight settle credited to start date 2026-12-31")
+	_check(str(cm.get("state", {}).get("dailyRun", {}).get("date", "")) == "2026-12-31", "frozen daily run date stays 2026-12-31 after midnight")
+	var entries_cm: Dictionary = _json(str(bridge.session_storage())).get("entries", {})
+	_check(str(entries_cm.get("foldfly-daily-best-2026-12-31", "")) != "" and not entries_cm.has("foldfly-daily-best-2027-01-01"), "cross-midnight PB written under start-date key only")
+	_check(str(cm.get("state", {}).get("history", [])[0].get("dailyDate", "")) == "2026-12-31", "cross-midnight history tagged with start date")
+	# Next-day switch: open_daily shows 2027-01-01 duration, old best preserved.
+	var od5 := _sact({"type": "open_daily"})
+	var offer5: Dictionary = od5.get("state", {}).get("dailyOffer", {})
+	_check(str(offer5.get("date", "")) == "2027-01-01" and str(offer5.get("event", "")) == "duration" and not bool(offer5.get("bestPresent", true)) and str(offer5.get("windText", "")) == "无顺逆风 · 左侧风 0.5 m/s", "next-day switch offer: " + str(offer5.get("date", "")) + " " + str(offer5.get("windText", "")))
+	_check(_json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-31", "") != "", "next-day switch kept prior day's PB")
+	# --- Restart: close store, reopen from disk; PB keys + daily history preserved. ---
+	bridge.store_close()
+	var o2 := _json(str(bridge.store_open(dir)))
+	var disk_entries: Dictionary = o2.get("entries", {})
+	_check(str(disk_entries.get("foldfly-daily-best-2026-12-26", "")) == "26.4596" and str(disk_entries.get("foldfly-daily-best-2026-12-25", "")) == "1.1624" and str(disk_entries.get("foldfly-daily-best-2026-12-24", "")) == "3.9326" and str(disk_entries.get("foldfly-daily-best-2026-12-31", "")) != "" and str(disk_entries.get("foldfly-daily-best-2026-12-26.corrupt.1", "")) == "bad-record!", "restart disk preserves daily PBs + corrupt archive")
+	var recs_disk := _history_records(disk_entries)
+	_check(recs_disk.size() == 10 and str(recs_disk[0].get("dailyDate", "")) == "2026-12-31" and str(recs_disk[9].get("dailyDate", "")) == "2026-12-26", "restart disk preserves 10 daily-tagged history records")
+	var s2 := _json(str(bridge.session_new(JSON.stringify(disk_entries))))
+	_check(s2.get("ok", false) and int(s2.get("state", {}).get("history", []).size()) == 10, "restarted session loads 10 daily history records")
+	_check(_daily_set_clock("2026-12-26T12:00:00Z").get("ok", false), "restart clock set")
+	var od6 := _sact({"type": "open_daily"})
+	var offer6: Dictionary = od6.get("state", {}).get("dailyOffer", {})
+	_check(str(offer6.get("bestDisplay", "")) == "26.4596 m" and str(offer6.get("date", "")) == "2026-12-26", "restarted daily card reads persisted PB")
+	bridge.store_close()
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+
+func bak_path_for(main_path: String) -> String:
+	return main_path + ".bak"

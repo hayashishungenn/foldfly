@@ -598,18 +598,18 @@ func TestTransactionRollbackWithPersistFailure(t *testing.T) {
 	var persisted []map[string]string
 	fail := false
 	calls := 0
-	s.SetPersist(func(entries map[string]string) error {
+	s.SetPersist(func(entries map[string]string) PersistOutcome {
 		calls++
 		if fail {
-			return fmt.Errorf("injected-disk-full")
+			return PersistOutcome{Status: "failed", Error: "injected-disk-full"}
 		}
 		cp := map[string]string{}
 		for k, v := range entries {
 			cp[k] = v
 		}
 		persisted = append(persisted, cp)
-		return nil
-	})
+		return PersistOutcome{Status: "saved", OK: true, Published: true, MainChanged: true, Confirmed: true}
+	}, nil)
 	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
 	mustAct(t, s, Action{Type: "begin_fold"})
 	if calls != 1 || len(persisted) != 1 {
@@ -1317,4 +1317,218 @@ var StateDigestFromState = func(st fold.FoldState) string {
 	raw, _ := json.Marshal(st)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// Stage 4 P0: an unconfirmed publish (main possibly new, read-back failed) must
+// adopt the applied state, freeze further writes, refuse automatic retry, and
+// unlock only after reload + digest verification. Pre-publish failures still
+// roll back completely.
+func TestUnconfirmedPersistFreezesAndRecoversWithDigest(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	mode := "ok"
+	calls := 0
+	var saved []map[string]string
+	recoverOK := false
+	recoverCalls := 0
+	s.SetPersist(func(entries map[string]string) PersistOutcome {
+		calls++
+		switch mode {
+		case "unconfirmed":
+			return PersistOutcome{Status: "unconfirmed", Published: true, MainChanged: true, NeedsRecovery: true, Frozen: true,
+				Error: "主存档已替换，但回读校验失败（备份保留上一有效版本）: injected-verify-final", EntriesDigest: "digest-v2"}
+		case "warning":
+			cp := map[string]string{}
+			for k, v := range entries {
+				cp[k] = v
+			}
+			saved = append(saved, cp)
+			return PersistOutcome{Status: "saved", OK: true, Published: true, Confirmed: true, Warning: "主存档已写入，但目录同步失败（断电持久性未保证）: injected-dir_sync"}
+		default:
+			cp := map[string]string{}
+			for k, v := range entries {
+				cp[k] = v
+			}
+			saved = append(saved, cp)
+			return PersistOutcome{Status: "saved", OK: true, Published: true, MainChanged: true, Confirmed: true, EntriesDigest: "digest-ok"}
+		}
+	}, func() PersistOutcome {
+		recoverCalls++
+		if recoverOK {
+			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, NeedsRecovery: false, Frozen: false,
+				Notice: "已重新加载主存档并核对摘要一致，写入已恢复", EntriesDigest: "digest-v2"}
+		}
+		return PersistOutcome{Status: "unconfirmed", OK: false, Recovered: false, NeedsRecovery: true, Frozen: true,
+			Error: "主存档与待确认内容不一致（期望摘要 digest-v2，实际摘要 digest-other）；继续保持写入冻结，原备份保留"}
+	})
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	foldToEnd(t, s)
+	mustAct(t, s, Action{Type: "to_launch"})
+	mustAct(t, s, Action{Type: "set_throw", Speed: fptr(15)})
+	out := mustAct(t, s, Action{Type: "throw"})
+	if out.Flight == nil {
+		t.Fatal("throw did not produce samples")
+	}
+	beforeCalls := calls
+	beforeStorage := len(s.StorageSnapshot()["foldfly-flight-history-v1-f6-a7"])
+
+	// Publish succeeds on disk but final read-back fails.
+	mode = "unconfirmed"
+	out = mustAct(t, s, Action{Type: "settle"})
+	if calls != beforeCalls+1 {
+		t.Fatalf("settle persist calls=%d want %d", calls, beforeCalls+1)
+	}
+	if out.State.Screen != ScreenResult || len(s.history) != 1 || len(out.State.History) != 1 {
+		t.Fatalf("unconfirmed settle must adopt the applied state, not roll back: screen=%s hist=%d view=%d", out.State.Screen, len(s.history), len(out.State.History))
+	}
+	if out.Persist.Status != "unconfirmed" || out.Persist.OK || !out.Persist.Published || !out.Persist.Confirmed && !out.Persist.NeedsRecovery || !out.Persist.Frozen || !out.PersistFrozen {
+		t.Fatalf("unconfirmed persistence not structured: %+v frozen=%v", out.Persist, out.PersistFrozen)
+	}
+	if !strings.Contains(out.Persist.Error, "已替换") {
+		t.Fatalf("unconfirmed error text not truthful: %q", out.Persist.Error)
+	}
+	if len(s.StorageSnapshot()["foldfly-flight-history-v1-f6-a7"]) == beforeStorage {
+		t.Fatal("storage snapshot in memory was not updated to published state")
+	}
+	// Duplicate settle is rejected without persisting or duplicating history.
+	if _, err := s.Act(Action{Type: "settle"}); err == nil {
+		t.Fatal("duplicate settle expected to fail (already on result screen)")
+	}
+	if calls != beforeCalls+1 || len(s.history) != 1 {
+		t.Fatalf("duplicate settle changed history/persist: calls=%d hist=%d", calls, len(s.history))
+	}
+
+	// A new flight + settle while frozen: the write is refused and the whole
+	// transaction rolls back; no persist callback is invoked (no auto retry).
+	mustAct(t, s, Action{Type: "play_again"})
+	thr2 := mustAct(t, s, Action{Type: "throw"})
+	if thr2.State.Screen != ScreenFlight {
+		t.Fatalf("second throw failed: %s", thr2.State.Screen)
+	}
+	frozenBefore := fingerprint(t, s)
+	outFrozen, err := s.Act(Action{Type: "settle"})
+	if err == nil || !strings.Contains(err.Error(), "冻结") {
+		t.Fatalf("dirty action while frozen must fail with explicit freeze message: %v", err)
+	}
+	if calls != beforeCalls+1 {
+		t.Fatalf("frozen action must not call persist (no auto retry): calls=%d", calls)
+	}
+	if outFrozen.State.Screen != ScreenFlight || len(s.history) != 1 {
+		t.Fatalf("frozen settle was not rolled back: screen=%s hist=%d", outFrozen.State.Screen, len(s.history))
+	}
+	if fingerprint(t, s) != frozenBefore {
+		t.Fatal("frozen rejection mutated session state/storage/tokens")
+	}
+	if outFrozen.Persist.Status != "frozen" || !outFrozen.Persist.Frozen || !outFrozen.PersistFrozen || !outFrozen.Persist.NeedsRecovery {
+		t.Fatalf("frozen rejection outcome missing structured fields: %+v", outFrozen.Persist)
+	}
+
+	// Non-dirty actions remain allowed and keep advertising the frozen state.
+	outCancel := mustAct(t, s, Action{Type: "cancel_flight"})
+	if !outCancel.PersistFrozen || outCancel.Persist.Status != "unconfirmed" || outCancel.State.Screen != ScreenLaunch {
+		t.Fatalf("non-dirty action lost frozen state: %+v frozen=%v screen=%s", outCancel.Persist, outCancel.PersistFrozen, outCancel.State.Screen)
+	}
+
+	// Reload with a disk mismatch fails truthfully and keeps the freeze.
+	recoverOK = false
+	outBadReload, err := s.Act(Action{Type: "reload_store"})
+	if err == nil || !strings.Contains(err.Error(), "不一致") {
+		t.Fatalf("reload with mismatch must fail: %v", err)
+	}
+	if recoverCalls != 1 || !outBadReload.PersistFrozen || outBadReload.Persist.Status != "unconfirmed" || !outBadReload.Persist.NeedsRecovery {
+		t.Fatalf("failed reload must keep freeze structured: %+v frozen=%v", outBadReload.Persist, outBadReload.PersistFrozen)
+	}
+	if calls != beforeCalls+1 {
+		t.Fatalf("failed reload must not write: calls=%d", calls)
+	}
+	// A second dirty action is still refused.
+	if _, err := s.Act(Action{Type: "discard_draft"}); err == nil || !strings.Contains(err.Error(), "冻结") {
+		t.Fatalf("still frozen after failed reload: %v", err)
+	}
+	if calls != beforeCalls+1 {
+		t.Fatalf("still frozen action wrote: calls=%d", calls)
+	}
+
+	// Reload with matching digest lifts the freeze and reports recovered.
+	recoverOK = true
+	outRecovered := mustAct(t, s, Action{Type: "reload_store"})
+	if recoverCalls != 2 || outRecovered.PersistFrozen || outRecovered.Persist.Status != "recovered" || !outRecovered.Persist.OK || !outRecovered.Persist.Recovered {
+		t.Fatalf("successful reload did not unlock: %+v recoverCalls=%d", outRecovered.Persist, recoverCalls)
+	}
+	if outRecovered.State.Notice == "" || outRecovered.State.NoticeTone != "good" {
+		t.Fatalf("recovery notice missing: %+v", outRecovered.State.Notice)
+	}
+	if len(s.history) != 1 {
+		t.Fatalf("recovery must not duplicate history: %d", len(s.history))
+	}
+	// Writes work again: clear_history persists once and history goes to zero.
+	mode = "ok"
+	outClear := mustAct(t, s, Action{Type: "clear_history"})
+	if outClear.Persist.Status != "saved" || !outClear.Persist.OK || outClear.PersistFrozen || calls != beforeCalls+2 || len(s.history) != 0 {
+		t.Fatalf("post-recovery save wrong: persist=%+v calls=%d hist=%d", outClear.Persist, calls, len(s.history))
+	}
+	if !reflect.DeepEqual(saved[len(saved)-1], s.StorageSnapshot()) {
+		t.Fatal("post-recovery persisted snapshot does not match session storage")
+	}
+}
+
+// Confirmed save with a post-publish durability warning adopts state, stays
+// writable and surfaces the Warning without freezing.
+func TestConfirmedSaveDurabilityWarningAdoptsState(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	s.SetPersist(func(entries map[string]string) PersistOutcome {
+		return PersistOutcome{Status: "saved", OK: true, Published: true, MainChanged: true, Confirmed: true, Warning: "目录同步失败（断电持久性未保证）"}
+	}, nil)
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	out := mustAct(t, s, Action{Type: "begin_fold"})
+	if out.Persist.Status != "saved" || !out.Persist.OK || !out.Persist.Confirmed || out.Persist.Warning == "" || out.PersistFrozen {
+		t.Fatalf("confirmed warning outcome wrong: %+v frozen=%v", out.Persist, out.PersistFrozen)
+	}
+	if out.State.Screen != ScreenFold {
+		t.Fatalf("confirmed save did not adopt state: %s", out.State.Screen)
+	}
+	out2 := mustAct(t, s, Action{Type: "fold_next"})
+	if out2.Persist.Status != "saved" || out2.PersistFrozen || out2.State.Step != 1 {
+		t.Fatalf("session unexpectedly frozen after warning: %+v", out2.Persist)
+	}
+}
+
+// An unconfirmed publish on a non-settle dirty action keeps the applied fold
+// state in memory and blocks the next fold until reload verification.
+func TestUnconfirmedFoldAdoptsCursorAndFreezes(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	calls := 0
+	mode := "saved"
+	s.SetPersist(func(entries map[string]string) PersistOutcome {
+		calls++
+		if mode == "unconfirmed" {
+			return PersistOutcome{Status: "unconfirmed", Published: true, MainChanged: true, NeedsRecovery: true, Frozen: true, Error: "已替换，但回读失败"}
+		}
+		return PersistOutcome{Status: "saved", OK: true, Confirmed: true}
+	}, func() PersistOutcome {
+		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, Notice: "已恢复"}
+	})
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	mode = "unconfirmed"
+	out := mustAct(t, s, Action{Type: "fold_next"})
+	if !out.PersistFrozen || out.Persist.Status != "unconfirmed" || out.State.Step != 1 || calls != 2 {
+		t.Fatalf("unconfirmed fold outcome wrong: %+v calls=%d", out.Persist, calls)
+	}
+	before := fingerprint(t, s)
+	if _, err := s.Act(Action{Type: "fold_next"}); err == nil || !strings.Contains(err.Error(), "冻结") {
+		t.Fatalf("fold_next while frozen must fail: %v", err)
+	}
+	if calls != 2 || fingerprint(t, s) != before {
+		t.Fatalf("frozen fold did not roll back/no-retry: calls=%d", calls)
+	}
+	mustAct(t, s, Action{Type: "reload_store"})
+	mode = "saved"
+	out2 := mustAct(t, s, Action{Type: "fold_next"})
+	if out2.PersistFrozen || out2.Persist.Status != "saved" || out2.State.Step != 2 && !out2.State.FoldComplete {
+		t.Fatalf("fold after recovery wrong: %+v step=%d", out2.Persist, out2.State.Step)
+	}
 }

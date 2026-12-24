@@ -80,19 +80,65 @@ type OpenResult struct {
 	UnsafePath  bool              `json:"unsafe_path,omitempty"`
 }
 
-// SaveResult is the JSON shape returned by store_save.
+// Save status values (structured persistence result, stage 4 P0).
+const (
+	SaveStatusFailed      = "failed"      // pre-publish failure or refusal: nothing was written, main/backup unchanged
+	SaveStatusSaved       = "saved"       // published AND read-back confirmed (Warning may report dir_sync durability loss)
+	SaveStatusUnconfirmed = "unconfirmed" // published (main_may_have_changed) but final read-back failed: writes frozen until Recover
+	SaveStatusFrozen      = "frozen"      // a previous unconfirmed publish is still pending; this Save was refused untouched
+	SaveStatusReadOnly    = "read_only"   // OS lock not held: nothing was written
+)
+
+// SaveResult is the JSON shape returned by store_save and carried (mapped)
+// across Session → GDExtension → UI. Callers must branch on Status/OK/
+// Published/Confirmed/NeedsRecovery rather than parsing Error text.
 type SaveResult struct {
-	OK           bool   `json:"ok"`
-	Published    bool   `json:"published"`
-	MainChanged  bool   `json:"main_changed"`
-	Warning      string `json:"warning,omitempty"`
-	Error        string `json:"error,omitempty"`
-	MainSHA256   string `json:"main_sha256,omitempty"`
-	BackupSHA256 string `json:"backup_sha256,omitempty"`
-	Archived     string `json:"archived,omitempty"`
-	Locked       bool   `json:"locked"`
-	ReadOnly     bool   `json:"read_only"`
-	Backend      string `json:"backend,omitempty"`
+	OK            bool   `json:"ok"`
+	Status        string `json:"status"`
+	Published     bool   `json:"published"`
+	MainChanged   bool   `json:"main_changed"`
+	Confirmed     bool   `json:"confirmed"`
+	NeedsRecovery bool   `json:"needs_recovery,omitempty"`
+	Frozen        bool   `json:"frozen,omitempty"`
+	Warning       string `json:"warning,omitempty"`
+	Error         string `json:"error,omitempty"`
+	MainSHA256    string `json:"main_sha256,omitempty"`
+	BackupSHA256  string `json:"backup_sha256,omitempty"`
+	EntriesDigest string `json:"entries_digest,omitempty"`
+	Archived      string `json:"archived,omitempty"`
+	Locked        bool   `json:"locked"`
+	ReadOnly      bool   `json:"read_only"`
+	Backend       string `json:"backend,omitempty"`
+}
+
+// RecoverResult is the JSON shape returned by store_recover / the
+// `reload_store` session action. It re-reads the main save from disk and
+// compares its entries digest with the unconfirmed publish. Only an exact
+// match lifts the write freeze.
+type RecoverResult struct {
+	OK                    bool              `json:"ok"`
+	Recovered             bool              `json:"recovered"`
+	NeedsRecovery         bool              `json:"needs_recovery"`
+	Frozen                bool              `json:"frozen"`
+	MatchesPending        bool              `json:"matches_pending"`
+	Error                 string            `json:"error,omitempty"`
+	Notice                string            `json:"notice,omitempty"`
+	Entries               map[string]string `json:"entries,omitempty"`
+	EntriesDigest         string            `json:"entries_digest,omitempty"`
+	ExpectedEntriesDigest string            `json:"expected_entries_digest,omitempty"`
+	MainSHA256            string            `json:"main_sha256,omitempty"`
+	BackupSHA256          string            `json:"backup_sha256,omitempty"`
+	Locked                bool              `json:"locked"`
+	ReadOnly              bool              `json:"read_only"`
+	Backend               string            `json:"backend,omitempty"`
+}
+
+// pendingPublish records one published-but-unconfirmed save. While non-nil,
+// Save refuses to touch main/backup until Recover confirms the on-disk main
+// matches these exact entries.
+type pendingPublish struct {
+	entries       map[string]string
+	entriesDigest string
 }
 
 // Store owns one directory's save file, backup, OS lock and corrupt archive.
@@ -105,6 +151,7 @@ type Store struct {
 	backend    string
 	legacyLock bool
 	closeOnce  bool
+	pending    *pendingPublish
 
 	// Hook is test-only fault injection; nil in production.
 	Hook FaultHook
@@ -301,6 +348,43 @@ func entriesEqual(a, b map[string]string) bool {
 func sha256Hex(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// entriesDigest is the canonical digest of an entries map (encoding/json sorts
+// map keys, so it is stable across processes and platforms).
+func entriesDigest(entries map[string]string) string {
+	if entries == nil {
+		entries = map[string]string{}
+	}
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return ""
+	}
+	return sha256Hex(raw)
+}
+
+func cloneEntries(entries map[string]string) map[string]string {
+	out := make(map[string]string, len(entries))
+	for k, v := range entries {
+		out[k] = v
+	}
+	return out
+}
+
+// markUnconfirmed records a published-but-unverified save and freezes writes.
+func (s *Store) markUnconfirmed(res *SaveResult, entries map[string]string, msg string) SaveResult {
+	res.OK = false
+	res.Status = SaveStatusUnconfirmed
+	res.Published = true
+	res.MainChanged = true
+	res.Confirmed = false
+	res.NeedsRecovery = true
+	res.Frozen = true
+	res.Error = msg
+	res.EntriesDigest = entriesDigest(entries)
+	s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: res.EntriesDigest}
+	s.fillHashes(res, s.savePath(), s.backupPath())
+	return *res
 }
 
 func (s *Store) corruptArchiveName() string {
@@ -532,17 +616,31 @@ func writeDirectAtomic(target string, raw []byte) error {
 	return nil
 }
 
-// Save commits entries atomically under the held OS lock. Truthfulness rules:
-//   - any pre-publish failure: OK=false, Published=false, MainChanged=false and
-//     main/backup are byte-identical to before (temp cleaned)
-//   - post-publish read-back verification failure: OK=false, Published=true,
-//     MainChanged=true with an explicit error (backup keeps the previous valid
-//     generation); never reported as "not saved"
-//   - post-publish directory sync failure: OK=true, Published=true, Warning set
-//     (the new main is in place, durability across power loss is not guaranteed)
+// Save commits entries atomically under the held OS lock. Truthfulness rules
+// (Status is the structured contract; Error/Warning are human text):
+//   - any pre-publish failure: OK=false, Status=failed, Published=false,
+//     MainChanged=false and main/backup are byte-identical to before (temp cleaned)
+//   - post-publish read-back verification failure: OK=false, Status=unconfirmed,
+//     Published=true, MainChanged=true, Confirmed=false, NeedsRecovery=true,
+//     Frozen=true; writes are frozen until Recover confirms the main digest.
+//     The backup keeps the previous valid generation; never reported as "not saved".
+//   - post-publish directory sync failure + confirmed read-back: OK=true,
+//     Status=saved, Confirmed=true, Warning set (main is in place, durability
+//     across power loss is not guaranteed)
+//   - while an unconfirmed publish is pending: every Save is refused untouched
+//     with OK=false, Status=frozen, NeedsRecovery=true, Frozen=true.
 func (s *Store) Save(entries map[string]string) SaveResult {
-	res := SaveResult{Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend}
+	res := SaveResult{Status: SaveStatusFailed, Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend}
+	if s.pending != nil {
+		res.Status = SaveStatusFrozen
+		res.NeedsRecovery = true
+		res.Frozen = true
+		res.EntriesDigest = s.pending.entriesDigest
+		res.Error = "上次发布结果尚未确认，写入已冻结；请先重新加载存档并核对主存档摘要，禁止自动重试覆盖"
+		return res
+	}
 	if !s.locked {
+		res.Status = SaveStatusReadOnly
 		if s.lockErr != "" {
 			res.Error = "只读模式，未保存: " + s.lockErr
 		} else {
@@ -579,7 +677,7 @@ func (s *Store) Save(entries map[string]string) SaveResult {
 }
 
 func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, backupPath string) SaveResult {
-	res := SaveResult{Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend}
+	res := SaveResult{Status: SaveStatusFailed, Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend, EntriesDigest: entriesDigest(entries)}
 	// 1) Preflight main/backup paths (Lstat, no symlink following).
 	mainExists, mainRaw, mainUnsafe, mainReadErr := safeRead(mainPath, MaxLoadBytes)
 	if mainUnsafe != "" {
@@ -707,6 +805,12 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	res.Published = true
 	res.MainChanged = true
 
+	// Post-publish hook: tests may inject an error here or mutate/remove the
+	// freshly published main to reproduce real read-back anomalies.
+	if herr := s.hook("post_publish"); herr != nil {
+		return s.markUnconfirmed(&res, entries, "主存档已替换，但发布后处理失败（备份保留上一有效版本）: "+herr.Error())
+	}
+
 	// 5) fsync directory. After publish, a failure is a durability warning, not
 	// a false "save failed" report.
 	if derr := s.hook("dir_sync"); derr != nil {
@@ -715,35 +819,92 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		res.Warning = "主存档已写入，但目录同步失败（断电持久性未保证）: " + serr.Error()
 	}
 
-	// 6) Final read-back verification.
+	// 6) Final read-back verification. If the published main cannot be read
+	// back and confirmed, the result is unconfirmed: writes freeze until a
+	// reload compares the main digest with the intended entries.
 	if err := s.hook("verify_final"); err != nil {
-		res.OK = false
-		res.Error = "主存档已替换，但回读校验失败（备份保留上一有效版本）: " + err.Error()
-		s.fillHashes(&res, mainPath, backupPath)
-		return res
+		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读校验失败（备份保留上一有效版本）: "+err.Error())
 	}
 	finalRaw, ferr := os.ReadFile(mainPath)
 	if ferr != nil {
-		res.OK = false
-		res.Error = "主存档已替换，但回读失败（备份保留上一有效版本）: " + ferr.Error()
-		s.fillHashes(&res, mainPath, backupPath)
-		return res
+		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读失败（备份保留上一有效版本）: "+ferr.Error())
 	}
 	finalParsed, perr := parseSave(finalRaw)
 	if perr != nil {
-		res.OK = false
-		res.Error = "主存档已替换，但回读解析失败（备份保留上一有效版本）: " + perr.Error()
-		s.fillHashes(&res, mainPath, backupPath)
-		return res
+		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读解析失败（备份保留上一有效版本）: "+perr.Error())
 	}
 	if !entriesEqual(finalParsed.Entries, entries) {
-		res.OK = false
-		res.Error = "主存档已替换，但回读 entries 与预期不一致（备份保留上一有效版本）"
-		s.fillHashes(&res, mainPath, backupPath)
-		return res
+		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读 entries 与预期不一致（备份保留上一有效版本）")
 	}
 	res.OK = true
+	res.Status = SaveStatusSaved
+	res.Confirmed = true
+	res.NeedsRecovery = false
+	res.Frozen = false
+	res.Error = ""
+	res.EntriesDigest = entriesDigest(entries)
 	s.fillHashes(&res, mainPath, backupPath)
+	return res
+}
+
+// Recover reloads the main save from disk and compares it with an unconfirmed
+// publish. Only an exact entries match clears the pending freeze; any read,
+// parse or digest mismatch keeps writes frozen and leaves both files intact.
+// It never writes, rotates or deletes anything.
+func (s *Store) Recover() RecoverResult {
+	res := RecoverResult{
+		Locked:        s.locked,
+		ReadOnly:      s.ReadOnly(),
+		Backend:       s.backend,
+		NeedsRecovery: s.pending != nil,
+		Frozen:        s.pending != nil,
+	}
+	if s.pending != nil {
+		res.ExpectedEntriesDigest = s.pending.entriesDigest
+	}
+	mainPath := s.savePath()
+	backupPath := s.backupPath()
+	if braw, err := os.ReadFile(backupPath); err == nil {
+		res.BackupSHA256 = sha256Hex(braw)
+	}
+	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
+	if mainExists && mainUnsafe != "" {
+		res.Error = "主存档路径异常（" + mainUnsafe + "），无法重新加载核对"
+		return res
+	}
+	if !mainExists {
+		res.Error = "主存档不存在，无法重新加载核对"
+		return res
+	}
+	if mainErr != nil {
+		res.Error = "重新加载主存档失败: " + mainErr.Error()
+		return res
+	}
+	res.MainSHA256 = sha256Hex(mainRaw)
+	parsed, perr := parseSave(mainRaw)
+	if perr != nil {
+		res.Error = "主存档无法解析，重新加载核对失败: " + perr.Error()
+		return res
+	}
+	res.Entries = parsed.Entries
+	res.EntriesDigest = entriesDigest(parsed.Entries)
+	if s.pending == nil {
+		res.OK = true
+		res.Notice = "已重新加载主存档"
+		return res
+	}
+	if res.EntriesDigest != s.pending.entriesDigest || !entriesEqual(parsed.Entries, s.pending.entries) {
+		res.MatchesPending = false
+		res.Error = fmt.Sprintf("主存档与待确认内容不一致（期望摘要 %s，实际摘要 %s）；继续保持写入冻结，原备份保留", s.pending.entriesDigest, res.EntriesDigest)
+		return res
+	}
+	s.pending = nil
+	res.OK = true
+	res.Recovered = true
+	res.MatchesPending = true
+	res.NeedsRecovery = false
+	res.Frozen = false
+	res.Notice = "已重新加载主存档并核对摘要一致，写入已恢复"
 	return res
 }
 
