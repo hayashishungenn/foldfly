@@ -1331,12 +1331,20 @@ func TestUnconfirmedPersistFreezesAndRecoversWithDigest(t *testing.T) {
 	var saved []map[string]string
 	recoverOK := false
 	recoverCalls := 0
+	frozenDigest := ""
+	recoverDigest := ""
+	var frozenEntries map[string]string
 	s.SetPersist(func(entries map[string]string) PersistOutcome {
 		calls++
 		switch mode {
 		case "unconfirmed":
+			frozenDigest = storageEntriesDigest(entries)
+			frozenEntries = map[string]string{}
+			for k, v := range entries {
+				frozenEntries[k] = v
+			}
 			return PersistOutcome{Status: "unconfirmed", Published: true, MainChanged: true, NeedsRecovery: true, Frozen: true,
-				Error: "主存档已替换，但回读校验失败（备份保留上一有效版本）: injected-verify-final", EntriesDigest: "digest-v2"}
+				Error: "主存档已替换，但回读校验失败（备份保留上一有效版本）: injected-verify-final", EntriesDigest: frozenDigest}
 		case "warning":
 			cp := map[string]string{}
 			for k, v := range entries {
@@ -1356,10 +1364,10 @@ func TestUnconfirmedPersistFreezesAndRecoversWithDigest(t *testing.T) {
 		recoverCalls++
 		if recoverOK {
 			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, NeedsRecovery: false, Frozen: false,
-				Notice: "已重新加载主存档并核对摘要一致，写入已恢复", EntriesDigest: "digest-v2"}
+				Notice: "已重新加载主存档并核对摘要一致，写入已恢复", EntriesDigest: recoverDigest, RecoveredEntries: frozenEntries}
 		}
 		return PersistOutcome{Status: "unconfirmed", OK: false, Recovered: false, NeedsRecovery: true, Frozen: true,
-			Error: "主存档与待确认内容不一致（期望摘要 digest-v2，实际摘要 digest-other）；继续保持写入冻结，原备份保留"}
+			Error: "主存档与待确认内容不一致（期望摘要 " + frozenDigest + "，实际摘要 digest-other）；继续保持写入冻结，原备份保留"}
 	})
 	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
 	mustAct(t, s, Action{Type: "begin_fold"})
@@ -1382,7 +1390,7 @@ func TestUnconfirmedPersistFreezesAndRecoversWithDigest(t *testing.T) {
 	if out.State.Screen != ScreenResult || len(s.history) != 1 || len(out.State.History) != 1 {
 		t.Fatalf("unconfirmed settle must adopt the applied state, not roll back: screen=%s hist=%d view=%d", out.State.Screen, len(s.history), len(out.State.History))
 	}
-	if out.Persist.Status != "unconfirmed" || out.Persist.OK || !out.Persist.Published || !out.Persist.Confirmed && !out.Persist.NeedsRecovery || !out.Persist.Frozen || !out.PersistFrozen {
+	if out.Persist.Status != "unconfirmed" || out.Persist.OK || !out.Persist.Published || out.Persist.Confirmed || !out.Persist.NeedsRecovery || !out.Persist.Frozen || !out.PersistFrozen {
 		t.Fatalf("unconfirmed persistence not structured: %+v frozen=%v", out.Persist, out.PersistFrozen)
 	}
 	if !strings.Contains(out.Persist.Error, "已替换") {
@@ -1450,10 +1458,24 @@ func TestUnconfirmedPersistFreezesAndRecoversWithDigest(t *testing.T) {
 		t.Fatalf("still frozen action wrote: calls=%d", calls)
 	}
 
-	// Reload with matching digest lifts the freeze and reports recovered.
+	// Reload with a wrong or empty digest must NOT lift the freeze even if the
+	// callback claims recovered/OK.
 	recoverOK = true
+	recoverDigest = "digest-wrong"
+	if outWrong, werr := s.Act(Action{Type: "reload_store"}); werr == nil || !strings.Contains(werr.Error(), "摘要") || !outWrong.PersistFrozen || outWrong.Persist.NeedsRecovery != true {
+		t.Fatalf("wrong recovery digest must keep freeze: out=%+v err=%v", outWrong.Persist, werr)
+	}
+	recoverDigest = ""
+	if outEmpty, eerr := s.Act(Action{Type: "reload_store"}); eerr == nil || !outEmpty.PersistFrozen {
+		t.Fatalf("empty recovery digest must keep freeze: out=%+v err=%v", outEmpty.Persist, eerr)
+	}
+	if calls != beforeCalls+1 {
+		t.Fatalf("failed digest reload must not write: calls=%d", calls)
+	}
+	recoverDigest = frozenDigest
+	// Reload with matching digest lifts the freeze and reports recovered.
 	outRecovered := mustAct(t, s, Action{Type: "reload_store"})
-	if recoverCalls != 2 || outRecovered.PersistFrozen || outRecovered.Persist.Status != "recovered" || !outRecovered.Persist.OK || !outRecovered.Persist.Recovered {
+	if recoverCalls != 4 || outRecovered.PersistFrozen || outRecovered.Persist.Status != "recovered" || !outRecovered.Persist.OK || !outRecovered.Persist.Recovered {
 		t.Fatalf("successful reload did not unlock: %+v recoverCalls=%d", outRecovered.Persist, recoverCalls)
 	}
 	if outRecovered.State.Notice == "" || outRecovered.State.NoticeTone != "good" {
@@ -1502,14 +1524,21 @@ func TestUnconfirmedFoldAdoptsCursorAndFreezes(t *testing.T) {
 	s.SetClock(fixedClock(t))
 	calls := 0
 	mode := "saved"
+	frozenDigest := ""
+	var frozenEntries map[string]string
 	s.SetPersist(func(entries map[string]string) PersistOutcome {
 		calls++
 		if mode == "unconfirmed" {
-			return PersistOutcome{Status: "unconfirmed", Published: true, MainChanged: true, NeedsRecovery: true, Frozen: true, Error: "已替换，但回读失败"}
+			frozenDigest = storageEntriesDigest(entries)
+			frozenEntries = map[string]string{}
+			for k, v := range entries {
+				frozenEntries[k] = v
+			}
+			return PersistOutcome{Status: "unconfirmed", Published: true, MainChanged: true, NeedsRecovery: true, Frozen: true, Error: "已替换，但回读失败", EntriesDigest: frozenDigest}
 		}
 		return PersistOutcome{Status: "saved", OK: true, Confirmed: true}
 	}, func() PersistOutcome {
-		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, Notice: "已恢复"}
+		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, Notice: "已恢复", EntriesDigest: frozenDigest, RecoveredEntries: frozenEntries}
 	})
 	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
 	mustAct(t, s, Action{Type: "begin_fold"})
@@ -1530,5 +1559,195 @@ func TestUnconfirmedFoldAdoptsCursorAndFreezes(t *testing.T) {
 	out2 := mustAct(t, s, Action{Type: "fold_next"})
 	if out2.PersistFrozen || out2.Persist.Status != "saved" || out2.State.Step != 2 && !out2.State.FoldComplete {
 		t.Fatalf("fold after recovery wrong: %+v step=%d", out2.Persist, out2.State.Step)
+	}
+}
+
+// Stage 5 P0: contradictory persistence status combinations must never be
+// whitewashed into a confirmed save.
+func TestPersistOutcomeContradictionsAreConservative(t *testing.T) {
+	cases := []struct {
+		name string
+		in   PersistOutcome
+		want string
+	}{
+		{"saved_ok_false_published", PersistOutcome{Status: "saved", OK: false, Published: true, MainChanged: true, Confirmed: true}, "unconfirmed"},
+		{"saved_not_confirmed", PersistOutcome{Status: "saved", OK: true, Confirmed: false}, "failed"},
+		{"failed_but_published", PersistOutcome{Status: "failed", Published: true, Error: "x"}, "unconfirmed"},
+		{"frozen_with_ok", PersistOutcome{Status: "frozen", OK: true, Confirmed: true}, "frozen"},
+		{"recovered_without_flag", PersistOutcome{Status: "recovered", OK: true, Recovered: false}, "unconfirmed"},
+		{"saved_with_needs_recovery", PersistOutcome{Status: "saved", OK: true, Confirmed: true, NeedsRecovery: true, Published: true}, "unconfirmed"},
+		{"saved_with_error", PersistOutcome{Status: "saved", OK: true, Confirmed: true, Error: "boom"}, "failed"},
+		{"failed_with_frozen_flags", PersistOutcome{Status: "failed", Frozen: true, NeedsRecovery: true, Error: "x"}, "failed"},
+		{"no_recovery_with_frozen", PersistOutcome{Status: "no_recovery", OK: true, Frozen: true, Error: "x"}, "frozen"},
+		{"no_recovery_not_ok", PersistOutcome{Status: "no_recovery", OK: false}, "frozen"},
+		{"no_recovery_with_recovered", PersistOutcome{Status: "no_recovery", OK: true, Recovered: true}, "frozen"},
+		{"unknown_status_frozen", PersistOutcome{Status: "weird", Frozen: true}, "frozen"},
+		{"unknown_status_plain", PersistOutcome{Status: "weird"}, "failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := normalizePersistOutcome(tc.in)
+			if got.Status != tc.want {
+				t.Fatalf("status=%s want %s: %+v", got.Status, tc.want, got)
+			}
+			if got.Status != "saved" && (got.OK || got.Confirmed) {
+				t.Fatalf("contradictory outcome must not stay ok/confirmed: %+v", got)
+			}
+			if (got.Status == "unconfirmed" || got.Status == "frozen") && (!got.NeedsRecovery || !got.Frozen) {
+				t.Fatalf("unsafe status must freeze writes: %+v", got)
+			}
+			if tc.name == "failed_with_frozen_flags" && (!got.Frozen || !got.NeedsRecovery) {
+				t.Fatalf("failed+freeze contradiction must keep frozen flags: %+v", got)
+			}
+			if got.Error == "" && got.Status != "frozen" {
+				t.Fatalf("contradiction must explain itself: %+v", got)
+			}
+		})
+	}
+
+	// Through Session.Act: contradictory saved+published adopts state and
+	// freezes; contradictory saved without publish rolls back completely.
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	mode := "ok"
+	calls := 0
+	frozenDigest := ""
+	var frozenEntries map[string]string
+	s.SetPersist(func(entries map[string]string) PersistOutcome {
+		calls++
+		switch mode {
+		case "contradict-published":
+			frozenDigest = storageEntriesDigest(entries)
+			frozenEntries = map[string]string{}
+			for k, v := range entries {
+				frozenEntries[k] = v
+			}
+			return PersistOutcome{Status: "saved", OK: false, Published: true, MainChanged: true, Confirmed: true, EntriesDigest: frozenDigest}
+		case "contradict-unpublished":
+			return PersistOutcome{Status: "saved", OK: false, Confirmed: true, Error: ""}
+		default:
+			return PersistOutcome{Status: "saved", OK: true, Published: true, Confirmed: true}
+		}
+	}, func() PersistOutcome {
+		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, EntriesDigest: frozenDigest, RecoveredEntries: frozenEntries}
+	})
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	mode = "contradict-unpublished"
+	before := fingerprint(t, s)
+	c0 := calls
+	if _, err := s.Act(Action{Type: "begin_fold"}); err == nil || !strings.Contains(err.Error(), "回滚") {
+		t.Fatalf("contradictory saved without publish must roll back: %v", err)
+	}
+	if calls != c0+1 || fingerprint(t, s) != before || s.screen != ScreenPaper {
+		t.Fatalf("contradictory rollback failed: calls=%d screen=%s", calls, s.screen)
+	}
+	mode = "ok"
+	mustAct(t, s, Action{Type: "begin_fold"})
+	mode = "contradict-published"
+	out, err := s.Act(Action{Type: "fold_next"})
+	if err != nil {
+		t.Fatalf("contradictory published should adopt+frozen without error: %v", err)
+	}
+	if out.Persist.Status != "unconfirmed" || out.Persist.OK || out.Persist.Confirmed || !out.PersistFrozen || out.State.Step != 1 {
+		t.Fatalf("contradictory saved+published outcome wrong: %+v frozen=%v step=%d", out.Persist, out.PersistFrozen, out.State.Step)
+	}
+	if _, err := s.Act(Action{Type: "fold_next"}); err == nil || !strings.Contains(err.Error(), "冻结") {
+		t.Fatalf("contradictory freeze not enforced: %v", err)
+	}
+	// Valid matching digest still unlocks through the normal verified path.
+	mode = "ok"
+	if outR := mustAct(t, s, Action{Type: "reload_store"}); outR.PersistFrozen || outR.Persist.Status != "recovered" {
+		t.Fatalf("recovery after contradiction wrong: %+v", outR.Persist)
+	}
+}
+
+// Stage 5 supplement: a session restarted over a durable pending marker starts
+// frozen; explicit accept/restore choices replace storage from verified entries
+// and lift the freeze; clean-state reload_store never freezes a healthy session.
+func TestStartPersistFrozenAndExplicitRecoveryChoices(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedClock(t))
+	calls := 0
+	s.SetPersist(func(entries map[string]string) PersistOutcome {
+		calls++
+		return PersistOutcome{Status: "saved", OK: true, Published: true, Confirmed: true}
+	}, func() PersistOutcome {
+		return PersistOutcome{Status: "no_recovery", OK: true, Notice: "当前没有待确认的发布记录，无需恢复"}
+	})
+	// Clean-state reload_store is a harmless no-op: never freezes the session.
+	outClean, err := s.Act(Action{Type: "reload_store"})
+	if err != nil || outClean.PersistFrozen || !strings.Contains(outClean.State.Notice, "无需重新加载核对") {
+		t.Fatalf("clean reload_store must not freeze: out=%+v err=%v", outClean.State.Notice, err)
+	}
+	// Explicit choices are no-ops when not frozen and never call callbacks.
+	choiceCalls := 0
+	s.SetStoreRecovery(func() PersistOutcome { choiceCalls++; return PersistOutcome{} }, func() PersistOutcome { choiceCalls++; return PersistOutcome{} })
+	for _, typ := range []string{"accept_store", "restore_backup_store"} {
+		out, err := s.Act(Action{Type: typ})
+		if err != nil || out.PersistFrozen || !strings.Contains(out.State.Notice, "无需恢复") {
+			t.Fatalf("%s on clean session must be no-op: %+v err=%v", typ, out.State.Notice, err)
+		}
+	}
+	if choiceCalls != 0 {
+		t.Fatalf("clean choices invoked callbacks %d times", choiceCalls)
+	}
+
+	// Simulate restart over a durable marker: session starts frozen.
+	s.StartPersistFrozen("expected-digest", "检测到上次保存未确认完成，写入已冻结")
+	if _, err := s.Act(Action{Type: "open_plane", PlaneID: "dart"}); err != nil {
+		t.Fatalf("non-dirty action while frozen should work: %v", err)
+	}
+	if _, err := s.Act(Action{Type: "begin_fold"}); err == nil || !strings.Contains(err.Error(), "冻结") {
+		t.Fatalf("dirty action on restarted frozen session must fail: %v", err)
+	}
+	// Accept failure keeps freeze and does not touch storage.
+	acceptOK := false
+	restoreOK := false
+	s.SetStoreRecovery(func() PersistOutcome {
+		choiceCalls++
+		if acceptOK {
+			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, Notice: "已接受经校验的当前主档并重新加载，写入冻结已解除"}
+		}
+		return PersistOutcome{Status: "unconfirmed", OK: false, NeedsRecovery: true, Frozen: true, Error: "当前主档无法解析，拒绝接受"}
+	}, func() PersistOutcome {
+		choiceCalls++
+		if restoreOK {
+			return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, Notice: "已恢复已验证备份到主档并重新加载，写入冻结已解除"}
+		}
+		return PersistOutcome{Status: "unconfirmed", OK: false, NeedsRecovery: true, Frozen: true, Error: "备份损坏"}
+	})
+	outBad, err := s.Act(Action{Type: "accept_store"})
+	if err == nil || !strings.Contains(err.Error(), "无法解析") || !outBad.PersistFrozen || outBad.Persist.Status != "unconfirmed" || len(s.StorageSnapshot()) != 0 {
+		t.Fatalf("failed accept must keep freeze/storage: out=%+v err=%v", outBad.Persist, err)
+	}
+	if _, err := s.Act(Action{Type: "begin_fold"}); err == nil || !strings.Contains(err.Error(), "冻结") {
+		t.Fatalf("session must remain frozen after failed accept: %v", err)
+	}
+	// Restore success replaces storage from verified entries and lifts freeze.
+	restoreOK = true
+	outRest, err := s.Act(Action{Type: "restore_backup_store"})
+	if err != nil || outRest.PersistFrozen || outRest.Persist.Status != "recovered" || outRest.State.Screen != ScreenHome || !strings.Contains(outRest.State.Notice, "恢复已验证备份") || outRest.State.NoticeTone != "good" {
+		t.Fatalf("restore choice failed: out=%+v err=%v", outRest.Persist, err)
+	}
+	if len(s.StorageSnapshot()) != 0 {
+		t.Fatalf("restore should adopt verified entries: %+v", s.StorageSnapshot())
+	}
+	// Writes work again after restore.
+	mustAct(t, s, Action{Type: "open_plane", PlaneID: "dart"})
+	outFold := mustAct(t, s, Action{Type: "begin_fold"})
+	if outFold.Persist.Status != "saved" || outFold.PersistFrozen || outFold.State.Screen != ScreenFold {
+		t.Fatalf("save after restore failed: %+v", outFold.Persist)
+	}
+	// Accept success path on a fresh frozen session.
+	s2 := NewSession(nil)
+	s2.SetClock(fixedClock(t))
+	s2.StartPersistFrozen("d2", "冻结")
+	acceptOK = true
+	s2.SetStoreRecovery(func() PersistOutcome {
+		return PersistOutcome{Status: "recovered", OK: true, Recovered: true, RecoveredEntries: map[string]string{}, Notice: "已接受经校验的当前主档并重新加载，写入冻结已解除"}
+	}, nil)
+	outAcc, err := s2.Act(Action{Type: "accept_store"})
+	if err != nil || outAcc.PersistFrozen || outAcc.State.Screen != ScreenHome || !strings.Contains(outAcc.State.Notice, "接受经校验的当前主档") {
+		t.Fatalf("accept choice failed: out=%+v err=%v", outAcc.Persist, err)
 	}
 }

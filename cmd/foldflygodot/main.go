@@ -34,7 +34,6 @@ package main
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../godot_headers_placeholder
-#include <stdlib.h>
 */
 import "C"
 
@@ -44,7 +43,6 @@ import (
 	"math"
 	"runtime"
 	"sync"
-	"time"
 	"unsafe"
 
 	"foldfly/internal/desktop"
@@ -585,31 +583,100 @@ func persistOutcomeFromSave(res desktopstore.SaveResult) desktop.PersistOutcome 
 }
 
 func persistOutcomeFromRecover(res desktopstore.RecoverResult) desktop.PersistOutcome {
-	status := "failed"
+	out := desktop.PersistOutcome{
+		RecoveredEntries: res.Entries,
+		Notice:           res.Notice,
+		Warning:          res.Warning,
+		Error:            res.Error,
+		MainSHA256:       res.MainSHA256,
+		BackupSHA256:     res.BackupSHA256,
+		EntriesDigest:    res.EntriesDigest,
+	}
+	contradiction := res.Frozen || res.NeedsRecovery || res.Error != "" || res.EntriesDigest == "" || res.MainSHA256 == ""
 	switch {
-	case res.Recovered && res.OK:
-		status = "recovered"
-	case res.Frozen || res.NeedsRecovery:
-		status = "unconfirmed"
-	case res.OK:
-		status = "saved"
+	case res.OK && res.Recovered && !contradiction && res.ExpectedEntriesDigest != "" && res.EntriesDigest == res.ExpectedEntriesDigest:
+		out.Status = "recovered"
+		out.OK = true
+		out.Recovered = true
+		out.Confirmed = true
+	case res.OK && !res.Recovered && !res.Frozen && !res.NeedsRecovery && res.Error == "" && res.EntriesDigest != "":
+		// A clean reload with no pending publish: explicitly "no_recovery",
+		// never disguised as saved/confirmed and never able to lift a freeze.
+		out.Status = "no_recovery"
+		out.OK = true
+		if out.Notice == "" {
+			out.Notice = "当前没有待确认的发布记录，无需恢复"
+		}
+	case res.Frozen || res.NeedsRecovery || res.Error != "":
+		out.Status = "unconfirmed"
+		out.OK = false
+		out.Confirmed = false
+		out.Recovered = false
+		out.NeedsRecovery = true
+		out.Frozen = true
+		if out.Error == "" {
+			out.Error = "重新加载主存档未确认，继续保持写入冻结"
+		}
+	default:
+		// Any other answer (including OK+Recovered with missing digest/hash or
+		// contradictory flags) is not a confirmed recovery: stay frozen.
+		out.Status = "unconfirmed"
+		out.OK = false
+		out.Confirmed = false
+		out.Recovered = false
+		out.NeedsRecovery = true
+		out.Frozen = true
+		if out.Error == "" {
+			out.Error = "恢复核对结果不完整或存在矛盾，继续保持写入冻结"
+		}
 	}
-	if res.Error != "" && res.Frozen {
-		status = "unconfirmed"
+	return out
+}
+
+func persistOutcomeFromRecoveryChoice(res desktopstore.RecoverResult) desktop.PersistOutcome {
+	out := desktop.PersistOutcome{
+		RecoveredEntries: res.Entries,
+		Notice:           res.Notice,
+		Warning:          res.Warning,
+		Error:            res.Error,
+		MainSHA256:       res.MainSHA256,
+		BackupSHA256:     res.BackupSHA256,
+		EntriesDigest:    res.EntriesDigest,
 	}
-	return desktop.PersistOutcome{
-		Status:        status,
-		OK:            res.OK && res.Recovered,
-		Confirmed:     res.OK && res.Recovered,
-		Recovered:     res.Recovered,
-		NeedsRecovery: res.NeedsRecovery,
-		Frozen:        res.Frozen,
-		Notice:        res.Notice,
-		Error:         res.Error,
-		MainSHA256:    res.MainSHA256,
-		BackupSHA256:  res.BackupSHA256,
-		EntriesDigest: res.EntriesDigest,
+	if res.OK && res.Recovered && (res.Accepted || res.Restored) && !res.Frozen && !res.NeedsRecovery && res.Error == "" && res.EntriesDigest != "" {
+		out.Status = "recovered"
+		out.OK = true
+		out.Recovered = true
+		out.Confirmed = true
+		return out
 	}
+	out.Status = "unconfirmed"
+	out.OK = false
+	out.Confirmed = false
+	out.Recovered = false
+	out.NeedsRecovery = true
+	out.Frozen = true
+	if out.Error == "" {
+		out.Error = "恢复选择未确认，继续保持写入冻结"
+	}
+	return out
+}
+
+// acceptEntries / restoreEntries are the explicit user-choice recovery
+// callbacks invoked by the session's accept_store / restore_backup_store
+// actions (bridge mutex already held).
+func (b *FoldFlyBridge) acceptEntries() desktop.PersistOutcome {
+	if b.store == nil {
+		return desktop.PersistOutcome{Status: "failed", Error: "存档存储尚未打开", NeedsRecovery: true, Frozen: true}
+	}
+	return persistOutcomeFromRecoveryChoice(b.store.AcceptCurrent())
+}
+
+func (b *FoldFlyBridge) restoreEntries() desktop.PersistOutcome {
+	if b.store == nil {
+		return desktop.PersistOutcome{Status: "failed", Error: "存档存储尚未打开", NeedsRecovery: true, Frozen: true}
+	}
+	return persistOutcomeFromRecoveryChoice(b.store.RestoreBackup())
 }
 
 // StoreOpen opens the native save directory with an OS-level exclusive lock
@@ -710,46 +777,6 @@ func (b *FoldFlyBridge) recoverEntries() desktop.PersistOutcome {
 	return persistOutcomeFromRecover(b.store.Recover())
 }
 
-// faultInjectionEnabled reads the gate through libc so a test harness that
-// sets the variable in-process (Godot OS.set_environment → setenv) is seen;
-// production launches never set it.
-func faultInjectionEnabled() bool {
-	key := C.CString("FOLDFLY_ALLOW_FAULT_INJECTION")
-	defer C.free(unsafe.Pointer(key))
-	return C.GoString(C.getenv(key)) == "1"
-}
-
-// StoreSetFault installs or clears a test-only fault hook on the open store.
-// It is refused unless FOLDFLY_ALLOW_FAULT_INJECTION=1 is set in the process
-// environment, so production runs cannot inject save failures.
-func (b *FoldFlyBridge) StoreSetFault(stage string) string {
-	return guard(func() string {
-		if !faultInjectionEnabled() {
-			return jsonError(fmt.Errorf("故障注入未启用（需要 FOLDFLY_ALLOW_FAULT_INJECTION=1）"))
-		}
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.store == nil {
-			return jsonError(fmt.Errorf("存档存储尚未打开"))
-		}
-		if stage == "" {
-			b.store.Hook = nil
-		} else {
-			st := stage
-			b.store.Hook = func(got string) error {
-				if got == st {
-					return fmt.Errorf("injected-%s", st)
-				}
-				return nil
-			}
-		}
-		return jsonString(struct {
-			OK    bool   `json:"ok"`
-			Stage string `json:"stage"`
-		}{OK: true, Stage: stage})
-	})
-}
-
 // SessionNew creates the native desktop session over a persisted key/value
 // snapshot (JSON object of string→string; empty means fresh storage). Invalid
 // input invalidates all caches and drops the session (no stale buffers).
@@ -770,41 +797,30 @@ func (b *FoldFlyBridge) SessionNew(storageJSON string) string {
 		b.invalidateAllLocked()
 		b.session = desktop.NewSession(game.NewMemStorageFrom(entries))
 		b.session.SetPersist(b.persistEntries, b.recoverEntries)
-		return jsonString(sessionEnvelope{OK: true, State: b.session.View()})
-	})
-}
-
-// SessionSetClock installs a deterministic UTC clock on the session for
-// tests (daily date switching, cross-midnight settlement, timestamps). It is
-// refused unless FOLDFLY_ALLOW_FAULT_INJECTION=1 is set; an empty string
-// restores the real UTC clock.
-func (b *FoldFlyBridge) SessionSetClock(rfc3339 string) string {
-	return guard(func() string {
-		if !faultInjectionEnabled() {
-			return jsonError(fmt.Errorf("测试时钟未启用（需要 FOLDFLY_ALLOW_FAULT_INJECTION=1）"))
+		b.session.SetStoreRecovery(b.acceptEntries, b.restoreEntries)
+		env := sessionEnvelope{OK: true, State: b.session.View()}
+		if b.store != nil {
+			env.ReadOnly = b.store.ReadOnly()
+			env.LockError = b.store.LockError()
+			env.StoreBackend = b.store.Backend()
+			if pending, digest := b.store.PendingInfo(); pending {
+				msg := "检测到上次保存未确认完成，写入已冻结；请选择接受经校验的当前主档或恢复已验证备份"
+				if digest == "" {
+					msg = "检测到损坏/异常的待确认保存标记，写入已冻结；请选择接受当前主档或恢复已验证备份"
+				}
+				b.session.StartPersistFrozen(digest, msg)
+				env.State = b.session.View()
+				env.PersistFrozen = true
+				env.NeedsRecovery = true
+				env.SaveWarning = msg
+				p := desktop.PersistOutcome{Status: "frozen", NeedsRecovery: true, Frozen: true, EntriesDigest: digest, Error: msg}
+				env.Persistence = &p
+			}
+		} else {
+			env.ReadOnly = true
+			env.LockError = "存档存储尚未打开"
 		}
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.session == nil {
-			return jsonError(fmt.Errorf("尚未创建桌面会话"))
-		}
-		if rfc3339 == "" {
-			b.session.SetClock(func() time.Time { return time.Now().UTC() })
-			return jsonString(struct {
-				OK  bool   `json:"ok"`
-				Now string `json:"now"`
-			}{OK: true, Now: time.Now().UTC().Format(time.RFC3339Nano)})
-		}
-		t, err := time.Parse(time.RFC3339Nano, rfc3339)
-		if err != nil {
-			return jsonError(fmt.Errorf("测试时钟格式无效: %w", err))
-		}
-		fixed := t.UTC()
-		b.session.SetClock(func() time.Time { return fixed })
-		return jsonString(struct {
-			OK  bool   `json:"ok"`
-			Now string `json:"now"`
-		}{OK: true, Now: fixed.Format(time.RFC3339Nano)})
+		return jsonString(env)
 	})
 }
 
@@ -873,6 +889,7 @@ func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
 			return jsonInvalidated(fmt.Errorf("尚未创建桌面会话"))
 		}
 		b.session.SetPersist(b.persistEntries, b.recoverEntries)
+		b.session.SetStoreRecovery(b.acceptEntries, b.restoreEntries)
 		out, err := b.session.Act(act)
 		if err != nil {
 			b.invalidateAllLocked()

@@ -3,6 +3,7 @@ GOROOT_FWD := $(subst \,/,$(shell go env GOROOT))
 GO_WASM_EXEC := $(GOROOT_FWD)/lib/wasm/go_js_wasm_exec
 WASM_EXEC_JS := $(GOROOT_FWD)/lib/wasm/wasm_exec.js
 NP_DIR := tests/golden/g2-numeric
+GODOT_GO_WORK := $(CURDIR)/build/go.work
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 # macOS arm64: the Go compiler contracts a*b+c into FMAs, while the frozen
@@ -16,7 +17,7 @@ TOOLS_GCFLAGS := -gcflags=foldfly/...=-d=fmahash=n
 endif
 GODOT_MACOS ?= $(shell if [ -n "$$GODOT_BIN" ]; then echo "$$GODOT_BIN"; elif [ -x /Applications/Godot.app/Contents/MacOS/Godot ]; then echo /Applications/Godot.app/Contents/MacOS/Godot; else command -v godot; fi)
 
-.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11 godot-bridge godot-check godot-bridge-macos godot-import-macos godot-probe-macos godot-probe-main-macos godot-storage-test-macos godot-playthrough-macos godot-test-macos godot-fresh-import-repro-macos godot-export-macos godot-dmg-macos
+.PHONY: gate gate-go gate-golden gate-golden-fast export-golden test test-go build-wasm build-app devserver devserver-app numprobe golden-probe geomarea calibrate-go flight3d-validation e2e-g2 e2e-g11 godot-bridge godot-check godot-bridge-macos godot-bridge-test-macos godot-go-patched godot-import-macos godot-probe-macos godot-probe-main-macos godot-storage-test-macos godot-playthrough-macos godot-test-macos godot-fresh-import-repro-macos godot-export-macos godot-dmg-macos
 
 gate: gate-golden gate-go
 
@@ -108,12 +109,28 @@ godot-export:
 # Builds the real arm64 GDExtension dylib from the same cmd/foldflygodot
 # package the Windows DLL uses, then materializes the .gdextension config.
 # Windows targets above are untouched and can still be built on Windows.
-godot-bridge-macos:
+godot-go-patched:
+	./scripts/prepare-godot-go-patched.sh
+
+godot-bridge-macos: godot-go-patched
 	mkdir -p godot/extensions
-	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build $(KERNEL_GCFLAGS) -buildmode=c-shared -o godot/extensions/libfoldfly-darwin-arm64.dylib ./cmd/foldflygodot
+	GOWORK=$(GODOT_GO_WORK) CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build $(KERNEL_GCFLAGS) -buildmode=c-shared -o godot/extensions/libfoldfly-darwin-arm64.dylib ./cmd/foldflygodot
 	cp godot/extensions/foldfly.gdextension.tmpl godot/extensions/foldfly.gdextension
 	file godot/extensions/libfoldfly-darwin-arm64.dylib
 	nm -gU godot/extensions/libfoldfly-darwin-arm64.dylib | grep -q _FoldFlyInit
+	@if grep -aq 'injected-%s' godot/extensions/libfoldfly-darwin-arm64.dylib; then echo "ERROR: test hooks leaked into clean bridge"; exit 1; fi
+	@grep -aq 'FOLDFLY_CLEAN_BRIDGE' godot/extensions/libfoldfly-darwin-arm64.dylib || (echo "ERROR: clean bridge stub marker missing"; exit 1)
+	@grep -aq 'FOLDFLY_GODOTGO_PINNER_PATCH' godot/extensions/libfoldfly-darwin-arm64.dylib || (echo "ERROR: godot-go pinner overlay patch missing from bridge"; exit 1)
+
+# Test-only bridge build: compiles the fault/clock hooks behind the
+# `foldfly_testhooks` build tag. Production builds (godot-bridge-macos /
+# export / DMG) omit this tag and always refuse the hooks.
+godot-bridge-test-macos: godot-go-patched
+	mkdir -p godot/extensions
+	GOWORK=$(GODOT_GO_WORK) CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build $(KERNEL_GCFLAGS) -tags foldfly_testhooks -buildmode=c-shared -o godot/extensions/libfoldfly-darwin-arm64.dylib ./cmd/foldflygodot
+	cp godot/extensions/foldfly.gdextension.tmpl godot/extensions/foldfly.gdextension
+	@grep -aq 'injected-%s' godot/extensions/libfoldfly-darwin-arm64.dylib || (echo "ERROR: test bridge missing test hooks"; exit 1)
+	@grep -aq 'FOLDFLY_GODOTGO_PINNER_PATCH' godot/extensions/libfoldfly-darwin-arm64.dylib || (echo "ERROR: godot-go pinner overlay patch missing from test bridge"; exit 1)
 
 # Safe headless import: backs up an existing .godot cache and restores it on
 # failure; a fresh project's known first-import exit 134 is reported honestly,
@@ -136,12 +153,12 @@ godot-probe-main-macos:
 	FOLDFLY_SAVE_DIR=/tmp/foldfly-probe-main FOLDFLY_BRIDGE_PROBE=1 "$(GODOT_MACOS)" --headless --path godot --quit-after 3
 
 # Isolated persistence tests (atomic write, backup rotation, corruption, lock).
-godot-storage-test-macos:
+godot-storage-test-macos: godot-bridge-test-macos
 	rm -rf /tmp/foldfly-test-storage
 	FOLDFLY_SAVE_DIR=/tmp/foldfly-test-storage "$(GODOT_MACOS)" --headless --path godot --script res://tests/storage_test.gd
 
 # Headless end-to-end scene playthrough (real Buttons/HSliders, 100 rounds).
-godot-playthrough-macos:
+godot-playthrough-macos: godot-bridge-test-macos
 	rm -rf /tmp/foldfly-test-playthrough
 	FOLDFLY_REDUCE_MOTION=1 FOLDFLY_SAVE_DIR=/tmp/foldfly-test-playthrough "$(GODOT_MACOS)" --headless --path godot --script res://tests/playthrough.gd
 
@@ -150,10 +167,11 @@ godot-test-macos: godot-probe-macos godot-probe-main-macos godot-storage-test-ma
 # macOS app + DMG (ad-hoc signed; no Developer ID/notarization certificate is
 # available, so Gatekeeper distribution limits are reported honestly).
 godot-export-macos: godot-bridge-macos
+	@if grep -aq 'injected-%s' godot/extensions/libfoldfly-darwin-arm64.dylib; then echo "ERROR: refusing to export with test-hook bridge"; exit 1; fi
 	rm -rf build/desktop-macos/FoldFly.app
 	mkdir -p build/desktop-macos
 	"$(GODOT_MACOS)" --headless --path godot --export-release "macOS" "$(CURDIR)/build/desktop-macos/FoldFly.app"
 	codesign --verify --deep --strict build/desktop-macos/FoldFly.app
 
 godot-dmg-macos: godot-export-macos
-	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64-v1.2.0.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64-v1.2.0.dmg
+	STAGE=$$(mktemp -d); cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; ln -s /Applications "$$STAGE/Applications"; hdiutil create -volname "FoldFly" -srcfolder "$$STAGE" -ov -format UDZO build/desktop-macos/FoldFly-macOS-arm64-v1.3.0.dmg; rm -r "$$STAGE"; hdiutil verify build/desktop-macos/FoldFly-macOS-arm64-v1.3.0.dmg

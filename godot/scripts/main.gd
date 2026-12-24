@@ -94,6 +94,9 @@ var _screen_tag: Label
 var _readonly_badge: Label
 var _frozen_badge: Label
 var _reload_store_button: Button
+var _accept_store_button: Button
+var _restore_backup_button: Button
+var _store_choice_armed := ""
 var _home_button: Button
 var _history_button: Button
 var _fold_canvas
@@ -239,6 +242,7 @@ func _save_dir() -> String:
 func _init_session() -> void:
 	_persist_frozen = false
 	_persistence = {}
+	_store_choice_armed = ""
 	var opened := _json(str(bridge.store_open(_save_dir())))
 	_read_only = (not bool(opened.get("locked", false))) or bool(opened.get("read_only", true))
 	_lock_warning = str(opened.get("lock_error", ""))
@@ -255,7 +259,8 @@ func _init_session() -> void:
 		_render_notice()
 		return
 	state = res.get("state", {})
-	_session_meta = {}
+	_session_meta = res
+	_apply_persistence(res)
 	_apply_state(false)
 	_render_notice()
 
@@ -355,10 +360,18 @@ func _build_ui() -> void:
 	_notice_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_notice_label.clip_text = true
 	notice_row.add_child(_notice_label)
-	_reload_store_button = _mk_btn("ReloadStoreButton", "重新加载并核对存档")
+	_reload_store_button = _mk_btn("ReloadStoreButton", "核对摘要并解除冻结")
 	_reload_store_button.pressed.connect(_on_reload_store)
 	_reload_store_button.visible = false
 	notice_row.add_child(_reload_store_button)
+	_accept_store_button = _mk_btn("AcceptCurrentStoreButton", "接受当前主档")
+	_accept_store_button.pressed.connect(_on_accept_store)
+	_accept_store_button.visible = false
+	notice_row.add_child(_accept_store_button)
+	_restore_backup_button = _mk_btn("RestoreBackupStoreButton", "恢复已验证备份")
+	_restore_backup_button.pressed.connect(_on_restore_backup)
+	_restore_backup_button.visible = false
+	notice_row.add_child(_restore_backup_button)
 	page.add_child(notice_row)
 
 func _build_topbar() -> Control:
@@ -904,6 +917,8 @@ func _apply_persistence(res: Dictionary) -> void:
 		_persist_frozen = false
 	elif status != "":
 		_persist_frozen = frozen
+	if not _persist_frozen:
+		_reset_store_choice()
 	if p.is_empty():
 		if not _persist_frozen:
 			_save_warning = ""
@@ -921,8 +936,34 @@ func _apply_persistence(res: Dictionary) -> void:
 		_:
 			_save_warning = str(p.get("warning", ""))
 
+func _reset_store_choice() -> void:
+	_store_choice_armed = ""
+	if _accept_store_button != null:
+		_accept_store_button.text = "接受当前主档"
+	if _restore_backup_button != null:
+		_restore_backup_button.text = "恢复已验证备份"
+
 func _on_reload_store() -> void:
+	_reset_store_choice()
 	_act({"type": "reload_store"})
+
+func _on_accept_store() -> void:
+	if _store_choice_armed != "accept":
+		_store_choice_armed = "accept"
+		_accept_store_button.text = "再次点击确认接受当前主档"
+		_restore_backup_button.text = "恢复已验证备份"
+		return
+	_reset_store_choice()
+	_act({"type": "accept_store"})
+
+func _on_restore_backup() -> void:
+	if _store_choice_armed != "restore":
+		_store_choice_armed = "restore"
+		_restore_backup_button.text = "再次点击确认恢复备份"
+		_accept_store_button.text = "接受当前主档"
+		return
+	_reset_store_choice()
+	_act({"type": "restore_backup_store"})
 
 func _act(action: Dictionary, from_playback: bool = false) -> Dictionary:
 	if bridge == null:
@@ -1025,7 +1066,7 @@ func _render_notice() -> void:
 		text = _store_notice
 		tone = _store_notice_tone
 	elif _persist_frozen:
-		text = "存档写入已冻结：上次发布结果尚未确认，请重新加载并核对主存档摘要"
+		text = "存档写入已冻结：上次保存结果尚未确认；可核对摘要解除冻结，或明确选择接受当前主档 / 恢复已验证备份"
 		tone = "bad"
 	if _persist_frozen and tone == "info":
 		tone = "warn"
@@ -1044,6 +1085,12 @@ func _render_notice() -> void:
 		_frozen_badge.visible = _persist_frozen
 	if _reload_store_button != null:
 		_reload_store_button.visible = _persist_frozen
+	if _accept_store_button != null:
+		_accept_store_button.visible = _persist_frozen
+	if _restore_backup_button != null:
+		_restore_backup_button.visible = _persist_frozen
+	if not _persist_frozen and _store_choice_armed != "":
+		_reset_store_choice()
 
 # =========================================================================
 # State -> UI
@@ -1998,6 +2045,9 @@ func get_debug_snapshot() -> Dictionary:
 		"daily_offer": state.get("dailyOffer", {}).duplicate(true),
 		"daily_run": state.get("dailyRun", {}).duplicate(true),
 		"reload_button_visible": _reload_store_button != null and _reload_store_button.visible,
+		"accept_button_visible": _accept_store_button != null and _accept_store_button.visible,
+		"restore_button_visible": _restore_backup_button != null and _restore_backup_button.visible,
+		"store_choice_armed": _store_choice_armed,
 		"frozen_badge_visible": _frozen_badge != null and _frozen_badge.visible,
 		"store_backend": _store_backend,
 		"visible_panels": visible_panels,

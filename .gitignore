@@ -17,3 +17,6 @@ build/desktop-macos/
 cmd/foldflyapp/web/vendor/
 test-results/
 out/
+
+# Generated local godot-go patch workspace (scripts/prepare-godot-go-patched.sh)
+build/go.work

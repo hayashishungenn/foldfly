@@ -327,6 +327,10 @@ type PersistOutcome struct {
 	MainSHA256    string `json:"main_sha256,omitempty"`
 	BackupSHA256  string `json:"backup_sha256,omitempty"`
 	EntriesDigest string `json:"entries_digest,omitempty"`
+	// RecoveredEntries is the entries map actually reloaded from disk by the
+	// recover callback (bridge-local; never serialized to the UI). Session
+	// re-hashes it to confirm it matches the frozen expected digest.
+	RecoveredEntries map[string]string `json:"-"`
 }
 
 // PersistFunc commits the session storage snapshot. It must return a
@@ -479,8 +483,11 @@ type Session struct {
 	historyCorrupt  bool
 	persist         PersistFunc
 	recoverFn       RecoverFunc
+	acceptFn        RecoverFunc
+	restoreFn       RecoverFunc
 	persistFrozen   bool
 	persistInfo     PersistOutcome
+	persistExpected string
 	daily           *dailyRun
 
 	notice      string
@@ -1683,10 +1690,34 @@ func (s *Session) SetPersist(save PersistFunc, recoverFn RecoverFunc) {
 	s.recoverFn = recoverFn
 }
 
+// SetStoreRecovery installs the explicit user-choice recovery callbacks
+// (accept a validated current main / restore a verified backup). They are only
+// invoked by the accept_store / restore_backup_store actions while frozen.
+func (s *Session) SetStoreRecovery(acceptFn, restoreFn RecoverFunc) {
+	s.acceptFn = acceptFn
+	s.restoreFn = restoreFn
+}
+
+// StartPersistFrozen marks a freshly created session as write-frozen because a
+// durable pending-publish marker survived a previous process. expectedDigest
+// may be empty for a corrupt marker; in that case only an explicit
+// accept/restore choice can lift the freeze.
+func (s *Session) StartPersistFrozen(expectedDigest, message string) {
+	s.persistFrozen = true
+	s.persistExpected = expectedDigest
+	if message == "" {
+		message = "检测到上次保存未确认完成，写入已冻结；请选择接受经校验的当前主档或恢复已验证备份"
+	}
+	s.persistInfo = PersistOutcome{
+		Status: "frozen", NeedsRecovery: true, Frozen: true,
+		EntriesDigest: expectedDigest, Error: message,
+	}
+}
+
 func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
 	if res.Status == "" {
 		switch {
-		case res.OK:
+		case res.OK && res.Confirmed && !res.Frozen && !res.NeedsRecovery && res.Error == "":
 			res.Status = "saved"
 		case res.Published:
 			res.Status = "unconfirmed"
@@ -1696,21 +1727,152 @@ func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
 			res.Status = "failed"
 		}
 	}
-	if res.Status == "unconfirmed" {
+	switch res.Status {
+	case "saved":
+		// Never let status=saved whitewash conflicting failure/freeze fields.
+		if !res.OK || !res.Confirmed || res.Frozen || res.NeedsRecovery || res.Error != "" {
+			if res.Published || res.MainChanged {
+				res.Status = "unconfirmed"
+				res.OK = false
+				res.Published = true
+				res.MainChanged = true
+				res.Confirmed = false
+				res.NeedsRecovery = true
+				res.Frozen = true
+				if res.Error == "" {
+					res.Error = "保存结果状态矛盾：saved 与确认/冻结字段不一致，按发布后未确认冻结处理"
+				}
+			} else {
+				res.Status = "failed"
+				res.OK = false
+				res.Published = false
+				res.MainChanged = false
+				res.Confirmed = false
+				res.Frozen = false
+				res.NeedsRecovery = false
+				if res.Error == "" {
+					res.Error = "保存结果状态矛盾：saved 但 OK/Confirmed 不成立，按失败回滚处理"
+				}
+			}
+		}
+	case "unconfirmed":
 		res.OK = false
 		res.Published = true
 		res.MainChanged = true
 		res.Confirmed = false
 		res.NeedsRecovery = true
 		res.Frozen = true
-	}
-	if res.Status == "saved" {
-		res.OK = true
-		res.Confirmed = true
-		res.NeedsRecovery = false
-		res.Frozen = false
+		if res.Error == "" {
+			res.Error = "主存档已发布但回读未确认"
+		}
+	case "failed", "read_only":
+		res.OK = false
+		res.Confirmed = false
+		if res.Published || res.MainChanged {
+			res.Status = "unconfirmed"
+			res.Published = true
+			res.MainChanged = true
+			res.NeedsRecovery = true
+			res.Frozen = true
+			if res.Error == "" {
+				res.Error = "保存结果状态矛盾：失败状态却标记已发布，按未确认冻结处理"
+			}
+		} else {
+			res.Published = false
+			res.MainChanged = false
+			// A contradictory failure that also asks for freeze/recovery must
+			// stay frozen: never clear existing Frozen/NeedsRecovery flags.
+			if res.Frozen || res.NeedsRecovery {
+				res.NeedsRecovery = true
+				res.Frozen = true
+				if res.Error == "" {
+					res.Error = "保存结果状态矛盾：失败状态却带冻结/恢复标记，保守保持写入冻结"
+				}
+			}
+		}
+	case "frozen":
+		res.OK = false
+		res.Published = false
+		res.MainChanged = false
+		res.Confirmed = false
+		res.NeedsRecovery = true
+		res.Frozen = true
+		if res.Error == "" {
+			res.Error = "存档写入处于冻结状态，需要重新核对或恢复"
+		}
+	case "recovered":
+		if !res.OK || !res.Recovered || res.NeedsRecovery || res.Frozen || res.Error != "" {
+			res.Status = "unconfirmed"
+			res.OK = false
+			res.Confirmed = false
+			res.Recovered = false
+			res.NeedsRecovery = true
+			res.Frozen = true
+			res.Published = false
+			res.MainChanged = false
+			if res.Error == "" {
+				res.Error = "恢复核对结果状态矛盾，继续保持写入冻结"
+			}
+		}
+	case "no_recovery":
+		// A clean "nothing to recover" answer is only valid when it carries no
+		// recovery/freeze/error flags at all; anything else is contradictory and
+		// must stay conservatively frozen.
+		if !res.OK || res.Recovered || res.NeedsRecovery || res.Frozen || res.Error != "" || res.Confirmed {
+			res.Status = "frozen"
+			res.OK = false
+			res.Confirmed = false
+			res.Recovered = false
+			res.NeedsRecovery = true
+			res.Frozen = true
+			res.Published = false
+			res.MainChanged = false
+			if res.Error == "" {
+				res.Error = "恢复结果状态矛盾：no_recovery 带冻结/恢复/确认标记，保守保持写入冻结"
+			}
+		}
+	default:
+		res.OK = false
+		res.Confirmed = false
+		res.Recovered = false
+		if res.Published || res.MainChanged {
+			res.Status = "unconfirmed"
+			res.NeedsRecovery = true
+			res.Frozen = true
+			if res.Error == "" {
+				res.Error = fmt.Sprintf("未知持久化状态 %q 且标记已发布，按未确认冻结处理", res.Status)
+			}
+		} else if res.Frozen || res.NeedsRecovery {
+			res.Status = "frozen"
+			res.NeedsRecovery = true
+			res.Frozen = true
+			if res.Error == "" {
+				res.Error = fmt.Sprintf("未知持久化状态 %q 且带冻结标记，保守保持写入冻结", res.Status)
+			}
+		} else {
+			res.Status = "failed"
+			res.Published = false
+			res.MainChanged = false
+			if res.Error == "" {
+				res.Error = "未知持久化状态，按失败处理"
+			}
+		}
 	}
 	return res
+}
+
+// storageEntriesDigest is the canonical digest of a storage entries map
+// (encoding/json sorts map keys). Empty or marshal-failed digests never match.
+func storageEntriesDigest(entries map[string]string) string {
+	if entries == nil {
+		return ""
+	}
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // Act applies one action as an atomic transaction.
@@ -1720,6 +1882,12 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			return Outcome{State: s.view()}, err
 		}
 		return s.reloadStore()
+	}
+	if a.Type == "accept_store" || a.Type == "restore_backup_store" {
+		if err := a.only(); err != nil {
+			return Outcome{State: s.view()}, err
+		}
+		return s.recoverByChoice(a.Type)
 	}
 	snap := s.clone()
 	out, err := s.actInner(a)
@@ -1734,7 +1902,7 @@ func (s *Session) Act(a Action) (Outcome, error) {
 				Status:        "frozen",
 				NeedsRecovery: true,
 				Frozen:        true,
-				EntriesDigest: s.persistInfo.EntriesDigest,
+				EntriesDigest: s.expectedPersistDigest(),
 				Error:         "存档处于写入冻结：上次发布尚未确认，请先重新加载并核对主存档摘要",
 			})
 			return Outcome{State: s.view(), Persist: res, PersistFrozen: true},
@@ -1748,6 +1916,7 @@ func (s *Session) Act(a Action) (Outcome, error) {
 			// stale memory and never auto-retry the save.
 			s.persistFrozen = true
 			s.persistInfo = res
+			s.persistExpected = res.EntriesDigest
 			out.Persist = res
 			out.PersistFrozen = true
 			out.State = s.view()
@@ -1755,6 +1924,7 @@ func (s *Session) Act(a Action) (Outcome, error) {
 		case "saved":
 			s.persistFrozen = false
 			s.persistInfo = res
+			s.persistExpected = ""
 			out.Persist = res
 			out.PersistFrozen = false
 			out.State = s.view()
@@ -1783,6 +1953,16 @@ func (s *Session) Act(a Action) (Outcome, error) {
 	return out, nil
 }
 
+func (s *Session) expectedPersistDigest() string {
+	if s.persistExpected != "" {
+		return s.persistExpected
+	}
+	if s.persistFrozen {
+		return s.persistInfo.EntriesDigest
+	}
+	return ""
+}
+
 // activeFlightID returns the flight whose authoritative samples may be shown
 // on the current screen (flight or result), or "" otherwise.
 func (s *Session) activeFlightID() string {
@@ -1790,6 +1970,66 @@ func (s *Session) activeFlightID() string {
 		return s.lastFlight.ID
 	}
 	return ""
+}
+
+// recoverByChoice applies an explicit user decision after an unconfirmed
+// publish: accept the validated current main or restore the verified backup.
+// On success the session replaces its in-memory storage with the verified
+// entries returned by the store and reloads history/draft from them.
+func (s *Session) recoverByChoice(kind string) (Outcome, error) {
+	s.clearNotice()
+	if !s.persistFrozen {
+		s.setNotice("当前存档无需恢复", "info")
+		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID()}, nil
+	}
+	fn := s.acceptFn
+	label := "接受当前主档"
+	if kind == "restore_backup_store" {
+		fn = s.restoreFn
+		label = "恢复已验证备份"
+	}
+	if fn == nil {
+		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID()}, fmt.Errorf("当前存储不支持%s", label)
+	}
+	res := normalizePersistOutcome(fn())
+	if res.Status == "recovered" && res.OK && res.Recovered && !res.NeedsRecovery && !res.Frozen && res.Error == "" && res.RecoveredEntries != nil {
+		s.store = game.NewMemStorageFrom(res.RecoveredEntries)
+		s.history = nil
+		s.legacyRaw = nil
+		s.legacyViews = nil
+		s.quarantined = nil
+		s.quarantineViews = nil
+		s.archived = nil
+		s.historyCorrupt = false
+		s.loadHistory()
+		s.loadDraftQuiet()
+		s.lastFlight = nil
+		s.cancelToken()
+		s.leaveDaily()
+		s.screen = ScreenHome
+		s.persistFrozen = false
+		s.persistExpected = ""
+		s.persistInfo = res
+		notice := res.Notice
+		if notice == "" {
+			notice = "已" + label + "并重新加载，写入冻结已解除"
+		}
+		s.setNotice(notice, "good")
+		return Outcome{State: s.view(), ActiveFlightID: "", Persist: res, PersistFrozen: false}, nil
+	}
+	if res.Error == "" {
+		res.Error = label + "失败，继续保持写入冻结"
+	}
+	res.Status = "unconfirmed"
+	res.OK = false
+	res.Confirmed = false
+	res.Recovered = false
+	res.NeedsRecovery = true
+	res.Frozen = true
+	res.Published = false
+	res.MainChanged = false
+	s.persistInfo = res
+	return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID(), Persist: res, PersistFrozen: true}, fmt.Errorf("%s", res.Error)
 }
 
 // reloadStore re-reads the main save and compares its digest with the
@@ -1803,14 +2043,34 @@ func (s *Session) reloadStore() (Outcome, error) {
 	if s.recoverFn == nil {
 		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID()}, fmt.Errorf("当前存储不支持重新加载核对")
 	}
+	expected := s.expectedPersistDigest()
 	res := normalizePersistOutcome(s.recoverFn())
-	if res.Recovered && res.OK && !res.NeedsRecovery {
+	verified := false
+	mismatchReason := ""
+	switch {
+	case expected == "":
+		mismatchReason = "冻结时未记录期望摘要，无法安全解除写入冻结"
+	case res.Status != "recovered" || !res.OK || !res.Recovered || res.NeedsRecovery || res.Frozen || res.Error != "":
+		mismatchReason = res.Error
+	case res.EntriesDigest == "" || res.EntriesDigest != expected:
+		mismatchReason = fmt.Sprintf("恢复结果摘要与冻结时不一致（期望 %s，实际 %s），继续保持写入冻结", expected, res.EntriesDigest)
+	case res.RecoveredEntries == nil:
+		mismatchReason = "恢复结果未返回校验内容，无法安全解除写入冻结"
+	case storageEntriesDigest(res.RecoveredEntries) != expected:
+		mismatchReason = "恢复结果内容摘要与冻结时不一致，继续保持写入冻结"
+	case storageEntriesDigest(s.StorageSnapshot()) != expected:
+		mismatchReason = "会话内存快照与冻结时摘要不一致，继续保持写入冻结"
+	default:
+		verified = true
+	}
+	if verified {
 		res.Status = "recovered"
 		res.Frozen = false
 		res.NeedsRecovery = false
 		res.Error = ""
 		s.persistFrozen = false
 		s.persistInfo = res
+		s.persistExpected = ""
 		notice := res.Notice
 		if notice == "" {
 			notice = "已重新加载主存档并核对摘要一致，写入已恢复"
@@ -1818,15 +2078,22 @@ func (s *Session) reloadStore() (Outcome, error) {
 		s.setNotice(notice, "good")
 		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID(), Persist: res, PersistFrozen: false}, nil
 	}
-	// Recovery failed: keep the write freeze and report the structured state.
-	if res.Error == "" {
-		res.Error = "重新加载核对失败，继续保持写入冻结"
+	// Recovery failed or digest mismatched: keep the write freeze and report
+	// the structured state; never trust a bare boolean.
+	if mismatchReason == "" {
+		mismatchReason = "重新加载核对失败，继续保持写入冻结"
 	}
 	res.Status = "unconfirmed"
 	res.OK = false
 	res.Confirmed = false
+	res.Recovered = false
 	res.NeedsRecovery = true
 	res.Frozen = true
+	res.Published = false
+	res.MainChanged = false
+	res.Error = mismatchReason
+	// Keep the frozen expected digest across failed reload attempts in its own
+	// field, while leaving res.EntriesDigest as the actual observed digest.
 	s.persistInfo = res
 	return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID(), Persist: res, PersistFrozen: true}, fmt.Errorf("%s", res.Error)
 }
@@ -2676,9 +2943,13 @@ func (s *Session) clone() *Session {
 func (s *Session) restore(snap *Session) {
 	persist := s.persist
 	recoverFn := s.recoverFn
+	acceptFn := s.acceptFn
+	restoreFn := s.restoreFn
 	*s = *snap
 	s.persist = persist
 	s.recoverFn = recoverFn
+	s.acceptFn = acceptFn
+	s.restoreFn = restoreFn
 }
 
 // View returns the current presentation snapshot (used by adapters and tests).

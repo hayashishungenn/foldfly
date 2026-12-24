@@ -22,19 +22,21 @@ Desktop 会话控制器在 `internal/desktop`（屏幕状态机、光标子操�
 - `tests/lock_holder.gd` — 存储测试的持锁辅助场景
 - `extensions/` — GDExtension 桥（`*.dll` / `*.dylib` 与生成的 `foldfly.gdextension` 为构建产物，不进仓库）
 
-## macOS arm64（2026-12-24 阶段 1–3）
+## macOS arm64（2026-12-24 阶段 1–5）
 
 ```bash
-make godot-bridge-macos          # 生成 libfoldfly-darwin-arm64.dylib + foldfly.gdextension
+make godot-bridge-macos          # 正式 clean 桥（无测试钩子 + godot-go pinner 本地补丁，二进制门禁断言）
+make godot-go-patched            # 在临时目录生成带补丁的 godot-go v0.3.75 副本与 build/go.work
+make godot-bridge-test-macos     # 测试桥（-tags foldfly_testhooks，仅测试目标使用）
 make godot-import-macos          # 安全导入入口（已有缓存备份/失败回滚；全新首次 134 如实报告）
 make godot-fresh-import-repro-macos  # 隔离 temp 目录复现 F4：首次 134、二次 0
 make godot-probe-macos           # 桥合约（345 断言 / 100 轮 / 性能 / Go 堆）
 make godot-probe-main-macos      # 主场景启动探针（FOLDFLY_BRIDGE_PROBE=1）
-make godot-storage-test-macos    # 真实多进程存储/锁/回滚/持久化真相/每日挑战测试（318 断言）
-make godot-playthrough-macos     # 无头场景全流程（920 断言，FOLDFLY_REDUCE_MOTION=1）
+make godot-storage-test-macos    # 真实多进程存储/锁/回滚/持久化真相/每日挑战/持久 marker 恢复测试（377 断言）
+make godot-playthrough-macos     # 无头场景全流程（963 断言，FOLDFLY_REDUCE_MOTION=1）
 make godot-test-macos            # 以上探针 + 场景测试
 make godot-export-macos          # build/desktop-macos/FoldFly.app（ad-hoc 签名）
-make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.2.0.dmg（含 Applications 链接）
+make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.3.0.dmg（含 Applications 链接）
 ```
 
 ## 桥契约（schema 4）与缓存身份
@@ -57,17 +59,23 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.2.
   结构化的 `persistence` 结果（status/ok/published/main_changed/confirmed/needs_recovery/frozen/
   entries_digest）跨 Store → Session → 桥 JSON → UI：发布前失败整笔回滚；发布后确认成功
   （`dir_sync` 失败带 `warning`）采用状态并提示；发布后回读未确认（`unconfirmed`）采用状态、
-  冻结写入并保留主档/备份，禁止自动重试覆盖；`reload_store` 动作重新读取主档比对摘要一致后
-  才解除冻结（`recovered`）。UI 显示“写入冻结”徽章与“重新加载并核对存档”按钮。
+  冻结写入并保留主档/备份，禁止自动重试覆盖；`reload_store` 动作重新读取主档，必须同时核对
+  期望摘要、恢复内容重算摘要与会话快照摘要一致才解除冻结（`recovered`）。发布前先原子写入持久
+  待确认标记 `foldfly_save.pending.json`（含 entriesDigest/rawSHA256/前代哈希），确认成功后清除；
+  进程崩溃/重启后 `Load` 仍保守冻结，UI 显示“写入冻结”徽章与三个明确入口：`核对摘要并解除冻结`
+  （仅核对摘要，不重载任意磁盘内容）、`接受当前主档`（二次点击确认，校验主档可解析后接受并归档标记）、
+  `恢复已验证备份`（二次点击确认，归档当前冲突主档与标记后把备份原子恢复到主档并重新加载会话）。
+  恢复失败/矛盾状态一律保持冻结，不自动重试覆盖。
 - 每日挑战（`open_daily` / `start_daily`，状态 `dailyOffer` / `dailyRun` / 历史 `daily*` 字段）：
   仅调用 Go `internal/game/daily` + `challenge` + `winds`；开始挑战冻结 UTC 日期、规则版本、事件、
   seed、风场、目标线与单位，跨 UTC 午夜仍计入开始日期；`set_throw`/`throw` 强制冻结风场不可修改。
   有效着陆才写入带每日标记的历史记录与 `foldfly-daily-best-YYYY-MM-DD` 最佳（同一次 `Store.Save`
   原子提交）；取消、未着陆、历史回放与重复 settle 不写纪录；损坏的每日最佳原值在成功替换前只读
   展示，替换时另存到 `.corrupt[.N]` 旁键；旧日期键不迁移。
-- 测试专用钩子（仅在进程环境 `FOLDFLY_ALLOW_FAULT_INJECTION=1` 时生效，运行时通过 libc
-  `getenv` 检查，生产启动不设置）：`store_set_fault(stage)` 注入提交阶段故障；`session_set_clock(rfc3339)`
-  注入确定性 UTC 时钟。
+- 测试专用钩子（`store_set_fault(stage)`、`session_set_clock(rfc3339)`）仅在 `-tags foldfly_testhooks`
+  的测试桥构建中存在（`hooks_enabled.go`，仍要求 `FOLDFLY_ALLOW_FAULT_INJECTION=1`）；正式/默认构建
+  （`hooks_disabled.go`）同名方法恒拒绝，二进制门禁断言 clean 桥不含 `injected-%s` 且含
+  `FOLDFLY_CLEAN_BRIDGE` 标记，导出/DMG 目标强制依赖 clean 桥重建。
 
 ## 存档（`internal/platform/desktopstore`）
 
@@ -77,10 +85,18 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.2.
   unlink；持有句柄覆盖 Store 生命周期，进程退出或被 `SIGKILL` 时由 OS 自动释放；同进程不同句柄互斥；
   锁被占用时本实例只读并如实提示，不做 PID 猜测。旧的 `foldfly_save.lock/` 目录锁与 symlink/非普通文件路径一律保守拒绝，
   不删除、不改名、不跟随。
-- 原子提交：同目录独占临时文件 → 写入 → `fsync` 文件 → 回读字节/解析/entries 深比较 → 旧有效主档经临时文件轮换 `.bak`
-  → 原子替换主档 → 目录 `fsync` → 最终回读校验。发布前任何失败主档/备份保持原样（含备份轮换/归档的回滚）；
-  发布后目录同步失败返回 `OK=true,Published=true` 并带警告；发布后回读失败返回 `OK=false,Published=true,MainChanged=true`。
+- 原子提交：同目录独占临时文件 → 写入 → `fsync` 文件 → 回读字节/解析/entries 深比较 → **发布前原子写持久待确认标记**
+  `foldfly_save.pending.json` → 旧有效主档经临时文件轮换 `.bak` → 原子替换主档 → 目录 `fsync` → 最终回读
+  （`safeRead` 无符号链接跟随 + `O_NOFOLLOW|O_NONBLOCK` + fstat/SameFile 身份核对 + 大小上限；必须与写入原始字节
+  `bytes.Equal` 相等）→ 清除标记。发布前任何失败主档/备份保持原样并清理标记（含备份轮换/归档的回滚）；
+  发布后目录同步失败返回 `OK=true,Published=true` 并带警告；发布后回读/字节/标记清理失败返回
+  `OK=false,Published=true,MainChanged=true,Status=unconfirmed,Frozen=true`，标记保留，重启后仍冻结。
   主档损坏/为空时从备份恢复并告警，下次成功保存把损坏主档归档为 `foldfly_save.corrupt-*`（归档失败中止保存、保留主档）。
+- 持久待确认标记：`Open` 读取标记（损坏/符号链接/超大 fail-closed 冻结）；`Recover` 要求 entries 摘要与原始
+  `rawSHA256` 均匹配才清除标记解锁；`AcceptCurrent` 接受可解析的当前主档并把标记归档为
+  `foldfly_save.pending-resolved-*`；`RestoreBackup` 先把当前主档原字节归档为 `foldfly_save.conflict-*`，再把
+  已验证备份原子恢复到主档并归档标记为 `foldfly_save.pending-restored-*`。`Store` 内 `Save/Recover/Load/Close/
+  SetHook/AcceptCurrent/RestoreBackup` 由互斥锁串行化；故障钩子在持锁状态下调用，禁止回调 Store 方法。
 - 当前版本键：草稿 `foldfly-workshop-draft-v1`，飞行历史 `foldfly-flight-history-v1-f6-a7`（最多 20 条，仅当前世代）。
   历史记录 schema v2 冻结机型/纸张/调整量/trim/模型/样本与摘要，可离线重放核对；旧 v1 与损坏条目只读展示/隔离保留，
   不重写、不混入当前排名。浏览器 localStorage 与原生 `user://` 相互独立，未做自动迁移。
@@ -96,6 +112,13 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.2.
 - 未接入：生涯、机库、自定义、分享入口（仅 Go 包实现，UI 未放假按钮）。
 - 无头测试环境使用 dummy 渲染器：布局/信号/姿态/数据全部真实执行，但**真实 GPU 画面、帧率与截图未验证**（需前台窗口，按约束未测）。
 - 正式安装到 `/Applications`、Developer ID 与公证未做（ad-hoc 签名）；Windows 锁运行时未在实机验证（仅 GOOS=windows 交叉编译）。
+- cgo/Pinner 崩溃根因与本地补丁（阶段 5）：godot-go v0.3.75 用 `cgo.NewHandle(inst)`（小整数，如 0x33）
+  作为 `GDExtensionClassInstancePtr`；`pkg/core/method_bind_callback.go` 对它调用 `runtime.Pinner.Pin(instPtr)`
+  时把该小整数装箱进指针栈槽，Go 1.27.5 栈复制/收缩（`adjustpointers`）对 `0 < p < minLegalPointer` 抛
+  `fatal error: invalid pointer found on stack`。本地补丁移除该无效 pin（`third_party/godot-go-patch/method_bind_callback.go.txt`，
+  由 `scripts/prepare-godot-go-patched.sh` 在临时目录复制模块并写入 `build/go.work`，桥构建以 `GOWORK` 使用），
+  二进制门禁断言 `FOLDFLY_GODOTGO_PINNER_PATCH` 存在；预补丁压力在 30 轮阶段第 14 轮复现 exit 134 并保留完整栈，
+  补丁后压力结果见阶段 5 执行记录。
 - 已知 F4：全新 `.godot` 的首次无头 `--import` 在编辑器退出时信号 11（exit 134），最小复现指向
   godot-go v0.3.75 `ClassDBRegisterClass` 与 Godot 4.8 headless 编辑器退出交互；导入产物有效，第二次导入退出 0，
   运行与导出应用稳定。详见 `docs/2026-12-24-FoldFly-macOS阶段2执行记录.md`。
@@ -103,4 +126,5 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.2.
   阶段 4（事务真相修复 + 每日挑战）见 `docs/2026-12-24-FoldFly-macOS阶段4执行记录.md`。
 - 阶段 4 观察到 1 次无头 playthrough 中 Go 运行时 `fatal error: invalid pointer found on stack`
   （`runtime.(*Pinner).Pin`，exit 134，cgo 跨边界偶发）；该次输出随后被复跑日志覆盖未单独留存，
-  相同二进制之后连续完整通过；原因未定位，列为已知风险。
+  相同二进制之后连续完整通过；原因未定位，列为已知风险。阶段 5 在最终构建上重跑有界压力并保留每轮独立日志，
+  详见 `docs/2026-12-24-FoldFly-macOS阶段5执行记录.md`。

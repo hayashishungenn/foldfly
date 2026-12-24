@@ -102,6 +102,8 @@ func _initialize() -> void:
 	_test_session_flight_error_recovery(_base.path_join("recover"))
 	_test_persistence_truth_and_recovery(_base.path_join("truth"))
 	_test_daily_challenge_bridge(_base.path_join("daily"))
+	_test_post_publish_corruption_bridge(_base.path_join("postpub"))
+	_test_pending_marker_external_accept_bridge(_base.path_join("external"))
 	bridge.free()
 	if _fails.is_empty():
 		print("RESULT ok checks=%d failures=0 storage_tests" % _checks)
@@ -859,3 +861,150 @@ func _test_daily_challenge_bridge(dir: String) -> void:
 
 func bak_path_for(main_path: String) -> String:
 	return main_path + ".bak"
+
+# Stage 5 P0: real post_publish corruption at bridge/Store level (not just a
+# verify_final error). The Store must detect the actual corrupt bytes, adopt
+# the applied state, freeze writes, preserve main evidence + previous backup,
+# never auto-retry, and refuse reload until exact bytes are restored.
+func _test_post_publish_corruption_bridge(dir: String) -> void:
+	DirAccess.make_dir_recursive_absolute(dir)
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "1")
+	var main_path := dir.path_join(SAVE_NAME)
+	var bak_path := dir.path_join(BACKUP_NAME)
+	var o := _json(str(bridge.store_open(dir)))
+	_check(o.get("locked", false), "post_publish store open locked")
+	var s := _json(str(bridge.session_new("{}")))
+	_check(s.get("ok", false), "post_publish session created")
+	# Two normal saves so both main and a valid one-generation backup exist.
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "post_publish open_plane")
+	_check(_sact({"type": "begin_fold"}).get("ok", false), "post_publish begin_fold")
+	var step1 := _sact({"type": "fold_next"})
+	_check(step1.get("ok", false) and bool(step1.get("saved", false)), "post_publish setup save")
+	var pre_main_sha := _sha_of(main_path)
+	var pre_bak_sha := _sha_of(bak_path)
+	_check(FileAccess.file_exists(main_path) and FileAccess.file_exists(bak_path), "post_publish setup files exist")
+	_check(_json(str(bridge.store_set_fault("post_publish_corrupt"))).get("ok", false), "post_publish arm corrupt hook")
+	var out := _sact({"type": "fold_next"})
+	var p: Dictionary = out.get("persistence", {})
+	var corrupt_raw := _read(main_path)
+	_check(out.get("ok", false) and out.get("saved", true) == false and bool(out.get("persistFrozen", false)) and bool(out.get("needsRecovery", false)), "post_publish corrupt publish adopts state and freezes")
+	_check(int(out.get("state", {}).get("step", -1)) == 2 and bool(out.get("state", {}).get("hasNext", false)), "post_publish corrupt state adopted step 2")
+	_check(p.get("status", "") == "unconfirmed" and p.get("published", false) and p.get("main_changed", false) and not p.get("confirmed", true) and p.get("needs_recovery", false) and p.get("frozen", false), "post_publish structured unconfirmed: " + str(p))
+	_check(str(p.get("error", "")).contains("回读") and (str(p.get("error", "")).contains("解析") or str(p.get("error", "")).contains("字节")), "post_publish error reflects real corrupted read-back: " + str(p.get("error", "")))
+	_check(corrupt_raw == "{corrupted-by-post_publish-hook", "post_publish main really corrupted on disk: " + corrupt_raw)
+	_check(str(p.get("main_sha256", "")) == _sha_of(main_path) and str(p.get("backup_sha256", "")) == pre_main_sha, "post_publish hashes match real disk")
+	_check(_sha_of(bak_path) == pre_main_sha and pre_bak_sha != pre_main_sha, "post_publish backup rotated to previous valid main")
+	_check(str(p.get("entries_digest", "")) != "", "post_publish expected entries digest present")
+	# Second dirty write is refused without touching main/backup or retrying.
+	_check(_json(str(bridge.store_set_fault(""))).get("ok", false), "post_publish clear hook")
+	var frozen := _sact({"type": "fold_next"})
+	_check(frozen.get("ok", true) == false and str(frozen.get("error", "")).contains("冻结") and bool(frozen.get("persistFrozen", false)), "post_publish frozen dirty action rejected: " + str(frozen.get("error", "")))
+	_check(str(frozen.get("persistence", {}).get("status", "")) == "frozen", "post_publish frozen rejection structured")
+	_check(_read(main_path) == corrupt_raw and _sha_of(bak_path) == pre_main_sha, "post_publish frozen rejection left evidence+backup untouched")
+	var direct := _json(str(bridge.store_save('{"x":"1"}')))
+	_check(direct.get("status", "") == "frozen" and direct.get("frozen", false), "post_publish direct store_save frozen")
+	# Reload against corrupt main fails and preserves evidence.
+	var bad := _sact({"type": "reload_store"})
+	_check(bad.get("ok", true) == false and bool(bad.get("persistFrozen", false)) and str(bad.get("persistence", {}).get("status", "")) == "unconfirmed", "post_publish reload with corrupt main keeps freeze")
+	_check(_read(main_path) == corrupt_raw and _sha_of(bak_path) == pre_main_sha, "post_publish failed reload preserved corrupt main + backup")
+	# Restart: the durable pending marker survives Close/reopen, so the next
+	# process stays conservatively frozen (no silent overwrite of evidence).
+	bridge.store_close()
+	_check(FileAccess.file_exists(dir.path_join("foldfly_save.pending.json")), "post_publish durable pending marker exists on disk")
+	var o2 := _json(str(bridge.store_open(dir)))
+	var entries2: Dictionary = o2.get("entries", {})
+	_check(o2.get("ok", false) and bool(o2.get("corrupt_main", false)) and bool(o2.get("recovered", false)), "post_publish restart falls back to backup with corrupt_main flag: " + str(o2.get("notice", "")))
+	_check(bool(o2.get("frozen", false)) and bool(o2.get("needs_recovery", false)) and str(o2.get("pending_state", "")) == "needs_decision" and str(o2.get("pending_digest", "")) != "", "post_publish restart Load reports frozen pending needs_decision: " + str(o2))
+	_check(str(entries2.get("foldfly-workshop-draft-v1", "")) != "" and _read(main_path) == corrupt_raw and _sha_of(bak_path) == pre_main_sha, "post_publish restart preserved corrupt main raw bytes + backup")
+	var s2 := _json(str(bridge.session_new(JSON.stringify(entries2))))
+	_check(s2.get("ok", false) and bool(s2.get("persistFrozen", false)) and bool(s2.get("needsRecovery", false)) and str(s2.get("persistence", {}).get("status", "")) == "frozen" and str(s2.get("saveWarning", "")).contains("冻结"), "restarted session starts write-frozen from durable marker: " + str(s2.get("persistence", {})))
+	var frozen2 := _sact({"type": "begin_fold"})
+	_check(frozen2.get("ok", true) == false and str(frozen2.get("error", "")).contains("冻结") and bool(frozen2.get("persistFrozen", false)), "restarted frozen session refuses dirty action")
+	_check(_read(main_path) == corrupt_raw and _sha_of(bak_path) == pre_main_sha, "restarted frozen refusal left evidence+backup untouched")
+	var reload2 := _sact({"type": "reload_store"})
+	_check(reload2.get("ok", true) == false and bool(reload2.get("persistFrozen", false)) and str(reload2.get("persistence", {}).get("status", "")) == "unconfirmed", "restarted reload against corrupt main keeps freeze")
+	var acc2 := _sact({"type": "accept_store"})
+	_check(acc2.get("ok", true) == false and str(acc2.get("error", "")).contains("解析") and bool(acc2.get("persistFrozen", false)), "accept current refuses corrupt main and stays frozen: " + str(acc2.get("error", "")))
+	_check(_read(main_path) == corrupt_raw and FileAccess.file_exists(dir.path_join("foldfly_save.pending.json")), "refused accept kept corrupt main + marker")
+	var rest := _sact({"type": "restore_backup_store"})
+	var restp: Dictionary = rest.get("persistence", {})
+	_check(rest.get("ok", false) and not bool(rest.get("persistFrozen", false)) and restp.get("status", "") == "recovered" and restp.get("recovered", false), "restore backup unlocks frozen session: " + str(restp))
+	_check(str(rest.get("state", {}).get("screen", "")) == "home" and str(rest.get("state", {}).get("notice", "")).contains("恢复已验证备份"), "restore backup reloads session to home with notice")
+	_check(_sha_of(main_path) == pre_main_sha and _sha_of(bak_path) == pre_main_sha, "restore backup made main equal verified backup, backup unchanged")
+	_check(not FileAccess.file_exists(dir.path_join("foldfly_save.pending.json")), "restore backup cleared durable marker")
+	var conflict_found := false
+	var resolved_found := false
+	var d2 := DirAccess.open(dir)
+	d2.list_dir_begin()
+	var fn := d2.get_next()
+	while fn != "":
+		if fn.begins_with("foldfly_save.conflict-"):
+			if _read(dir.path_join(fn)) == corrupt_raw:
+				conflict_found = true
+		if fn.begins_with("foldfly_save.pending-restored-"):
+			resolved_found = true
+		fn = d2.get_next()
+	d2.list_dir_end()
+	_check(conflict_found and resolved_found, "restore backup archived corrupt main conflict + resolved marker evidence")
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "open plane after restore")
+	var after_restore := _sact({"type": "begin_fold"})
+	_check(after_restore.get("ok", false) and bool(after_restore.get("saved", false)) and not bool(after_restore.get("persistFrozen", false)), "save works again after explicit restore backup")
+	_check(_sha_of(main_path) != pre_main_sha and _sha_of(bak_path) == pre_main_sha, "post-restore save rotated restored main into backup")
+	bridge.store_close()
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+
+
+# Stage 5 supplement (bridge): external valid-but-different overwrite after a
+# pending publish survives restart frozen; explicit AcceptCurrent accepts the
+# validated external main, archives the marker, and keeps main/backup bytes.
+func _test_pending_marker_external_accept_bridge(dir: String) -> void:
+	DirAccess.make_dir_recursive_absolute(dir)
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "1")
+	var main_path := dir.path_join(SAVE_NAME)
+	var bak_path := dir.path_join(BACKUP_NAME)
+	var o := _json(str(bridge.store_open(dir)))
+	_check(o.get("locked", false), "external accept store open")
+	var s := _json(str(bridge.session_new("{}")))
+	_check(s.get("ok", false), "external accept session")
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "external accept open_plane")
+	_check(_sact({"type": "begin_fold"}).get("ok", false), "external accept begin_fold")
+	_check(_sact({"type": "fold_next"}).get("ok", false), "external accept setup save")
+	var pre_bak_sha := _sha_of(bak_path)
+	_check(_json(str(bridge.store_set_fault("post_publish_corrupt"))).get("ok", false), "external accept arm corrupt")
+	var un := _sact({"type": "fold_next"})
+	_check(un.get("ok", false) and bool(un.get("persistFrozen", false)), "external accept unconfirmed frozen")
+	var bak_after_corrupt := _sha_of(bak_path)
+	_check(_json(str(bridge.store_set_fault(""))).get("ok", false), "external accept clear hook")
+	bridge.store_close()
+	var external := '{"schema":1,"savedAt":"external-writer","entries":{"external":"payload"}}'
+	_write(main_path, external)
+	var ext_sha := _sha_text(external)
+	var o2 := _json(str(bridge.store_open(dir)))
+	_check(o2.get("ok", false) and bool(o2.get("frozen", false)) and bool(o2.get("needs_recovery", false)) and str(o2.get("pending_state", "")) == "needs_decision", "external overwrite restart stays frozen needs_decision: " + str(o2))
+	var entries2: Dictionary = o2.get("entries", {})
+	_check(str(entries2.get("external", "")) == "payload", "external overwrite loaded as current main for decision")
+	var s2 := _json(str(bridge.session_new(JSON.stringify(entries2))))
+	_check(s2.get("ok", false) and bool(s2.get("persistFrozen", false)), "external overwrite session starts frozen")
+	var bad := _sact({"type": "reload_store"})
+	_check(bad.get("ok", true) == false and bool(bad.get("persistFrozen", false)), "external overwrite reload_store refuses digest mismatch")
+	var acc := _sact({"type": "accept_store"})
+	var accp: Dictionary = acc.get("persistence", {})
+	_check(acc.get("ok", false) and not bool(acc.get("persistFrozen", false)) and accp.get("status", "") == "recovered" and accp.get("recovered", false), "accept_store accepts validated external main: " + str(accp))
+	_check(str(acc.get("state", {}).get("screen", "")) == "home" and str(acc.get("state", {}).get("notice", "")).contains("接受经校验的当前主档"), "accept_store reloads session with notice")
+	_check(_sha_of(main_path) == ext_sha and _sha_of(bak_path) == bak_after_corrupt, "accept_store kept external main and backup bytes unchanged")
+	_check(not FileAccess.file_exists(dir.path_join("foldfly_save.pending.json")), "accept_store cleared durable marker")
+	var resolved_found := false
+	var d := DirAccess.open(dir)
+	d.list_dir_begin()
+	var fn := d.get_next()
+	while fn != "":
+		if fn.begins_with("foldfly_save.pending-resolved-"):
+			resolved_found = true
+		fn = d.get_next()
+	d.list_dir_end()
+	_check(resolved_found, "accept_store archived resolved marker evidence")
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "open plane after accept")
+	var after := _sact({"type": "begin_fold"})
+	_check(after.get("ok", false) and bool(after.get("saved", false)) and not bool(after.get("persistFrozen", false)), "save works after accept_store")
+	bridge.store_close()
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")

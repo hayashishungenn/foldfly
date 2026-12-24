@@ -1,6 +1,7 @@
 package desktopstore
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -782,10 +784,13 @@ func TestReadBackMismatchAndDigestRecovery(t *testing.T) {
 	mainPath := filepath.Join(dir, SaveName)
 	bakPath := filepath.Join(dir, BackupName)
 	// A lock-ignoring external writer replaces main with a *valid but different*
-	// document between publish and read-back.
+	// document between publish and read-back. Keep the exact published bytes so
+	// the recovery path can be tested after the conflict.
 	other := `{"schema":1,"savedAt":"external","entries":{"v":"other"}}`
+	var publishedBytes []byte
 	s.Hook = func(stage string) error {
 		if stage == "post_publish" {
+			publishedBytes = []byte(mustRead(t, mainPath))
 			return os.WriteFile(mainPath, []byte(other), 0o600)
 		}
 		return nil
@@ -795,8 +800,8 @@ func TestReadBackMismatchAndDigestRecovery(t *testing.T) {
 	if r.OK || r.Status != SaveStatusUnconfirmed || !r.Published || r.Confirmed {
 		t.Fatalf("valid-but-different read-back must be unconfirmed: %+v", r)
 	}
-	if !strings.Contains(r.Error, "entries 与预期不一致") {
-		t.Fatalf("mismatch error wrong: %+v", r)
+	if !strings.Contains(r.Error, "回读字节与写入内容不一致") {
+		t.Fatalf("byte mismatch error wrong: %+v", r)
 	}
 	otherHash := mustHash(t, mainPath)
 	bakHash := mustHash(t, bakPath)
@@ -807,8 +812,8 @@ func TestReadBackMismatchAndDigestRecovery(t *testing.T) {
 	if rec.OK || rec.Recovered || rec.MatchesPending || !rec.NeedsRecovery || !rec.Frozen {
 		t.Fatalf("digest mismatch must keep freeze: %+v", rec)
 	}
-	if !strings.Contains(rec.Error, "不一致") || !strings.Contains(rec.Error, r.EntriesDigest) || !strings.Contains(rec.Error, rec.EntriesDigest) {
-		t.Fatalf("recovery error must name both digests: %+v (expected %s)", rec, r.EntriesDigest)
+	if !strings.Contains(rec.Error, "不一致") || !strings.Contains(rec.Error, rec.ExpectedEntriesDigest) || !strings.Contains(rec.Error, rec.EntriesDigest) || rec.MainSHA256 != otherHash || rec.ExpectedMainSHA256 != sha256Hex(publishedBytes) {
+		t.Fatalf("recovery error must name both digests and expose expected/actual bytes: %+v (expected entries %s)", rec, r.EntriesDigest)
 	}
 	if rec.MainSHA256 != otherHash || rec.BackupSHA256 != bakHash {
 		t.Fatalf("recovery hashes wrong: %+v", rec)
@@ -819,10 +824,16 @@ func TestReadBackMismatchAndDigestRecovery(t *testing.T) {
 	if mustRead(t, mainPath) != other || mustHash(t, bakPath) != bakHash {
 		t.Fatalf("evidence modified while frozen")
 	}
-	// Once the main actually holds the intended entries again (verified by
-	// reload + digest comparison), recovery lifts the freeze.
-	intended := `{"schema":1,"savedAt":"restored","entries":{"v":"2"}}`
-	writeFile(t, mainPath, intended)
+	// A valid document with the same entries but different metadata (savedAt)
+	// is semantically equal yet byte-different: recovery must still refuse it.
+	sameEntries := `{"schema":1,"savedAt":"restored","entries":{"v":"2"}}`
+	writeFile(t, mainPath, sameEntries)
+	if recMeta := s.Recover(); recMeta.OK || recMeta.Recovered || !recMeta.Frozen || !strings.Contains(recMeta.Error, "字节与待确认写入不一致") {
+		t.Fatalf("same-entries different-metadata main must not unlock: %+v", recMeta)
+	}
+	// Once the main holds the exact published bytes again, recovery lifts the
+	// freeze and clears the pending transaction.
+	writeFile(t, mainPath, string(publishedBytes))
 	rec2 := s.Recover()
 	if !rec2.OK || !rec2.Recovered || !rec2.MatchesPending || rec2.NeedsRecovery || rec2.Frozen {
 		t.Fatalf("recover with matching digest should unlock: %+v", rec2)
@@ -834,4 +845,283 @@ func TestReadBackMismatchAndDigestRecovery(t *testing.T) {
 	if !r3.OK || r3.Status != SaveStatusSaved || !r3.Confirmed {
 		t.Fatalf("save after digest recovery failed: %+v", r3)
 	}
+}
+
+func TestByteExactConfirmationRejectsSameEntriesMetadataTrailingAndUnsafePaths(t *testing.T) {
+	t.Run("same_entries_different_metadata", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		mainPath := filepath.Join(dir, SaveName)
+		var published []byte
+		s.SetHook(func(stage string) error {
+			if stage == "post_publish" {
+				published = []byte(mustRead(t, mainPath))
+				return os.WriteFile(mainPath, []byte(`{"schema":1,"savedAt":"2000-01-01T00:00:00Z","entries":{"v":"2"}}`), 0o600)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusUnconfirmed || r.Confirmed || !strings.Contains(r.Error, "回读字节与写入内容不一致") {
+			t.Fatalf("same entries with different metadata must be unconfirmed: %+v", r)
+		}
+		if rec := s.Recover(); rec.OK || rec.Recovered || !rec.Frozen || !strings.Contains(rec.Error, "字节与待确认写入不一致") {
+			t.Fatalf("recovery must reject same-entries metadata drift: %+v", rec)
+		}
+		// Exact published bytes restore confirmation.
+		writeFile(t, mainPath, string(published))
+		if rec := s.Recover(); !rec.OK || !rec.Recovered || rec.Frozen {
+			t.Fatalf("exact published bytes should confirm: %+v", rec)
+		}
+	})
+	t.Run("trailing_bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		mainPath := filepath.Join(dir, SaveName)
+		s.SetHook(func(stage string) error {
+			if stage == "post_publish" {
+				raw := mustRead(t, mainPath)
+				return os.WriteFile(mainPath, []byte(raw+"  \n\t"), 0o600)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusUnconfirmed || r.Confirmed {
+			t.Fatalf("trailing bytes must not be byte-confirmed: %+v", r)
+		}
+		if !strings.Contains(r.Error, "回读字节与写入内容不一致") {
+			t.Fatalf("trailing bytes error not byte-exact: %+v", r)
+		}
+		if rec := s.Recover(); rec.OK || !rec.Frozen || !strings.Contains(rec.Error, "字节与待确认写入不一致") {
+			t.Fatalf("trailing bytes recovery must stay frozen: %+v", rec)
+		}
+	})
+	t.Run("symlink_readback", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		mainPath := filepath.Join(dir, SaveName)
+		bakPath := filepath.Join(dir, BackupName)
+		victim := filepath.Join(dir, "victim.json")
+		writeFile(t, victim, `{"schema":1,"savedAt":"x","entries":{"v":"2"}}`)
+		victimHash := mustHash(t, victim)
+		s.SetHook(func(stage string) error {
+			if stage == "post_publish" {
+				if err := os.Remove(mainPath); err != nil {
+					return err
+				}
+				return os.Symlink(victim, mainPath)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusUnconfirmed || !r.Frozen || !strings.Contains(r.Error, "符号链接") {
+			t.Fatalf("symlink main readback must be rejected without following: %+v", r)
+		}
+		if mustHash(t, victim) != victimHash {
+			t.Fatal("symlink target was modified/read as the save")
+		}
+		if rec := s.Recover(); rec.OK || !rec.Frozen || !strings.Contains(rec.Error, "符号链接") {
+			t.Fatalf("recover must not follow symlink main: %+v", rec)
+		}
+		if got := mustHash(t, bakPath); r.BackupSHA256 != got {
+			t.Fatalf("backup hash not read safely: result=%s disk=%s", r.BackupSHA256, got)
+		}
+		if r2 := s.Save(map[string]string{"v": "3"}); r2.OK || r2.Status != SaveStatusFrozen {
+			t.Fatalf("save must stay frozen after symlink anomaly: %+v", r2)
+		}
+	})
+	t.Run("oversize_readback", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		mainPath := filepath.Join(dir, SaveName)
+		big := bytes.Repeat([]byte("A"), MaxLoadBytes+1024)
+		s.SetHook(func(stage string) error {
+			if stage == "post_publish" {
+				return os.WriteFile(mainPath, big, 0o600)
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusUnconfirmed || !strings.Contains(r.Error, "文件过大") {
+			t.Fatalf("oversize main readback must be bounded and rejected: %+v", r)
+		}
+		if rec := s.Recover(); rec.OK || !rec.Frozen || !strings.Contains(rec.Error, "文件过大") {
+			t.Fatalf("recover must reject oversize main without reading it: %+v", rec)
+		}
+	})
+}
+
+func TestSameStoreConcurrentSaveLoadRecover(t *testing.T) {
+	dir := t.TempDir()
+	s := newStore(t, dir)
+	if r := s.Save(map[string]string{"v": "init"}); !r.OK {
+		t.Fatalf("initial save: %+v", r)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan string, 32)
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				r := s.Save(map[string]string{"v": fmt.Sprintf("%d-%d", w, i)})
+				if !r.OK && r.Status != SaveStatusFrozen {
+					errs <- fmt.Sprintf("save: %+v", r)
+				}
+				_ = s.Load()
+				_ = s.Recover()
+				s.SetHook(nil)
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+	loaded := s.Load()
+	if !loaded.OK || loaded.Entries["v"] == "" {
+		t.Fatalf("final load invalid after concurrent access: %+v", loaded)
+	}
+	if left := tempLeftovers(t, dir); len(left) != 0 {
+		t.Fatalf("concurrent access left temp files: %v", left)
+	}
+}
+
+func TestPendingMarkerWriteFailuresAndCorruptMarker(t *testing.T) {
+	for _, stage := range []string{"marker_write", "marker_sync", "marker_verify", "marker_rename"} {
+		t.Run("prepublish_"+stage, func(t *testing.T) {
+			dir := t.TempDir()
+			s := newStore(t, dir)
+			if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+				t.Fatal(r)
+			}
+			mainHash := mustHash(t, filepath.Join(dir, SaveName))
+			bakHash := mustHash(t, filepath.Join(dir, BackupName))
+			s.SetHook(func(got string) error {
+				if got == stage {
+					return errors.New("injected-" + stage)
+				}
+				return nil
+			})
+			r := s.Save(map[string]string{"v": "2"})
+			s.SetHook(nil)
+			if r.OK || r.Status != SaveStatusFailed || r.Published || r.MainChanged || r.Frozen || r.NeedsRecovery {
+				t.Fatalf("%s failure must be clean pre-publish failure: %+v", stage, r)
+			}
+			if !strings.Contains(r.Error, "待确认保存标记") {
+				t.Fatalf("%s error not about marker: %+v", stage, r)
+			}
+			if mustHash(t, filepath.Join(dir, SaveName)) != mainHash || mustHash(t, filepath.Join(dir, BackupName)) != bakHash {
+				t.Fatalf("%s failure modified main/backup", stage)
+			}
+			if _, err := os.Stat(filepath.Join(dir, PendingName)); !os.IsNotExist(err) {
+				t.Fatalf("%s failure left durable marker: %v", stage, err)
+			}
+			if left := tempLeftovers(t, dir); len(left) != 0 {
+				t.Fatalf("%s failure left temp files: %v", stage, left)
+			}
+			// Store remains usable and unfrozen.
+			if r2 := s.Save(map[string]string{"v": "3"}); !r2.OK || !r2.Confirmed {
+				t.Fatalf("%s: save after marker failure failed: %+v", stage, r2)
+			}
+		})
+	}
+	t.Run("marker_clear_failure_keeps_frozen_until_recover", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.SetHook(func(got string) error {
+			if got == "marker_clear" {
+				return errors.New("injected-marker-clear")
+			}
+			return nil
+		})
+		r := s.Save(map[string]string{"v": "2"})
+		s.SetHook(nil)
+		if r.OK || r.Status != SaveStatusUnconfirmed || !r.Published || !r.Frozen || !r.NeedsRecovery || !strings.Contains(r.Error, "标记清理失败") {
+			t.Fatalf("marker_clear failure must stay unconfirmed/frozen: %+v", r)
+		}
+		if _, err := os.Stat(filepath.Join(dir, PendingName)); err != nil {
+			t.Fatalf("marker should remain after clear failure: %v", err)
+		}
+		if r2 := s.Save(map[string]string{"v": "3"}); r2.OK || r2.Status != SaveStatusFrozen {
+			t.Fatalf("save must stay frozen after marker clear failure: %+v", r2)
+		}
+		rec := s.Recover()
+		if !rec.OK || !rec.Recovered || rec.Frozen || rec.Entries["v"] != "2" {
+			t.Fatalf("recover should clear marker and unlock: %+v", rec)
+		}
+		if r3 := s.Save(map[string]string{"v": "4"}); !r3.OK || !r3.Confirmed {
+			t.Fatalf("save after recovery failed: %+v", r3)
+		}
+	})
+	t.Run("corrupt_marker_fail_closed_and_explicit_recovery", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.Close()
+		writeFile(t, filepath.Join(dir, PendingName), "{corrupt-marker")
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.OK || !l.Frozen || !l.NeedsRecovery || l.PendingState != "corrupt_marker" || !strings.Contains(l.Notice, "待确认保存标记") {
+			t.Fatalf("corrupt marker must load frozen fail-closed: %+v", l)
+		}
+		if r := s2.Save(map[string]string{"v": "2"}); r.OK || r.Status != SaveStatusFrozen {
+			t.Fatalf("corrupt marker must refuse save: %+v", r)
+		}
+		if rec := s2.Recover(); rec.OK || rec.Recovered || !rec.Frozen || !strings.Contains(rec.Error, "标记损坏") {
+			t.Fatalf("corrupt marker Recover must fail closed: %+v", rec)
+		}
+		acc := s2.AcceptCurrent()
+		if !acc.OK || !acc.Accepted || acc.Frozen || acc.Entries["v"] != "1" {
+			t.Fatalf("explicit AcceptCurrent should recover corrupt marker with valid main: %+v", acc)
+		}
+		if r := s2.Save(map[string]string{"v": "3"}); !r.OK || !r.Confirmed {
+			t.Fatalf("save after corrupt marker accept failed: %+v", r)
+		}
+	})
+	t.Run("marker_symlink_refused", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.Close()
+		victim := filepath.Join(dir, "victim.json")
+		writeFile(t, victim, `{"version":1,"entriesDigest":"`+strings.Repeat("a", 64)+`","rawSha256":"`+strings.Repeat("b", 64)+`"}`)
+		if err := os.Symlink(victim, filepath.Join(dir, PendingName)); err != nil {
+			t.Fatal(err)
+		}
+		s2 := newStore(t, dir)
+		l := s2.Load()
+		if !l.Frozen || l.PendingState != "corrupt_marker" || !strings.Contains(l.Notice, "符号链接") {
+			t.Fatalf("symlink marker must be refused without following: %+v", l)
+		}
+		if r := s2.Save(map[string]string{"v": "2"}); r.OK || r.Status != SaveStatusFrozen {
+			t.Fatalf("symlink marker must freeze saves: %+v", r)
+		}
+		if rec := s2.Recover(); rec.OK || rec.Recovered || !rec.Frozen {
+			t.Fatalf("symlink marker Recover must fail: %+v", rec)
+		}
+	})
 }

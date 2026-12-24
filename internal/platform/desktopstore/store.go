@@ -22,6 +22,7 @@
 package desktopstore
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"foldfly/internal/strictjson"
@@ -65,19 +67,23 @@ func (l *FileLock) Backend() string { return l.backend }
 
 // OpenResult is the JSON shape returned by store_open.
 type OpenResult struct {
-	OK          bool              `json:"ok"`
-	Locked      bool              `json:"locked"`
-	ReadOnly    bool              `json:"read_only"`
-	LockError   string            `json:"lock_error,omitempty"`
-	Backend     string            `json:"backend,omitempty"`
-	LegacyLock  bool              `json:"legacy_lock,omitempty"`
-	Entries     map[string]string `json:"entries"`
-	Notice      string            `json:"notice,omitempty"`
-	NoticeTone  string            `json:"notice_tone,omitempty"`
-	Recovered   bool              `json:"recovered,omitempty"`
-	CorruptMain bool              `json:"corrupt_main,omitempty"`
-	Empty       bool              `json:"empty,omitempty"`
-	UnsafePath  bool              `json:"unsafe_path,omitempty"`
+	OK            bool              `json:"ok"`
+	Locked        bool              `json:"locked"`
+	ReadOnly      bool              `json:"read_only"`
+	LockError     string            `json:"lock_error,omitempty"`
+	Backend       string            `json:"backend,omitempty"`
+	LegacyLock    bool              `json:"legacy_lock,omitempty"`
+	Entries       map[string]string `json:"entries"`
+	Notice        string            `json:"notice,omitempty"`
+	NoticeTone    string            `json:"notice_tone,omitempty"`
+	Recovered     bool              `json:"recovered,omitempty"`
+	CorruptMain   bool              `json:"corrupt_main,omitempty"`
+	Empty         bool              `json:"empty,omitempty"`
+	UnsafePath    bool              `json:"unsafe_path,omitempty"`
+	NeedsRecovery bool              `json:"needs_recovery,omitempty"`
+	Frozen        bool              `json:"frozen,omitempty"`
+	PendingDigest string            `json:"pending_digest,omitempty"`
+	PendingState  string            `json:"pending_state,omitempty"`
 }
 
 // Save status values (structured persistence result, stage 4 P0).
@@ -118,14 +124,18 @@ type SaveResult struct {
 type RecoverResult struct {
 	OK                    bool              `json:"ok"`
 	Recovered             bool              `json:"recovered"`
+	Accepted              bool              `json:"accepted,omitempty"`
+	Restored              bool              `json:"restored,omitempty"`
 	NeedsRecovery         bool              `json:"needs_recovery"`
 	Frozen                bool              `json:"frozen"`
 	MatchesPending        bool              `json:"matches_pending"`
 	Error                 string            `json:"error,omitempty"`
+	Warning               string            `json:"warning,omitempty"`
 	Notice                string            `json:"notice,omitempty"`
 	Entries               map[string]string `json:"entries,omitempty"`
 	EntriesDigest         string            `json:"entries_digest,omitempty"`
 	ExpectedEntriesDigest string            `json:"expected_entries_digest,omitempty"`
+	ExpectedMainSHA256    string            `json:"expected_main_sha256,omitempty"`
 	MainSHA256            string            `json:"main_sha256,omitempty"`
 	BackupSHA256          string            `json:"backup_sha256,omitempty"`
 	Locked                bool              `json:"locked"`
@@ -137,8 +147,15 @@ type RecoverResult struct {
 // Save refuses to touch main/backup until Recover confirms the on-disk main
 // matches these exact entries.
 type pendingPublish struct {
-	entries       map[string]string
+	entries       map[string]string // nil when restored from the durable marker
 	entriesDigest string
+	// rawSHA256 is the exact byte hash of the document written to the temp
+	// file that was atomically published. Confirmation and recovery require
+	// both semantic (entries digest) and byte-level equality with it.
+	rawSHA256     string
+	fromMarker    bool
+	markerCorrupt bool
+	markerErr     string
 }
 
 // Store owns one directory's save file, backup, OS lock and corrupt archive.
@@ -152,6 +169,7 @@ type Store struct {
 	legacyLock bool
 	closeOnce  bool
 	pending    *pendingPublish
+	mu         sync.Mutex
 
 	// Hook is test-only fault injection; nil in production.
 	Hook FaultHook
@@ -209,14 +227,17 @@ func Open(dir string) *Store {
 	s.backend = fl.Backend()
 	if !ok {
 		// Another live instance owns the OS lock. Close our handle; never
-		// unlink or alter the lock file or the holder's data.
+		// unlink or alter the lock file or the holder's data. A pending marker
+		// (if present) is still surfaced read-only for conservative display.
 		_ = fl.Close()
 		s.readOnly = true
 		s.lockErr = "另一个 FoldFly 实例正在使用该存档（OS 文件锁活跃），本实例为只读"
+		s.loadPendingMarkerLocked()
 		return s
 	}
 	s.lock = fl
 	s.locked = true
+	s.loadPendingMarkerLocked()
 	return s
 }
 
@@ -224,6 +245,8 @@ func Open(dir string) *Store {
 // another process can never race a deleted inode; the OS also releases the
 // lock automatically if the process crashes.
 func (s *Store) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closeOnce {
 		return
 	}
@@ -232,6 +255,7 @@ func (s *Store) Close() {
 		_ = s.lock.Close()
 		s.lock = nil
 	}
+	s.pending = nil
 	s.locked = false
 }
 
@@ -249,6 +273,13 @@ func (s *Store) hook(stage string) error {
 	return s.Hook(stage)
 }
 
+// SetHook installs or clears the test-only fault hook under the store mutex.
+func (s *Store) SetHook(h FaultHook) {
+	s.mu.Lock()
+	s.Hook = h
+	s.mu.Unlock()
+}
+
 func (s *Store) savePath() string   { return filepath.Join(s.dir, SaveName) }
 func (s *Store) backupPath() string { return filepath.Join(s.dir, BackupName) }
 
@@ -262,27 +293,40 @@ func (s *Store) now() time.Time {
 // safeRead reads a regular file without following symlinks. A symlink or other
 // non-regular path is reported as unsafe and its target is never opened.
 func safeRead(path string, limit int64) (exists bool, raw []byte, unsafeReason string, err error) {
-	info, lerr := os.Lstat(path)
+	linfo, lerr := os.Lstat(path)
 	if os.IsNotExist(lerr) {
 		return false, nil, "", nil
 	}
 	if lerr != nil {
 		return false, nil, "", lerr
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	if linfo.Mode()&os.ModeSymlink != 0 {
 		return true, nil, "路径是符号链接", nil
 	}
-	if !info.Mode().IsRegular() {
+	if !linfo.Mode().IsRegular() {
 		return true, nil, "路径不是普通文件", nil
 	}
-	if info.Size() > limit {
-		return true, nil, fmt.Sprintf("文件过大: %d 字节", info.Size()), nil
+	if linfo.Size() > limit {
+		return true, nil, fmt.Sprintf("文件过大: %d 字节", linfo.Size()), nil
 	}
-	f, oerr := os.Open(path)
+	// Open without following a final symlink, then verify the opened
+	// descriptor still refers to the same regular inode/size we inspected
+	// (closes the Lstat→Open TOCTOU window).
+	f, oerr := openNoFollow(path)
 	if oerr != nil {
 		return true, nil, "", oerr
 	}
 	defer f.Close()
+	finfo, serr := f.Stat()
+	if serr != nil {
+		return true, nil, "", serr
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		return true, nil, "路径在读取期间发生变化（文件身份不一致）", nil
+	}
+	if finfo.Size() > limit {
+		return true, nil, fmt.Sprintf("文件过大: %d 字节", finfo.Size()), nil
+	}
 	raw, rerr := io.ReadAll(io.LimitReader(f, limit+1))
 	if rerr != nil {
 		return true, nil, "", rerr
@@ -372,7 +416,7 @@ func cloneEntries(entries map[string]string) map[string]string {
 }
 
 // markUnconfirmed records a published-but-unverified save and freezes writes.
-func (s *Store) markUnconfirmed(res *SaveResult, entries map[string]string, msg string) SaveResult {
+func (s *Store) markUnconfirmed(res *SaveResult, entries map[string]string, raw []byte, msg string) SaveResult {
 	res.OK = false
 	res.Status = SaveStatusUnconfirmed
 	res.Published = true
@@ -382,7 +426,7 @@ func (s *Store) markUnconfirmed(res *SaveResult, entries map[string]string, msg 
 	res.Frozen = true
 	res.Error = msg
 	res.EntriesDigest = entriesDigest(entries)
-	s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: res.EntriesDigest}
+	s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: res.EntriesDigest, rawSHA256: sha256Hex(raw), fromMarker: true}
 	s.fillHashes(res, s.savePath(), s.backupPath())
 	return *res
 }
@@ -407,6 +451,43 @@ func (s *Store) corruptArchiveName() string {
 // modifying any file. Lock state is reported alongside the entries so a
 // read-only instance can still display the existing records with a notice.
 func (s *Store) Load() OpenResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res := s.loadLocked()
+	s.decoratePendingLocked(&res)
+	return res
+}
+
+func (s *Store) decoratePendingLocked(res *OpenResult) {
+	if s.pending == nil {
+		return
+	}
+	res.NeedsRecovery = true
+	res.Frozen = true
+	res.PendingDigest = s.pending.entriesDigest
+	if s.pending.markerCorrupt {
+		res.PendingState = "corrupt_marker"
+		msg := "检测到损坏/异常的待确认保存标记（" + s.pending.markerErr + "），写入已冻结；请选择接受当前主档或恢复已验证备份"
+		if res.Notice != "" {
+			msg += "；" + res.Notice
+		}
+		res.Notice, res.NoticeTone = msg, "warn"
+		return
+	}
+	res.PendingState = s.pendingStateLocked()
+	var msg string
+	if res.PendingState == PendingStateReady {
+		msg = "检测到上次保存未确认完成：当前主档与待确认写入字节一致，可核对摘要解除冻结，或恢复已验证备份"
+	} else {
+		msg = "检测到上次保存未确认完成，写入已冻结；请选择接受经校验的当前主档或恢复已验证备份"
+	}
+	if res.Notice != "" {
+		msg += "；" + res.Notice
+	}
+	res.Notice, res.NoticeTone = msg, "warn"
+}
+
+func (s *Store) loadLocked() OpenResult {
 	res := OpenResult{
 		Entries:    map[string]string{},
 		Locked:     s.locked,
@@ -630,6 +711,8 @@ func writeDirectAtomic(target string, raw []byte) error {
 //   - while an unconfirmed publish is pending: every Save is refused untouched
 //     with OK=false, Status=frozen, NeedsRecovery=true, Frozen=true.
 func (s *Store) Save(entries map[string]string) SaveResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	res := SaveResult{Status: SaveStatusFailed, Locked: s.locked, ReadOnly: s.ReadOnly(), Backend: s.backend}
 	if s.pending != nil {
 		res.Status = SaveStatusFrozen
@@ -637,6 +720,10 @@ func (s *Store) Save(entries map[string]string) SaveResult {
 		res.Frozen = true
 		res.EntriesDigest = s.pending.entriesDigest
 		res.Error = "上次发布结果尚未确认，写入已冻结；请先重新加载存档并核对主存档摘要，禁止自动重试覆盖"
+		if s.pending.markerCorrupt {
+			res.Error = "检测到损坏/异常的待确认保存标记，写入已冻结；请选择接受当前主档或恢复已验证备份（" + s.pending.markerErr + "）"
+		}
+		s.fillHashes(&res, s.savePath(), s.backupPath())
 		return res
 	}
 	if !s.locked {
@@ -714,6 +801,44 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		}
 	}
 
+	// 2b) Durable publish-intent marker BEFORE touching backup/main. A crash
+	// after this point leaves a marker that freezes the next process until an
+	// explicit verify/accept/restore decision; a pre-publish failure removes
+	// the marker so the untouched main/backup are not falsely frozen.
+	markerWritten := false
+	preFail := func(msg string) SaveResult {
+		if markerWritten {
+			if cerr := s.clearPendingMarkerLocked(); cerr != nil {
+				msg += "；待确认标记清理失败（仍写入冻结）: " + cerr.Error()
+				res.Status = SaveStatusFrozen
+				res.NeedsRecovery = true
+				res.Frozen = true
+				res.EntriesDigest = entriesDigest(entries)
+				s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: res.EntriesDigest, rawSHA256: sha256Hex(raw), fromMarker: true}
+			}
+			markerWritten = false
+		}
+		res.Error = msg
+		s.fillHashes(&res, mainPath, backupPath)
+		return res
+	}
+	marker := pendingMarker{
+		Version: PendingVersion, EntriesDigest: entriesDigest(entries), RawSHA256: sha256Hex(raw),
+		CreatedAt: markerTimeText(s.now()),
+	}
+	if mainExists {
+		marker.PrevMainSHA256 = sha256Hex(mainRaw)
+	}
+	if bakExists {
+		marker.PrevBackupSHA256 = sha256Hex(bakRaw)
+	}
+	if merr := s.writePendingMarkerLocked(marker); merr != nil {
+		cleanupTmp()
+		res.Error = "待确认保存标记写入失败，主存档与备份未修改: " + merr.Error()
+		return res
+	}
+	markerWritten = true
+
 	// 3) Rotate or archive the existing main BEFORE publishing the new one.
 	// If publishing later fails, the original backup/main bytes are restored so
 	// a failed save leaves main and backup byte-identical (or reports truthfully
@@ -755,34 +880,29 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		btmp, berr := s.writeTempFile("foldfly_save.json.bak.tmp", mainRaw, nil, "backup_sync", "backup_verify")
 		if berr != nil {
 			cleanupTmp()
-			res.Error = "备份轮换失败，主存档未修改: " + berr.Error()
-			return res
+			return preFail("备份轮换失败，主存档未修改: " + berr.Error())
 		}
 		if err := s.hook("backup_rename"); err != nil {
 			_ = os.Remove(btmp)
 			cleanupTmp()
-			res.Error = "备份轮换失败，主存档未修改: " + err.Error()
-			return res
+			return preFail("备份轮换失败，主存档未修改: " + err.Error())
 		}
 		if rerr := replaceFile(btmp, backupPath); rerr != nil {
 			_ = os.Remove(btmp)
 			cleanupTmp()
-			res.Error = "备份轮换替换失败，主存档未修改: " + rerr.Error()
-			return res
+			return preFail("备份轮换替换失败，主存档未修改: " + rerr.Error())
 		}
 		rotatedBackup = true
 	} else if mainExists {
 		// Corrupt/empty main: archive raw evidence, never overwrite it silently.
 		if err := s.hook("archive_rename"); err != nil {
 			cleanupTmp()
-			res.Error = "损坏主存档归档失败，未覆盖主存档: " + err.Error()
-			return res
+			return preFail("损坏主存档归档失败，未覆盖主存档: " + err.Error())
 		}
 		archivePath := s.corruptArchiveName()
 		if err := os.Rename(mainPath, archivePath); err != nil {
 			cleanupTmp()
-			res.Error = "损坏主存档归档失败，未覆盖主存档: " + err.Error()
-			return res
+			return preFail("损坏主存档归档失败，未覆盖主存档: " + err.Error())
 		}
 		archivedPath = archivePath
 		res.Archived = filepath.Base(archivePath)
@@ -792,14 +912,12 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	if err := s.hook("publish_rename"); err != nil {
 		cleanupTmp()
 		note := rollbackPrePublish()
-		res.Error = "原子替换主存档失败，主存档与备份保持原样: " + err.Error() + note
-		return res
+		return preFail("原子替换主存档失败，主存档与备份保持原样: " + err.Error() + note)
 	}
 	if rerr := replaceFile(tmp, mainPath); rerr != nil {
 		cleanupTmp()
 		note := rollbackPrePublish()
-		res.Error = "原子替换主存档失败，主存档与备份保持原样: " + rerr.Error() + note
-		return res
+		return preFail("原子替换主存档失败，主存档与备份保持原样: " + rerr.Error() + note)
 	}
 	tmp = ""
 	res.Published = true
@@ -808,7 +926,7 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	// Post-publish hook: tests may inject an error here or mutate/remove the
 	// freshly published main to reproduce real read-back anomalies.
 	if herr := s.hook("post_publish"); herr != nil {
-		return s.markUnconfirmed(&res, entries, "主存档已替换，但发布后处理失败（备份保留上一有效版本）: "+herr.Error())
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但发布后处理失败（备份保留上一有效版本）: "+herr.Error())
 	}
 
 	// 5) fsync directory. After publish, a failure is a durability warning, not
@@ -823,18 +941,36 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	// back and confirmed, the result is unconfirmed: writes freeze until a
 	// reload compares the main digest with the intended entries.
 	if err := s.hook("verify_final"); err != nil {
-		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读校验失败（备份保留上一有效版本）: "+err.Error())
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读校验失败（备份保留上一有效版本）: "+err.Error())
 	}
-	finalRaw, ferr := os.ReadFile(mainPath)
+	ffExists, finalRaw, ffUnsafe, ferr := safeRead(mainPath, MaxLoadBytes)
+	if !ffExists {
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读时主档缺失（备份保留上一有效版本）")
+	}
+	if ffUnsafe != "" {
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读路径异常（"+ffUnsafe+"；备份保留上一有效版本）")
+	}
 	if ferr != nil {
-		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读失败（备份保留上一有效版本）: "+ferr.Error())
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读失败（备份保留上一有效版本）: "+ferr.Error())
+	}
+	// Byte-exact confirmation: the published file must equal the exact bytes
+	// written to the verified temp file. Same entries with extra metadata or
+	// trailing bytes is NOT a confirmed save.
+	if !bytes.Equal(finalRaw, raw) {
+		finalHash := sha256Hex(finalRaw)
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读字节与写入内容不一致（可能被外部改写或附加元数据；写入摘要 "+sha256Hex(raw)+"，实际 "+finalHash+"；备份保留上一有效版本）")
 	}
 	finalParsed, perr := parseSave(finalRaw)
 	if perr != nil {
-		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读解析失败（备份保留上一有效版本）: "+perr.Error())
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读解析失败（备份保留上一有效版本）: "+perr.Error())
 	}
 	if !entriesEqual(finalParsed.Entries, entries) {
-		return s.markUnconfirmed(&res, entries, "主存档已替换，但回读 entries 与预期不一致（备份保留上一有效版本）")
+		return s.markUnconfirmed(&res, entries, raw, "主存档已替换，但回读 entries 与预期不一致（备份保留上一有效版本）")
+	}
+	// Confirmed bytes: clear the durable marker. If cleanup fails the publish
+	// stays unconfirmed/frozen so the next start cannot silently bypass it.
+	if cerr := s.clearPendingMarkerLocked(); cerr != nil {
+		return s.markUnconfirmed(&res, entries, raw, "主存档已写入并核对一致，但待确认标记清理失败（写入冻结，故障证据保留）: "+cerr.Error())
 	}
 	res.OK = true
 	res.Status = SaveStatusSaved
@@ -852,6 +988,8 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 // parse or digest mismatch keeps writes frozen and leaves both files intact.
 // It never writes, rotates or deletes anything.
 func (s *Store) Recover() RecoverResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	res := RecoverResult{
 		Locked:        s.locked,
 		ReadOnly:      s.ReadOnly(),
@@ -861,10 +999,19 @@ func (s *Store) Recover() RecoverResult {
 	}
 	if s.pending != nil {
 		res.ExpectedEntriesDigest = s.pending.entriesDigest
+		res.ExpectedMainSHA256 = s.pending.rawSHA256
+		if s.pending.markerCorrupt {
+			res.Error = "待确认保存标记损坏/异常，无法自动核对；请选择接受当前主档或恢复已验证备份（" + s.pending.markerErr + "）"
+			return res
+		}
+		if s.pending.entriesDigest == "" || s.pending.rawSHA256 == "" {
+			res.Error = "待确认发布缺少期望条目摘要或原始字节哈希，拒绝自动解锁（fail-closed）"
+			return res
+		}
 	}
 	mainPath := s.savePath()
 	backupPath := s.backupPath()
-	if braw, err := os.ReadFile(backupPath); err == nil {
+	if bExists, braw, bUnsafe, bErr := safeRead(backupPath, MaxLoadBytes); bExists && bUnsafe == "" && bErr == nil {
 		res.BackupSHA256 = sha256Hex(braw)
 	}
 	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
@@ -893,9 +1040,19 @@ func (s *Store) Recover() RecoverResult {
 		res.Notice = "已重新加载主存档"
 		return res
 	}
-	if res.EntriesDigest != s.pending.entriesDigest || !entriesEqual(parsed.Entries, s.pending.entries) {
+	if res.EntriesDigest != s.pending.entriesDigest || (s.pending.entries != nil && !entriesEqual(parsed.Entries, s.pending.entries)) {
 		res.MatchesPending = false
 		res.Error = fmt.Sprintf("主存档与待确认内容不一致（期望摘要 %s，实际摘要 %s）；继续保持写入冻结，原备份保留", s.pending.entriesDigest, res.EntriesDigest)
+		return res
+	}
+	// Fail-closed: a missing/mismatched raw byte hash never unlocks.
+	if s.pending.rawSHA256 == "" || res.MainSHA256 != s.pending.rawSHA256 {
+		res.MatchesPending = false
+		res.Error = fmt.Sprintf("主存档字节与待确认写入不一致（期望 %s，实际 %s）；业务内容可能相同但元数据/尾随字节不同，继续保持写入冻结，原备份保留", s.pending.rawSHA256, res.MainSHA256)
+		return res
+	}
+	if cerr := s.clearPendingMarkerLocked(); cerr != nil {
+		res.Error = "主档摘要已一致，但归档/删除待确认标记失败，继续保持写入冻结: " + cerr.Error()
 		return res
 	}
 	s.pending = nil
@@ -909,10 +1066,10 @@ func (s *Store) Recover() RecoverResult {
 }
 
 func (s *Store) fillHashes(res *SaveResult, mainPath, backupPath string) {
-	if raw, err := os.ReadFile(mainPath); err == nil {
+	if exists, raw, unsafe, err := safeRead(mainPath, MaxLoadBytes); exists && unsafe == "" && err == nil {
 		res.MainSHA256 = sha256Hex(raw)
 	}
-	if raw, err := os.ReadFile(backupPath); err == nil {
+	if exists, raw, unsafe, err := safeRead(backupPath, MaxLoadBytes); exists && unsafe == "" && err == nil {
 		res.BackupSHA256 = sha256Hex(raw)
 	}
 }

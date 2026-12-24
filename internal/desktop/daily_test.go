@@ -532,3 +532,221 @@ func TestDailyNumbersMatchWebWindReference(t *testing.T) {
 		}
 	}
 }
+
+// Stage 5 P1: tampered daily history fields must be quarantined with raw
+// evidence preserved; score consistency is checked against the frozen
+// challenge + flight summary, without re-scoring or overwriting PB.
+func TestDailyRecordTamperMatrixQuarantined(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedUTC(t, "2026-12-26T10:00:00Z"))
+	mustAct(t, s, Action{Type: "open_daily"})
+	mustAct(t, s, Action{Type: "start_daily", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	foldToEnd(t, s)
+	mustAct(t, s, Action{Type: "to_launch"})
+	dailySettleOut(t, s, 20, 15)
+	baseEntries := s.StorageSnapshot()
+	histKey := historyCurrentKey()
+	bestKey := daily.BestKey("2026-12-26")
+	basePB := baseEntries[bestKey]
+	if basePB == "" {
+		t.Fatal("valid daily PB missing in fixture")
+	}
+	mutate := func(t *testing.T, fn func(rec map[string]any)) map[string]string {
+		t.Helper()
+		entries := map[string]string{}
+		for k, v := range baseEntries {
+			entries[k] = v
+		}
+		var env map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(entries[histKey]), &env); err != nil {
+			t.Fatal(err)
+		}
+		var recs []map[string]any
+		if err := json.Unmarshal(env["records"], &recs); err != nil || len(recs) != 1 {
+			t.Fatalf("bad fixture history: %v len=%d", err, len(recs))
+		}
+		fn(recs[0])
+		recRaw, err := json.Marshal(recs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env["records"] = recRaw
+		rawEnv, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[histKey] = string(rawEnv)
+		return entries
+	}
+	cases := []struct {
+		name   string
+		mutate func(rec map[string]any)
+		reason string
+	}{
+		{"tampered_score", func(rec map[string]any) { rec["dailyScore"] = rec["dailyScore"].(float64) + 1.0 }, "分数与原始飞行不一致"},
+		{"not_landed", func(rec map[string]any) { rec["landed"] = false }, "未着陆"},
+		{"wrong_rules_version", func(rec map[string]any) { rec["dailyRulesVersion"] = 2 }, "规则版本不符"},
+		{"wrong_wind", func(rec map[string]any) { rec["wind"] = -2.5 }, "风场与冻结日期不符"},
+		{"wrong_event", func(rec map[string]any) { rec["dailyEvent"] = "duration" }, "事件与冻结日期不符"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := mutate(t, tc.mutate)
+			rawBefore := entries[histKey]
+			loaded := NewSession(game.NewMemStorageFrom(entries))
+			if len(loaded.history) != 0 {
+				t.Fatalf("tampered daily record %s remained active: %+v", tc.name, loaded.history)
+			}
+			if len(loaded.quarantined) != 1 || !strings.Contains(loaded.quarantined[0].Reason, tc.reason) {
+				t.Fatalf("quarantine reason missing %q: %+v", tc.reason, loaded.quarantined)
+			}
+			if len(loaded.quarantined[0].Raw) == 0 || !json.Valid(loaded.quarantined[0].Raw) {
+				t.Fatalf("raw evidence not preserved as JSON: %+v", loaded.quarantined[0])
+			}
+			if loaded.StorageSnapshot()[histKey] != rawBefore {
+				t.Fatal("loading tampered record rewrote raw history bytes")
+			}
+			if loaded.StorageSnapshot()[bestKey] != basePB {
+				t.Fatal("quarantining history changed independent daily PB")
+			}
+			view := loaded.View()
+			if len(view.History) != 1 || !view.History[0].Invalid || !strings.Contains(view.History[0].Reason, tc.reason) {
+				t.Fatalf("view does not expose quarantined row: %+v", view.History)
+			}
+		})
+	}
+	// Sanity: unmodified fixture still loads as one valid replayable record.
+	clean := NewSession(game.NewMemStorageFrom(baseEntries))
+	if len(clean.history) != 1 || len(clean.quarantined) != 0 || clean.history[0].DailyScore == 0 {
+		t.Fatalf("unmodified daily record should load cleanly: hist=%d quar=%d", len(clean.history), len(clean.quarantined))
+	}
+}
+
+// Stage 5 P1 boundaries: score tolerance inside/outside, crosswind tamper,
+// non-finite/negative score tampering, and normal old free-flight history
+// compatibility (no daily fields).
+func TestDailyRecordBoundaryToleranceCrosswindAndLegacyCompat(t *testing.T) {
+	s := NewSession(nil)
+	s.SetClock(fixedUTC(t, "2026-12-26T10:00:00Z"))
+	mustAct(t, s, Action{Type: "open_daily"})
+	mustAct(t, s, Action{Type: "start_daily", PlaneID: "dart"})
+	mustAct(t, s, Action{Type: "begin_fold"})
+	foldToEnd(t, s)
+	mustAct(t, s, Action{Type: "to_launch"})
+	dailySettleOut(t, s, 20, 15)
+	baseEntries := s.StorageSnapshot()
+	histKey := historyCurrentKey()
+	bestKey := daily.BestKey("2026-12-26")
+	basePB := baseEntries[bestKey]
+	baseScore := s.history[0].DailyScore
+	if baseScore <= 0 || basePB == "" {
+		t.Fatalf("bad fixture score=%v pb=%q", baseScore, basePB)
+	}
+	mutate := func(t *testing.T, fn func(rec map[string]any)) map[string]string {
+		t.Helper()
+		entries := map[string]string{}
+		for k, v := range baseEntries {
+			entries[k] = v
+		}
+		var env map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(entries[histKey]), &env); err != nil {
+			t.Fatal(err)
+		}
+		var recs []map[string]any
+		if err := json.Unmarshal(env["records"], &recs); err != nil || len(recs) != 1 {
+			t.Fatalf("bad fixture: %v len=%d", err, len(recs))
+		}
+		fn(recs[0])
+		recRaw, err := json.Marshal(recs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env["records"] = recRaw
+		rawEnv, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[histKey] = string(rawEnv)
+		return entries
+	}
+	// Inside tolerance: loads cleanly as valid record; PB untouched.
+	tol := 1e-9 * math.Max(1, math.Abs(baseScore))
+	inside := mutate(t, func(rec map[string]any) { rec["dailyScore"] = baseScore + 0.5*tol })
+	loadedIn := NewSession(game.NewMemStorageFrom(inside))
+	if len(loadedIn.history) != 1 || len(loadedIn.quarantined) != 0 {
+		t.Fatalf("score drift inside tolerance should stay valid: hist=%d quar=%d", len(loadedIn.history), len(loadedIn.quarantined))
+	}
+	if loadedIn.StorageSnapshot()[bestKey] != basePB {
+		t.Fatal("loading within-tolerance record changed PB")
+	}
+	// Outside tolerance: quarantined with raw evidence preserved.
+	outside := mutate(t, func(rec map[string]any) { rec["dailyScore"] = baseScore + 2*tol })
+	loadedOut := NewSession(game.NewMemStorageFrom(outside))
+	if len(loadedOut.history) != 0 || len(loadedOut.quarantined) != 1 || !strings.Contains(loadedOut.quarantined[0].Reason, "分数与原始飞行不一致") {
+		t.Fatalf("score drift outside tolerance must quarantine: hist=%d quar=%+v", len(loadedOut.history), loadedOut.quarantined)
+	}
+	if loadedOut.StorageSnapshot()[histKey] != outside[histKey] || loadedOut.StorageSnapshot()[bestKey] != basePB {
+		t.Fatal("outside-tolerance quarantine modified raw history or PB")
+	}
+	// Crosswind tamper (wind matches but crosswind differs) is quarantined.
+	cross := mutate(t, func(rec map[string]any) { rec["crosswind"] = rec["crosswind"].(float64) + 0.5 })
+	loadedCross := NewSession(game.NewMemStorageFrom(cross))
+	if len(loadedCross.history) != 0 || len(loadedCross.quarantined) != 1 || !strings.Contains(loadedCross.quarantined[0].Reason, "风场与冻结日期不符") {
+		t.Fatalf("crosswind tamper must quarantine: hist=%d quar=%+v", len(loadedCross.history), loadedCross.quarantined)
+	}
+	// Negative score is rejected by the finite/non-negative guard.
+	neg := mutate(t, func(rec map[string]any) { rec["dailyScore"] = -0.0001 })
+	loadedNeg := NewSession(game.NewMemStorageFrom(neg))
+	if len(loadedNeg.history) != 0 || len(loadedNeg.quarantined) != 1 || !strings.Contains(loadedNeg.quarantined[0].Reason, "成绩无效") {
+		t.Fatalf("negative daily score must quarantine: hist=%d quar=%+v", len(loadedNeg.history), loadedNeg.quarantined)
+	}
+	// Non-finite/typed-wrong raw JSON values (NaN/Inf cannot be marshaled as
+	// JSON numbers) are rejected at decode and quarantined with raw preserved.
+	for _, rawVal := range []string{`"NaN"`, `"Inf"`, `1e999`} {
+		entries := map[string]string{}
+		for k, v := range baseEntries {
+			entries[k] = v
+		}
+		raw := entries[histKey]
+		// Replace the numeric dailyScore value with the raw token.
+		idx := strings.Index(raw, `"dailyScore":`)
+		if idx < 0 {
+			t.Fatal("dailyScore missing in fixture")
+		}
+		rest := raw[idx+len(`"dailyScore":`):]
+		end := strings.IndexAny(rest, ",}")
+		if end < 0 {
+			t.Fatal("cannot locate dailyScore end")
+		}
+		entries[histKey] = raw[:idx+len(`"dailyScore":`)] + rawVal + rest[end:]
+		loaded := NewSession(game.NewMemStorageFrom(entries))
+		if len(loaded.history) != 0 || len(loaded.quarantined) != 1 {
+			t.Fatalf("non-finite dailyScore %s must quarantine: hist=%d quar=%d", rawVal, len(loaded.history), len(loaded.quarantined))
+		}
+		if loaded.StorageSnapshot()[histKey] != entries[histKey] || loaded.StorageSnapshot()[bestKey] != basePB {
+			t.Fatalf("non-finite %s quarantine modified raw history or PB", rawVal)
+		}
+	}
+	// Normal old free-flight history (no daily fields) remains compatible.
+	free := NewSession(nil)
+	free.SetClock(fixedUTC(t, "2026-12-26T11:00:00Z"))
+	free.SetPersist(func(entries map[string]string) PersistOutcome {
+		return PersistOutcome{Status: "saved", OK: true, Published: true, Confirmed: true}
+	}, nil)
+	mustAct(t, free, Action{Type: "open_plane", PlaneID: "dart"})
+	mustAct(t, free, Action{Type: "begin_fold"})
+	foldToEnd(t, free)
+	mustAct(t, free, Action{Type: "to_launch"})
+	mustAct(t, free, Action{Type: "set_throw", Angle: fptr(20), Speed: fptr(15), Wind: fptr(0), Crosswind: fptr(0)})
+	mustAct(t, free, Action{Type: "throw"})
+	mustAct(t, free, Action{Type: "settle"})
+	freeEntries := free.StorageSnapshot()
+	loadedFree := NewSession(game.NewMemStorageFrom(freeEntries))
+	if len(loadedFree.history) != 1 || len(loadedFree.quarantined) != 0 || loadedFree.history[0].DailyDate != "" || loadedFree.history[0].DailyScore != 0 {
+		t.Fatalf("old free-flight history must stay compatible: hist=%d quar=%d", len(loadedFree.history), len(loadedFree.quarantined))
+	}
+	if loadedFree.StorageSnapshot()[bestKey] != "" {
+		t.Fatal("free-flight history load created a daily PB")
+	}
+}

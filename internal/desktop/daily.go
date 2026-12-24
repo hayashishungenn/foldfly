@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"foldfly/internal/game"
@@ -386,6 +387,17 @@ func validateDailyRecordFields(rec historyRecord) error {
 	}
 	if rec.Wind != expected.Wind.Head || rec.Crosswind != expected.Wind.Cross {
 		return fmt.Errorf("每日挑战记录风场与冻结日期不符")
+	}
+	if !rec.Landed {
+		return fmt.Errorf("每日挑战记录未着陆却带有每日成绩")
+	}
+	recomputed, err := daily.ScoreFor(expected, rec.Landed, rec.Distance, rec.Duration, rec.Drift)
+	if err != nil {
+		return fmt.Errorf("每日挑战记录飞行成绩无法按合同计分: %w", err)
+	}
+	tol := 1e-9 * math.Max(1, math.Abs(recomputed))
+	if math.Abs(rec.DailyScore-recomputed) > tol {
+		return fmt.Errorf("每日挑战记录分数与原始飞行不一致（存储 %.12g，合同重算 %.12g）", rec.DailyScore, recomputed)
 	}
 	return nil
 }

@@ -347,17 +347,336 @@ func TestCrashBeforePublishLeavesValidMainAndReleasesLock(t *testing.T) {
 	if inodeOf(t, filepath.Join(dir, LockName)) != lockIno {
 		t.Fatal("lock file inode changed on crash")
 	}
-	// OS released the lock even though the child never called Close.
+	// OS released the lock even though the child never called Close. The
+	// durable pending marker survived the crash, so the next process must
+	// start conservatively frozen instead of silently overwriting.
+	if _, statErr := os.Stat(filepath.Join(dir, PendingName)); statErr != nil {
+		t.Fatalf("pending marker missing after crash: %v", statErr)
+	}
 	s2 := newStore(t, dir)
 	l := s2.Load()
 	if !l.OK || l.Entries["v"] != "2" {
 		t.Fatalf("load after crash wrong: %+v", l)
 	}
-	if r := s2.Save(map[string]string{"v": "3"}); !r.OK {
-		t.Fatalf("save after crash failed: %+v", r)
+	if !l.Frozen || !l.NeedsRecovery || l.PendingDigest == "" || l.PendingState != PendingStateStuck {
+		t.Fatalf("restart after crash must stay conservatively frozen: %+v", l)
 	}
-	if s2.Load().Entries["v"] != "3" {
-		t.Fatal("post-crash save not visible")
+	if !strings.Contains(l.Notice, "写入已冻结") {
+		t.Fatalf("restart notice missing pending freeze: %q", l.Notice)
+	}
+	if r := s2.Save(map[string]string{"v": "3"}); r.OK || r.Status != SaveStatusFrozen || !r.Frozen {
+		t.Fatalf("save after crash must be refused frozen until explicit recovery: %+v", r)
+	}
+	if mustHash(t, filepath.Join(dir, SaveName)) != mainBefore {
+		t.Fatal("frozen save after crash modified main")
+	}
+	// Explicit user decision: accept the valid unchanged current main. The
+	// marker is archived as evidence, then saves work again.
+	acc := s2.AcceptCurrent()
+	if !acc.OK || !acc.Accepted || !acc.Recovered || acc.NeedsRecovery || acc.Frozen || acc.Entries["v"] != "2" {
+		t.Fatalf("accept current after crash failed: %+v", acc)
+	}
+	if _, err := os.Stat(filepath.Join(dir, PendingName)); !os.IsNotExist(err) {
+		t.Fatalf("pending marker still present after accept: %v", err)
+	}
+	if r := s2.Save(map[string]string{"v": "3"}); !r.OK || !r.Confirmed {
+		t.Fatalf("save after explicit accept failed: %+v", r)
+	}
+	if l3 := s2.Load(); l3.Frozen || l3.Entries["v"] != "3" {
+		t.Fatalf("post-crash save not visible/clean after accept: %+v", l3)
 	}
 	s2.Close()
+}
+
+// Stage 5 supplement: durable pending-marker crash windows across real child
+// processes (marker write stages, after marker before publish, after publish
+// before verification, and after confirmation before marker cleanup).
+func TestPendingMarkerCrashWindowsAcrossProcesses(t *testing.T) {
+	seed := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		if r := s.Save(map[string]string{"v": "2"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.Close()
+		return dir
+	}
+	crash := func(t *testing.T, dir, stage string) {
+		t.Helper()
+		cmd := startHelper(t, helperSpec{mode: "crash_at", dir: dir, result: filepath.Join(ctlDir(t), stage+".json"), writer: "W", stage: stage})
+		err := cmd.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 99 {
+			t.Fatalf("stage %s: expected helper exit 99, got %v", stage, err)
+		}
+	}
+	t.Run("before_marker_installed_no_freeze", func(t *testing.T) {
+		for _, stage := range []string{"marker_write", "marker_sync", "marker_verify", "marker_rename"} {
+			dir := seed(t)
+			mainBefore := mustHash(t, filepath.Join(dir, SaveName))
+			bakBefore := mustHash(t, filepath.Join(dir, BackupName))
+			crash(t, dir, stage)
+			if mustHash(t, filepath.Join(dir, SaveName)) != mainBefore || mustHash(t, filepath.Join(dir, BackupName)) != bakBefore {
+				t.Fatalf("%s: pre-marker crash changed main/backup", stage)
+			}
+			if _, err := os.Stat(filepath.Join(dir, PendingName)); !os.IsNotExist(err) {
+				t.Fatalf("%s: marker must not be installed yet: %v", stage, err)
+			}
+			s := newStore(t, dir)
+			l := s.Load()
+			if !l.OK || l.Frozen || l.NeedsRecovery || l.Entries["v"] != "2" {
+				t.Fatalf("%s: untouched crash must load cleanly unfrozen: %+v", stage, l)
+			}
+			if r := s.Save(map[string]string{"v": "ok"}); !r.OK || !r.Confirmed {
+				t.Fatalf("%s: save after untouched crash failed: %+v", stage, r)
+			}
+			s.Close()
+		}
+	})
+	t.Run("marker_installed_before_publish_needs_decision", func(t *testing.T) {
+		dir := seed(t)
+		mainBefore := mustHash(t, filepath.Join(dir, SaveName))
+		crash(t, dir, "publish_rename")
+		if mustHash(t, filepath.Join(dir, SaveName)) != mainBefore {
+			t.Fatal("publish_rename crash changed main")
+		}
+		s := newStore(t, dir)
+		l := s.Load()
+		if !l.OK || !l.Frozen || !l.NeedsRecovery || l.PendingState != PendingStateStuck || l.Entries["v"] != "2" {
+			t.Fatalf("crash after marker before publish must be frozen needs_decision: %+v", l)
+		}
+		if r := s.Save(map[string]string{"v": "3"}); r.OK || r.Status != SaveStatusFrozen {
+			t.Fatalf("frozen save must refuse: %+v", r)
+		}
+		if rec := s.Recover(); rec.OK || rec.Recovered || !rec.Frozen {
+			t.Fatalf("Recover must not accept untouched old main: %+v", rec)
+		}
+		acc := s.AcceptCurrent()
+		if !acc.OK || !acc.Accepted || acc.Frozen || acc.Entries["v"] != "2" {
+			t.Fatalf("accept current after marker->prepublish crash failed: %+v", acc)
+		}
+		if os.Getenv("ZZ") == "1" {
+			t.Log("unreachable")
+		}
+		s.Close()
+	})
+	t.Run("after_publish_before_verify_recovers", func(t *testing.T) {
+		dir := seed(t)
+		oldMainHash := mustHash(t, filepath.Join(dir, SaveName))
+		crash(t, dir, "post_publish")
+		mainRaw := mustRead(t, filepath.Join(dir, SaveName))
+		if !strings.Contains(mainRaw, `"writer":"crashed"`) || !strings.Contains(mainRaw, `"stage":"post_publish"`) {
+			t.Fatalf("post_publish crash did not publish new main: %s", mainRaw)
+		}
+		if mustHash(t, filepath.Join(dir, BackupName)) != oldMainHash {
+			t.Fatal("post_publish crash backup not rotated to previous main")
+		}
+		s := newStore(t, dir)
+		l := s.Load()
+		if !l.OK || !l.Frozen || l.PendingState != PendingStateReady || l.Entries["writer"] != "crashed" || l.Entries["stage"] != "post_publish" || l.Entries["v"] != "" {
+			t.Fatalf("post_publish crash must load frozen verified pending main: %+v", l)
+		}
+		if r := s.Save(map[string]string{"x": "1"}); r.OK || r.Status != SaveStatusFrozen {
+			t.Fatalf("restart after post_publish crash must refuse save before verify: %+v", r)
+		}
+		rec := s.Recover()
+		if !rec.OK || !rec.Recovered || rec.Frozen || rec.NeedsRecovery || rec.Entries["writer"] != "crashed" || rec.Entries["stage"] != "post_publish" || rec.MainSHA256 != sha256Hex([]byte(mainRaw)) {
+			t.Fatalf("Recover after post_publish crash failed: %+v", rec)
+		}
+		if _, err := os.Stat(filepath.Join(dir, PendingName)); !os.IsNotExist(err) {
+			t.Fatalf("marker still exists after verified recovery: %v", err)
+		}
+		if r := s.Save(map[string]string{"after": "recover"}); !r.OK || !r.Confirmed {
+			t.Fatalf("save after verified recovery failed: %+v", r)
+		}
+		s.Close()
+	})
+	t.Run("confirmed_before_marker_clear_recovers", func(t *testing.T) {
+		dir := seed(t)
+		crash(t, dir, "marker_clear")
+		raw := mustRead(t, filepath.Join(dir, SaveName))
+		if !strings.Contains(raw, `"writer":"crashed"`) || !strings.Contains(raw, `"stage":"marker_clear"`) {
+			t.Fatalf("marker_clear crash did not publish new main: %s", raw)
+		}
+		if _, err := os.Stat(filepath.Join(dir, PendingName)); err != nil {
+			t.Fatalf("marker_clear crash should leave marker on disk: %v", err)
+		}
+		s := newStore(t, dir)
+		l := s.Load()
+		if !l.OK || !l.Frozen || l.PendingState != PendingStateReady {
+			t.Fatalf("confirmed-before-clear crash must load frozen verified: %+v", l)
+		}
+		rec := s.Recover()
+		if !rec.OK || !rec.Recovered || rec.Frozen || rec.Entries["writer"] != "crashed" || rec.Entries["stage"] != "marker_clear" {
+			t.Fatalf("recover after confirmed-before-clear crash failed: %+v", rec)
+		}
+		if r := s.Save(map[string]string{"after": "clear"}); !r.OK || !r.Confirmed {
+			t.Fatalf("save after marker clear recovery failed: %+v", r)
+		}
+		s.Close()
+	})
+}
+
+// Stage 5 supplement: external valid-but-different overwrite after a pending
+// publish survives restart as a frozen pending state; explicit RestoreBackup
+// and AcceptCurrent both preserve evidence and clear the freeze.
+func TestPendingMarkerExternalOverwriteRecoveryChoices(t *testing.T) {
+	seedAndCrash := func(t *testing.T) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		s := newStore(t, dir)
+		if r := s.Save(map[string]string{"v": "1"}); !r.OK {
+			t.Fatal(r)
+		}
+		if r := s.Save(map[string]string{"v": "2"}); !r.OK {
+			t.Fatal(r)
+		}
+		s.Close()
+		cmd := startHelper(t, helperSpec{mode: "crash_at", dir: dir, result: filepath.Join(ctlDir(t), "crash.json"), writer: "W", stage: "post_publish"})
+		if err := cmd.Wait(); err == nil {
+			t.Fatal("helper should exit 99")
+		}
+		// Lock-ignoring external writer replaces main with a valid different doc.
+		external := `{"schema":1,"savedAt":"external-writer","entries":{"external":"payload"}}`
+		writeFile(t, filepath.Join(dir, SaveName), external)
+		return dir, sha256Hex([]byte(external))
+	}
+	t.Run("restore_backup_archives_conflict", func(t *testing.T) {
+		dir, extHash := seedAndCrash(t)
+		bakHash := mustHash(t, filepath.Join(dir, BackupName))
+		s := newStore(t, dir)
+		l := s.Load()
+		if !l.OK || !l.Frozen || l.PendingState != PendingStateStuck || l.Entries["external"] != "payload" {
+			t.Fatalf("restart with external overwrite must be frozen needs_decision: %+v", l)
+		}
+		if r := s.Save(map[string]string{"x": "1"}); r.OK || r.Status != SaveStatusFrozen {
+			t.Fatalf("frozen save with external overwrite must be refused: %+v", r)
+		}
+		if rec := s.Recover(); rec.OK || rec.Recovered || !rec.Frozen {
+			t.Fatalf("Recover must refuse external content: %+v", rec)
+		}
+		if acc := s.AcceptCurrent(); !acc.OK || !acc.Accepted {
+			t.Fatalf("AcceptCurrent on valid external main failed: %+v", acc)
+		}
+		// Fresh crash state for RestoreBackup (AcceptCurrent above cleared marker).
+		s.Close()
+		dir2, extHash2 := seedAndCrash(t)
+		bakHash2 := mustHash(t, filepath.Join(dir2, BackupName))
+		s2 := newStore(t, dir2)
+		if l2 := s2.Load(); !l2.Frozen || l2.PendingState != PendingStateStuck {
+			t.Fatalf("setup restore frozen failed: %+v", l2)
+		}
+		rest := s2.RestoreBackup()
+		if !rest.OK || !rest.Restored || !rest.Recovered || rest.Frozen || rest.NeedsRecovery || rest.Entries["v"] != "2" || rest.MainSHA256 != bakHash2 || rest.BackupSHA256 != bakHash2 {
+			t.Fatalf("RestoreBackup failed: %+v", rest)
+		}
+		if mustHash(t, filepath.Join(dir2, SaveName)) != bakHash2 || mustHash(t, filepath.Join(dir2, BackupName)) != bakHash2 {
+			t.Fatalf("restored main/backup hashes wrong: main=%s bak=%s want=%s", mustHash(t, filepath.Join(dir2, SaveName)), mustHash(t, filepath.Join(dir2, BackupName)), bakHash2)
+		}
+		if _, err := os.Stat(filepath.Join(dir2, PendingName)); !os.IsNotExist(err) {
+			t.Fatalf("marker still present after restore: %v", err)
+		}
+		// Conflict evidence file preserves the exact external main bytes.
+		foundConflict := false
+		entries, _ := os.ReadDir(dir2)
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "foldfly_save.conflict-") {
+				raw := mustRead(t, filepath.Join(dir2, e.Name()))
+				if sha256Hex([]byte(raw)) == extHash2 {
+					foundConflict = true
+				}
+			}
+		}
+		if !foundConflict {
+			t.Fatalf("conflict archive with external bytes %s not found", extHash2)
+		}
+		// Old evidence marker archived too.
+		foundResolved := false
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "foldfly_save.pending-restored-") {
+				foundResolved = true
+			}
+		}
+		if !foundResolved {
+			t.Fatal("resolved marker evidence not archived after restore")
+		}
+		if r := s2.Save(map[string]string{"after": "restore"}); !r.OK || !r.Confirmed {
+			t.Fatalf("save after RestoreBackup failed: %+v", r)
+		}
+		if l3 := s2.Load(); l3.Frozen || l3.Entries["after"] != "restore" {
+			t.Fatalf("post-restore save not visible: %+v", l3)
+		}
+		s2.Close()
+		_ = extHash
+		_ = bakHash
+		// AcceptCurrent branch checks archived marker and unchanged main/backup.
+		_ = dir
+	})
+	t.Run("accept_current_keeps_valid_external_main", func(t *testing.T) {
+		dir, extHash := seedAndCrash(t)
+		bakHash := mustHash(t, filepath.Join(dir, BackupName))
+		s := newStore(t, dir)
+		if l := s.Load(); !l.Frozen || l.PendingState != PendingStateStuck {
+			t.Fatalf("setup accept frozen failed: %+v", l)
+		}
+		acc := s.AcceptCurrent()
+		if !acc.OK || !acc.Accepted || acc.Frozen || acc.NeedsRecovery || acc.Entries["external"] != "payload" || acc.MainSHA256 != extHash {
+			t.Fatalf("AcceptCurrent external valid main failed: %+v", acc)
+		}
+		if mustHash(t, filepath.Join(dir, SaveName)) != extHash || mustHash(t, filepath.Join(dir, BackupName)) != bakHash {
+			t.Fatal("AcceptCurrent must not modify main or backup bytes")
+		}
+		if _, err := os.Stat(filepath.Join(dir, PendingName)); !os.IsNotExist(err) {
+			t.Fatalf("marker still present after accept: %v", err)
+		}
+		entries, _ := os.ReadDir(dir)
+		found := false
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "foldfly_save.pending-resolved-") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("resolved marker evidence not archived after accept")
+		}
+		if r := s.Save(map[string]string{"after": "accept"}); !r.OK || !r.Confirmed {
+			t.Fatalf("save after AcceptCurrent failed: %+v", r)
+		}
+		s.Close()
+	})
+	t.Run("accept_corrupt_main_refused_restore_succeeds", func(t *testing.T) {
+		dir, _ := seedAndCrash(t)
+		writeFile(t, filepath.Join(dir, SaveName), "{corrupt")
+		s := newStore(t, dir)
+		if l := s.Load(); !l.Frozen || l.PendingState != PendingStateStuck {
+			t.Fatalf("setup corrupt frozen failed: %+v", l)
+		}
+		if acc := s.AcceptCurrent(); acc.OK || acc.Accepted || !acc.Frozen || acc.Error == "" {
+			t.Fatalf("AcceptCurrent on corrupt main must refuse and stay frozen: %+v", acc)
+		}
+		if _, err := os.Stat(filepath.Join(dir, PendingName)); err != nil {
+			t.Fatal("refused AcceptCurrent must keep marker")
+		}
+		rest := s.RestoreBackup()
+		if !rest.OK || !rest.Restored || rest.Frozen || rest.Entries["v"] != "2" {
+			t.Fatalf("RestoreBackup after corrupt main failed: %+v", rest)
+		}
+		if l := s.Load(); l.Frozen || l.Entries["v"] != "2" {
+			t.Fatalf("load after restore not clean: %+v", l)
+		}
+		s.Close()
+	})
+}
+
+func ctlDir(t *testing.T) string {
+	t.Helper()
+	// t.TempDir() is unique per call; reuse one subdir per helper result file
+	// by deriving from a stable per-test directory path created lazily.
+	d := filepath.Join(os.TempDir(), fmt.Sprintf("foldfly-ctl-%d", os.Getpid()))
+	_ = os.MkdirAll(d, 0o700)
+	return d
 }
