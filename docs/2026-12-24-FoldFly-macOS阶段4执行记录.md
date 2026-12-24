@@ -92,4 +92,7 @@
 - 证据目录 `out/mac-development/2026-12-24-stage4/`：`final-godot-test-macos.log`（345/318/920）、`final-test-go.log`、`final-p0-go-gate.log`、`final-new-regressions.log`、`final-gate-golden.log`、`final-npm-test.log`、`final-calibrate-go.log`、`final-flight3d.log`、`final-build-wasm.log`、`final-build-app.log`、`final-numprobe.log`、`final-golden-probe.log`、`final-e2e-g2.log`、`final-e2e-g11.log`、`final-g2-numeric-*.arm64.json*`、`final-godot-dmg-macos.log`、`final-dmg-app-sha256.txt`、`final-hdiutil-verify.log`、`final-dmg-mount.log`、`final-dmg-probe-{1,2,3}.log`、`final-dmg-run-{1,2,3}.log`。
 
 ## 6. 提交与推送
-（见下方提交记录；仅本地门禁全部通过后普通提交并推送 main，不强推；`AGENTS.md` 用户改动保留未提交。）
+- 源码/测试/文档/DMG 版本提交：**`b54bfa8582621b9f02d8761c0037b92ca0c81c09`**（父 `701099194697fa0caea0ddad1ec10b84de47a68b`），普通推送 `7010991..b54bfa8 main -> main` 至 `origin`（`https://github.com/hayashishungenn/foldfly.git`，实际公开仓库）；`git ls-remote origin refs/heads/main` 核对为 `b54bfa8582621b9f02d8761c0037b92ca0c81c09`，未 force。
+- 工作树中 `AGENTS.md` 为用户既有未提交改动（非本轮），保留未暂存、未提交。
+- 提交不含 `tests/golden` 改动（门禁生成的跟踪文件已另存 `out/.../final-g2-numeric-*.arm64.json*` 并恢复基线）、无 `out/`/`build/`/DMG/根目录 `foldflygodot` 二进制/日志/真实存档/私密数据，仓库无 `.github/workflows`。
+- 本节 SHA 记录提交随后普通推送，最终远端 main 以 `git ls-remote` 为准。
