@@ -60,4 +60,7 @@
 1. 接 daily/PB 一条完整真实路径（版本键 + 旧资料保护），再做生涯/机库/分享；2) 用户允许前台时做真实截图/帧率/触控板验收并处理视觉细缝；3) 正式安装与（若提供证书）公证；4) F4 最小复现提交上游；5) 若要求严格跨平台 `math.Hypot`/`Pow` 末位一致，评估内核自备确定性数学函数（会改变现有数值，需主管决定）。
 
 ## 6. 提交与推送
-（见下方 git 记录；本记录在最终提交前随源码一起提交并普通推送 main，随后核对 `git ls-remote` SHA。）
+- 源码/测试/Makefile/任务书/本记录提交：**`d9502a5b62ddae3f551899474d657306fcc7c144`**（父 `9ae0df42ced508fa058ce80cf8314f8c493e6dc0`），普通推送 `9ae0df4..d9502a5 main -> main` 到 `origin`（`https://github.com/hayashishungenn/foldfly.git`，实际公开仓库）；`git ls-remote origin refs/heads/main` 核对为 `d9502a5b62ddae3f551899474d657306fcc7c144`，未使用 force。
+- 工作树中 `AGENTS.md` 为暂停期间用户新增的 UI 规则改动（非本轮），保留未暂存、未提交。
+- 本次提交不含 `tests/golden` 任何改动、无 `out/`/`build/`/DMG/根目录 `foldflygodot` 二进制/日志/真实存档/私密数据，仓库无 `.github/workflows`。
+- 验收后仅补充本节 SHA 的记录提交随后普通推送，最终远端 main 以 `git ls-remote` 为准。
