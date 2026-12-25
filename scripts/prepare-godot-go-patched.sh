@@ -52,10 +52,73 @@ if [ -n "${XDG_CACHE_HOME:-}" ]; then
 else
   CACHE_ROOT="${HOME%/}/Library/Caches/foldfly/godot-go-patched"
 fi
-# Reject symlinked or non-private cache paths up to CACHE_ROOT; create missing
-# directories with 0700 and verify ownership/mode after creation.
-mkdir -p "$CACHE_ROOT"
-/bin/chmod 700 "$CACHE_ROOT" 2>/dev/null || true
+# Reject symlinked or non-private cache paths up to CACHE_ROOT BEFORE any
+# mkdir/chmod touches the filesystem. Every existing ancestor component from
+# '/' down to CACHE_ROOT is checked with -L so an ancestor symlink cannot
+# redirect chmod or cache writes onto an unrelated target.
+check_no_symlink_ancestors() {
+  target="$1"
+  case "$target" in
+    /*) ;;
+    *) echo "cache path must be absolute: $target" >&2; return 1 ;;
+  esac
+  # Normalize repeated slashes for component walking while rejecting '..'.
+  cur=""
+  old_ifs="$IFS"
+  IFS='/'
+  for seg in $target; do
+    IFS="$old_ifs"
+    case "$seg" in
+      ''|'.') continue ;;
+      '..') echo "unsafe cache path contains '..': $target" >&2; return 1 ;;
+    esac
+    cur="$cur/$seg"
+    if [ -L "$cur" ]; then
+      # On macOS /var -> private/var, /tmp -> private/tmp and /etc -> private/etc
+      # are immutable OS symlinks. Reject every other symlink component so an
+      # ancestor symlink cannot redirect chmod or cache writes elsewhere.
+      case "$cur" in
+        /var|/tmp|/etc) continue ;;
+      esac
+      echo "unsafe cache path (symlink component $cur): $target" >&2
+      return 1
+    fi
+  done
+  IFS="$old_ifs"
+  return 0
+}
+mkdir_private_chain() {
+  target="$1"
+  cur=""
+  old_ifs="$IFS"
+  IFS='/'
+  for seg in $target; do
+    IFS="$old_ifs"
+    case "$seg" in
+      ''|'.') continue ;;
+      '..') echo "unsafe cache path contains '..': $target" >&2; return 1 ;;
+    esac
+    cur="$cur/$seg"
+    if [ -L "$cur" ]; then
+      case "$cur" in
+        /var|/tmp|/etc) continue ;;
+      esac
+      echo "unsafe cache path (symlink component $cur): $target" >&2
+      return 1
+    fi
+    if [ ! -e "$cur" ]; then
+      mkdir -m 700 "$cur" || return 1
+    fi
+    if [ -L "$cur" ] || [ ! -d "$cur" ]; then
+      echo "unsafe cache path (not a real directory): $cur" >&2
+      return 1
+    fi
+  done
+  IFS="$old_ifs"
+  return 0
+}
+check_no_symlink_ancestors "$CACHE_ROOT" || exit 1
+mkdir_private_chain "$CACHE_ROOT" || exit 1
 if [ -L "$CACHE_ROOT" ] || [ ! -d "$CACHE_ROOT" ]; then
   echo "unsafe cache path (symlink or not a directory): $CACHE_ROOT" >&2
   exit 1
@@ -72,7 +135,14 @@ if [ "$CACHE_TYPE" != "Directory" ] || [ "$CACHE_UID" != "$UID_NUM" ]; then
 fi
 case "$CACHE_MODE" in
   *00) ;;
-  *) echo "cache directory permissions too broad (need 0700): $CACHE_MODE" >&2; exit 1 ;;
+  *)
+    /bin/chmod 700 "$REAL_CACHE" || exit 1
+    CACHE_MODE="$(/usr/bin/stat -f '%Lp' "$REAL_CACHE")"
+    case "$CACHE_MODE" in
+      *00) ;;
+      *) echo "cache directory permissions too broad (need 0700): $CACHE_MODE" >&2; exit 1 ;;
+    esac
+    ;;
 esac
 # Exact key: upstream SHA + full patch SHA + go version.
 KEY="v1-${EXPECTED_UPSTREAM_SHA}-${PATCH_SHA}-go${GO_VERSION}"
@@ -93,35 +163,61 @@ cache_valid() {
   return 0
 }
 
+LOCK_TOKEN="$$-$(date +%s)-$RANDOM"
+STALE_GUARD="$REAL_CACHE/$KEY.stale-guard"
+LOCK_HELD=0
+
+lock_owner_matches() {
+  [ -d "$LOCK" ] && [ ! -L "$LOCK" ] || return 1
+  owner="$(cat "$LOCK/owner" 2>/dev/null || true)"
+  [ "$owner" = "$LOCK_TOKEN $KEY" ]
+}
+
 acquire_lock() {
   tries=0
   while [ "$tries" -lt 240 ]; do
     if mkdir "$LOCK" 2>/dev/null; then
-      echo "$$ $KEY" > "$LOCK/owner"
+      printf '%s %s\n' "$LOCK_TOKEN" "$KEY" > "$LOCK/owner"
+      LOCK_HELD=1
       return 0
     fi
     if [ -d "$LOCK" ] && [ ! -L "$LOCK" ]; then
-      owner="$(cat "$LOCK/owner" 2>/dev/null || true)"
-      pid="${owner%% *}"
-      stale=0
-      case "$pid" in
-        ''|*[!0-9]*)
-          # Owner file may not be written yet; only treat as stale when old.
-          mtime="$(/usr/bin/stat -f '%m' "$LOCK" 2>/dev/null || echo 0)"
-          now="$(date +%s)"
-          if [ $((now - mtime)) -gt 60 ]; then stale=1; fi
-          ;;
-        *)
-          if ! kill -0 "$pid" 2>/dev/null; then stale=1; fi
-          ;;
-      esac
-      if [ "$stale" -eq 1 ]; then
-        stale_dir="$LOCK.stale.$$"
-        if mv "$LOCK" "$stale_dir" 2>/dev/null; then
-          if [ -f "$stale_dir/owner" ]; then rm -f "$stale_dir/owner"; fi
-          rmdir "$stale_dir" 2>/dev/null || true
+      # Serialize stale-lock reclamation with a short-lived guard directory so
+      # two contenders cannot both declare the lock stale and move away a live
+      # lock acquired by the winner.
+      if mkdir "$STALE_GUARD" 2>/dev/null; then
+        stale=0
+        if [ -d "$LOCK" ] && [ ! -L "$LOCK" ]; then
+          owner="$(cat "$LOCK/owner" 2>/dev/null || true)"
+          tok="${owner%% *}"
+          pid="${tok%%-*}"
+          case "$pid" in
+            ''|*[!0-9]*)
+              mtime="$(/usr/bin/stat -f '%m' "$LOCK" 2>/dev/null || echo 0)"
+              now="$(date +%s)"
+              if [ $((now - mtime)) -gt 60 ]; then stale=1; fi
+              ;;
+            *)
+              if ! kill -0 "$pid" 2>/dev/null; then stale=1; fi
+              ;;
+          esac
+          if [ "$stale" -eq 1 ]; then
+            # Re-read owner immediately before reclaiming; if it changed, a new
+            # owner holds the lock and we must leave it untouched.
+            owner2="$(cat "$LOCK/owner" 2>/dev/null || true)"
+            if [ "$owner2" = "$owner" ]; then
+              stale_dir="$LOCK.stale.$$"
+              if mv "$LOCK" "$stale_dir" 2>/dev/null; then
+                if [ -f "$stale_dir/owner" ]; then rm -f "$stale_dir/owner"; fi
+                rmdir "$stale_dir" 2>/dev/null || true
+              fi
+            fi
+          fi
         fi
-        continue
+        rmdir "$STALE_GUARD" 2>/dev/null || true
+        if [ "$stale" -eq 1 ]; then
+          continue
+        fi
       fi
     fi
     tries=$((tries + 1))
@@ -132,8 +228,12 @@ acquire_lock() {
 }
 
 release_lock() {
-  if [ -d "$LOCK" ] && [ ! -L "$LOCK" ]; then
-    if [ -f "$LOCK/owner" ]; then rm -f "$LOCK/owner"; fi
+  if [ "$LOCK_HELD" -ne 1 ]; then
+    return 0
+  fi
+  LOCK_HELD=0
+  if lock_owner_matches; then
+    rm -f "$LOCK/owner"
     rmdir "$LOCK" 2>/dev/null || true
   fi
 }
@@ -163,13 +263,16 @@ if ! cache_valid; then
 fi
 
 mkdir -p "$ROOT/build"
+# Go's go.work syntax supports double-quoted paths when spaces or special
+# characters are present. Always quote safely using backslash/double-quote escape.
+DST_QUOTED="$(printf '%s' "$DST" | sed 's/\\/\\\\/g; s/"/\\"/g')"
 WORK_TMP="$ROOT/build/go.work.tmp.$$"
 cat > "$WORK_TMP" <<WORK
 go $GO_VERSION
 
 use ..
 
-replace github.com/godot-go/godot-go v0.3.75 => $DST
+replace github.com/godot-go/godot-go v0.3.75 => "$DST_QUOTED"
 WORK
 mv -f "$WORK_TMP" "$ROOT/build/go.work"
 printf 'godot-go patched workspace: %s\n' "$DST"

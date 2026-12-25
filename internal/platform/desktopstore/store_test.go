@@ -973,14 +973,23 @@ func TestSameStoreConcurrentSaveLoadRecover(t *testing.T) {
 		t.Fatalf("initial save: %+v", r)
 	}
 	var wg sync.WaitGroup
-	errs := make(chan string, 32)
+	errs := make(chan string, 64)
+	var okMu sync.Mutex
+	okVals := map[string]bool{}
+	okCount := 0
 	for w := 0; w < 4; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
 			for i := 0; i < 8; i++ {
-				r := s.Save(map[string]string{"v": fmt.Sprintf("%d-%d", w, i)})
-				if !r.OK && r.Status != SaveStatusFrozen {
+				val := fmt.Sprintf("%d-%d", w, i)
+				r := s.Save(map[string]string{"v": val})
+				if r.OK && r.Status == SaveStatusSaved && r.Confirmed {
+					okMu.Lock()
+					okVals[val] = true
+					okCount++
+					okMu.Unlock()
+				} else if !r.OK && r.Status != SaveStatusFrozen {
 					errs <- fmt.Sprintf("save: %+v", r)
 				}
 				_ = s.Load()
@@ -999,9 +1008,15 @@ func TestSameStoreConcurrentSaveLoadRecover(t *testing.T) {
 	for e := range errs {
 		t.Error(e)
 	}
+	if okCount == 0 {
+		t.Fatalf("concurrent saves must include real confirmed writes, got okCount=0")
+	}
 	loaded := s.Load()
 	if !loaded.OK || loaded.Entries["v"] == "" {
 		t.Fatalf("final load invalid after concurrent access: %+v", loaded)
+	}
+	if !okVals[loaded.Entries["v"]] {
+		t.Fatalf("final value %q does not belong to any successful concurrent save (okCount=%d)", loaded.Entries["v"], okCount)
 	}
 	if left := tempLeftovers(t, dir); len(left) != 0 {
 		t.Fatalf("concurrent access left temp files: %v", left)
@@ -1451,9 +1466,23 @@ func TestMarkerClearDirSyncFailureKeepsEvidenceAndFreeze(t *testing.T) {
 		if r2 := s.Save(map[string]string{"v": "3"}); r2.Status != SaveStatusFrozen {
 			t.Fatalf("save after failed recover clear must stay frozen: %+v", r2)
 		}
+		// Simulate process restart right after failed recovery: frozen state
+		// and recoverable pending marker must survive reopen.
+		s.Close()
+		s = newStore(t, dir)
+		if p, d := s.PendingInfo(); !p || d == "" {
+			t.Fatalf("restart after failed recover clear must preserve pending marker: pending=%v digest=%q", p, d)
+		}
+		l := s.Load()
+		if !l.OK || !l.NeedsRecovery || l.Entries["v"] != "2" {
+			t.Fatalf("restart load must stay needs-recovery with v=2: %+v", l)
+		}
+		if r3 := s.Save(map[string]string{"v": "3"}); r3.Status != SaveStatusFrozen {
+			t.Fatalf("save after restart must still stay frozen: %+v", r3)
+		}
 		rec2 := s.Recover()
 		if !rec2.OK || !rec2.Recovered || rec2.Frozen || rec2.Entries["v"] != "2" {
-			t.Fatalf("second recover after fault cleared should unlock: %+v", rec2)
+			t.Fatalf("second recover after restart should unlock: %+v", rec2)
 		}
 		if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 			t.Fatalf("marker should be gone after second recover: %v", err)
@@ -1725,6 +1754,7 @@ func TestLoadCorruptBackupNoticeAndPreexistingMarkerNeverMisattributed(t *testin
 		s := newStore(t, dir)
 		victim := filepath.Join(dir, "victim.json")
 		writeFile(t, victim, `{"schema":1,"savedAt":"x","entries":{"v":"1"}}`)
+		victimBeforeHash := mustHash(t, victim)
 		if err := os.Symlink(victim, filepath.Join(dir, BackupName)); err != nil {
 			t.Fatal(err)
 		}
@@ -1732,8 +1762,8 @@ func TestLoadCorruptBackupNoticeAndPreexistingMarkerNeverMisattributed(t *testin
 		if l.OK || !l.CorruptBackup || l.NoticeTone != "warn" || !strings.Contains(l.Notice, "路径异常") {
 			t.Fatalf("symlink backup must be reported as unsafe read-only: %+v", l)
 		}
-		if mustHash(t, victim) != sha256Hex([]byte(mustRead(t, victim))) {
-			t.Fatal("unreachable")
+		if got := mustHash(t, victim); got != victimBeforeHash {
+			t.Fatalf("symlink backup victim was modified during Load: before=%s after=%s", victimBeforeHash, got)
 		}
 		s.Close()
 	})

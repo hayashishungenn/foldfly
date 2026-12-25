@@ -12,17 +12,24 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
 	"foldfly/internal/platform/desktopstore"
 )
 
+var envReadMu sync.Mutex
+
 // faultInjectionEnabled reads the gate through libc so a test harness that
 // sets the variable in-process (Godot OS.set_environment → setenv) is seen.
 // This file is compiled ONLY with `-tags foldfly_testhooks`; production builds
 // use hooks_disabled.go where the test hooks always refuse.
+// Calls are serialized by envReadMu inside the bridge; host tests must still
+// avoid mutating process environment concurrently with bridge calls.
 func faultInjectionEnabled() bool {
+	envReadMu.Lock()
+	defer envReadMu.Unlock()
 	key := C.CString("FOLDFLY_ALLOW_FAULT_INJECTION")
 	defer C.free(unsafe.Pointer(key))
 	return C.GoString(C.getenv(key)) == "1"
@@ -56,6 +63,9 @@ func (b *FoldFlyBridge) StoreSetFault(stage string) string {
 				if part != "" {
 					want[part] = true
 				}
+			}
+			if len(want) == 0 {
+				return jsonError(fmt.Errorf("故障注入 stage 无效（空操作）: %q", stage))
 			}
 			b.store.SetHook(func(got string) error {
 				if want[got] {

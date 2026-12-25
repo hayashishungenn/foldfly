@@ -349,15 +349,21 @@ func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 		return "", fmt.Errorf("移除已归档待确认标记失败: %w", err)
 	}
 	if herr := s.hook("archive_marker_dir_sync"); herr != nil {
-		// Restore the marker path as a hard link so restart still sees pending.
+		// Restore the marker path as a hard link and sync dir so restart still sees pending.
 		if lerr := os.Link(cand, path); lerr != nil {
 			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复待确认标记: %v (%v)", herr, lerr)
+		}
+		if serr := syncDir(s.dir); serr != nil {
+			return filepath.Base(cand), fmt.Errorf("同步标记归档失败，恢复待确认标记后目录同步仍失败: %v (%v)", herr, serr)
 		}
 		return "", fmt.Errorf("同步标记归档失败，已恢复待确认标记: %w", herr)
 	}
 	if err := syncDir(s.dir); err != nil {
 		if lerr := os.Link(cand, path); lerr != nil {
 			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复待确认标记: %v (%v)", err, lerr)
+		}
+		if serr := syncDir(s.dir); serr != nil {
+			return filepath.Base(cand), fmt.Errorf("同步标记归档失败，恢复待确认标记后目录同步仍失败: %v (%v)", err, serr)
 		}
 		return "", fmt.Errorf("同步标记归档失败，已恢复待确认标记: %w", err)
 	}
@@ -589,6 +595,13 @@ func (s *Store) RestoreBackup() RecoverResult {
 	if werr := writeExclusiveFile(tmp, bakRaw); werr != nil {
 		dropConflict()
 		res.Error = "写入恢复临时文件失败: " + werr.Error()
+		return res
+	}
+	// Verify temporary file bytes BEFORE displacing the existing main save.
+	if tEx, tRaw, tUnsafe, tErr := safeRead(tmp, MaxLoadBytes); !tEx || tUnsafe != "" || tErr != nil || !bytes.Equal(tRaw, bakRaw) {
+		_ = os.Remove(tmp)
+		dropConflict()
+		res.Error = "恢复临时文件回读校验失败，未替换主存档"
 		return res
 	}
 	if verr := s.hook("restore_rename"); verr != nil {

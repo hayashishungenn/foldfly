@@ -140,11 +140,15 @@ func _test_safe_workspace_gate(root: String, root_real: String, token: String) -
 	DirAccess.make_dir_absolute(outside_target)
 	_write(outside_target.path_join("keep.txt"), "outside-keep")
 	var link_path := root.path_join("gate_link")
-	OS.execute("/bin/ln", ["-s", outside_target, link_path], [], true)
-	_check(SafeWorkspace._is_link(link_path), "gate synthetic symlink created inside owned workspace")
+	var ln_out: Array = []
+	var ln_rc := OS.execute("/bin/ln", ["-s", outside_target, link_path], ln_out, true)
+	_check(ln_rc == 0 and SafeWorkspace._is_link(link_path), "gate synthetic symlink created inside owned workspace")
+	# Use the non-mutating validator for sensitive OS paths ('/' and HOME) so
+	# a regression in remove_tree can never touch real user directories.
+	for bad_path in ["/", OS.get_environment("HOME")]:
+		var vr: Dictionary = SafeWorkspace.validate_for_removal(bad_path, root_real, token)
+		_check(not bool(vr.get("ok", true)), "safe validator rejects sensitive path without deleting: " + bad_path)
 	var reject_cases := [
-		["/", root_real, token],
-		[OS.get_environment("HOME"), root_real, token],
 		[root + "/../" + root.get_file(), root_real, token],
 		[sentinel_dir, root_real, token],
 		[link_path, root_real, token],
@@ -158,13 +162,24 @@ func _test_safe_workspace_gate(root: String, root_real: String, token: String) -
 		_check(not bool(res.get("ok", true)), "safe gate rejects unsafe deletion target: " + str(rc[0]))
 	_check(_read(sentinel_dir.path_join("keep.txt")) == "sentinel-keep" and _read(outside_target.path_join("keep.txt")) == "outside-keep", "rejected deletions left synthetic sentinels untouched")
 	_check(SafeWorkspace._is_link(link_path) and not _is_link(sentinel_dir), "rejected symlink deletion left link + target untouched")
+	# Exclusive no-follow marker creation must refuse a pre-existing symlink
+	# without truncating or modifying its target.
+	var m_victim := sentinel_dir.path_join("marker-victim.txt")
+	_write(m_victim, "marker-victim-keep")
+	var m_link := root.path_join("marker_link.json")
+	var m_ln_rc := OS.execute("/bin/ln", ["-s", m_victim, m_link], [], true)
+	_check(m_ln_rc == 0 and SafeWorkspace._is_link(m_link), "marker symlink created")
+	var mw: Dictionary = SafeWorkspace._write_exclusive_nofollow(m_link, "{\"bad\":true}")
+	_check(not bool(mw.get("ok", true)), "exclusive no-follow marker write refused symlink")
+	_check(_read(m_victim) == "marker-victim-keep", "marker symlink target untouched")
 	# A second owned workspace with a symlink child: cleanup must unlink the
 	# symlink itself, never recurse into its target.
 	var ws2: Dictionary = SafeWorkspace.create("symlink-clean")
 	_check(bool(ws2.get("ok", false)), "second safe workspace created")
 	if bool(ws2.get("ok", false)):
 		var r2 := str(ws2.get("root", ""))
-		OS.execute("/bin/ln", ["-s", outside_target, r2.path_join("inside_link")], [], true)
+		var ln2_rc := OS.execute("/bin/ln", ["-s", outside_target, r2.path_join("inside_link")], [], true)
+		_check(ln2_rc == 0 and SafeWorkspace._is_link(r2.path_join("inside_link")), "inside symlink created for cleanup test")
 		var cr: Dictionary = SafeWorkspace.remove_tree(r2, str(ws2.get("real", "")), str(ws2.get("token", "")))
 		_check(bool(cr.get("ok", false)), "owned workspace with symlink child cleaned safely: " + str(cr.get("error", "")))
 		_check(not DirAccess.dir_exists_absolute(r2) and not SafeWorkspace._is_link(r2), "owned workspace root removed")

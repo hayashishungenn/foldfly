@@ -187,6 +187,11 @@ type Store struct {
 // the lock state. Lock contention never blocks the UI: the store becomes
 // read-only with a clear reason. Call Load() to read entries.
 func Open(dir string) *Store {
+	if dir != "" {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+	}
 	s := &Store{dir: dir, Now: func() time.Time { return time.Now().UTC() }}
 	if dir == "" {
 		s.readOnly = true
@@ -894,7 +899,12 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 			// Not a clean, verified pre-publish failure: keep the durable marker
 			// (reinstall as evidence if cleanup removed it) and freeze memory.
 			if s.markerAbsentLocked() {
-				_ = s.reinstallPendingMarkerLocked(markerRaw)
+				if !s.reinstallPendingMarkerLocked(markerRaw) {
+					if detail != "" {
+						detail += "；"
+					}
+					detail += "重装待确认标记失败"
+				}
 			}
 			reason := detail
 			if !unchanged {
@@ -945,15 +955,21 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 				return res
 			}
 			// A marker path exists although this attempt did not install it:
-			// never delete unknown evidence; freeze conservatively.
-			s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: entriesDigest(entries), rawSHA256: sha256Hex(raw), fromMarker: true}
+			// never delete or misattribute unknown evidence; reload the actual
+			// on-disk marker and freeze conservatively.
+			s.loadPendingMarkerLocked()
+			if s.pending == nil {
+				s.pending = &pendingPublish{markerCorrupt: true, markerErr: "写入时发现既有标记但回读失败，保守冻结", fromMarker: true}
+			}
 			res.Status = SaveStatusFrozen
 			res.Published = false
 			res.MainChanged = false
 			res.NeedsRecovery = true
 			res.Frozen = true
-			res.EntriesDigest = entriesDigest(entries)
-			res.Error = "待确认保存标记写入失败但磁盘存在标记，写入已冻结（主存档与备份未修改）: " + merr.Error()
+			if s.pending != nil && !s.pending.markerCorrupt {
+				res.EntriesDigest = s.pending.entriesDigest
+			}
+			res.Error = "待确认保存标记写入失败但磁盘存在既有标记，写入已冻结（主存档与备份未修改）: " + merr.Error()
 			s.fillHashes(&res, mainPath, backupPath)
 			return res
 		}
@@ -1139,7 +1155,9 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	// publish unconfirmed/frozen so the next start cannot bypass it silently.
 	if cleaned, detail := s.removePendingMarkerConfirmedLocked(markerRaw); !cleaned {
 		if s.markerAbsentLocked() {
-			_ = s.reinstallPendingMarkerLocked(markerRaw)
+			if !s.reinstallPendingMarkerLocked(markerRaw) {
+				detail += "；重装待确认标记失败"
+			}
 		}
 		return s.markUnconfirmed(&res, entries, raw, "主存档已写入并核对一致，但待确认标记清理失败（写入冻结，故障证据保留）: "+detail)
 	}
@@ -1230,7 +1248,9 @@ func (s *Store) Recover() RecoverResult {
 	mRaw := s.pendingMarkerRawLocked()
 	if cleaned, detail := s.removePendingMarkerConfirmedLocked(mRaw); !cleaned {
 		if s.markerAbsentLocked() {
-			_ = s.reinstallPendingMarkerLocked(mRaw)
+			if !s.reinstallPendingMarkerLocked(mRaw) {
+				detail += "；重装待确认标记失败"
+			}
 		}
 		res.Error = "主档摘要已一致，但清理待确认标记失败，继续保持写入冻结: " + detail
 		return res

@@ -310,6 +310,12 @@ func TestGuardPanicInvalidatesCaches(t *testing.T) {
 	if tok == "" || len(b.MeshVertices(tok)) == 0 {
 		t.Fatalf("mesh setup failed: %+v", mesh)
 	}
+	fly := jsonMap(t, b.Fly(`{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15}`))
+	smeta := jsonMap(t, b.SamplesMeta())
+	srev, _ := smeta["revision"].(string)
+	if fly["ok"] != true || srev == "" || len(b.SamplesChunk(0, 1, srev)) == 0 {
+		t.Fatalf("fly setup failed: fly=%+v meta=%+v", fly, smeta)
+	}
 	out := b.guard(func() string {
 		panic("injected-guard-panic")
 	})
@@ -320,8 +326,23 @@ func TestGuardPanicInvalidatesCaches(t *testing.T) {
 	if len(b.MeshVertices(tok)) != 0 || !strings.Contains(b.MeshMeta(), `"ok":false`) {
 		t.Fatal("guard panic left stale mesh cache valid")
 	}
-	if !strings.Contains(b.SamplesMeta(), `"ok":false`) {
-		t.Fatal("guard panic left stale samples meta valid")
+	if len(b.SamplesChunk(0, 1, srev)) != 0 || !strings.Contains(b.SamplesMeta(), `"ok":false`) {
+		t.Fatal("guard panic left stale samples cache valid")
+	}
+	// Read-only guard panic must NOT wipe newer valid caches.
+	mesh2 := jsonMap(t, b.FoldMesh(`{"planeId":"dart","paperId":"a4"}`))
+	tok2, _ := mesh2["token"].(string)
+	if tok2 == "" {
+		t.Fatalf("mesh2 setup failed: %+v", mesh2)
+	}
+	roOut := jsonMap(t, b.guardReadOnly(func() string {
+		panic("readonly-panic")
+	}))
+	if roOut["ok"] != false || roOut["invalidated"] == true {
+		t.Fatalf("guardReadOnly panic response wrong: %+v", roOut)
+	}
+	if len(b.MeshVertices(tok2)) == 0 {
+		t.Fatal("guardReadOnly panic must not invalidate valid mesh cache")
 	}
 }
 
@@ -330,6 +351,9 @@ func TestStaleRequestCannotInvalidateNewer(t *testing.T) {
 	b := testBridge()
 	mesh := jsonMap(t, b.FoldMesh(`{"planeId":"dart","paperId":"a4"}`))
 	tok, _ := mesh["token"].(string)
+	if mesh["ok"] != true || tok == "" {
+		t.Fatalf("mesh setup failed: %+v", mesh)
+	}
 	seqOld := b.nextRequestSeq()
 	seqNew := b.nextRequestSeq()
 	stale := jsonMap(t, b.failRequest(seqOld, os.ErrInvalid))
@@ -349,14 +373,55 @@ func TestStaleRequestCannotInvalidateNewer(t *testing.T) {
 	// Concurrent FoldMesh/Fly smoke under -race: every response must be valid
 	// JSON and stale results must never leave corrupted buffers.
 	var wg sync.WaitGroup
+	errs := make(chan string, 32)
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_ = b.FoldMesh(`{"planeId":"dart","paperId":"a4"}`)
-			_ = b.Fly(`{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15}`)
-			_ = b.FoldState(`{"planeId":"dart","paperId":"a4","upToStep":0}`)
+			for _, raw := range []string{
+				b.FoldMesh(`{"planeId":"dart","paperId":"a4"}`),
+				b.Fly(`{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15}`),
+				b.FoldState(`{"planeId":"dart","paperId":"a4","upToStep":0}`),
+			} {
+				var m map[string]any
+				if err := json.Unmarshal([]byte(raw), &m); err != nil {
+					errs <- fmt.Sprintf("invalid JSON from concurrent call: %v (%q)", err, raw)
+				}
+			}
 		}(i)
 	}
 	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+}
+
+func TestNoRecoveryClearsRecoveredEntries(t *testing.T) {
+	entries := map[string]string{"v": "1"}
+	d := digestOfEntries(entries)
+	out := persistOutcomeFromRecover(desktopstore.RecoverResult{
+		OK:            true,
+		Recovered:     false,
+		Entries:       entries,
+		EntriesDigest: d,
+		MainSHA256:    "abc",
+	})
+	if out.Status != "no_recovery" || !out.OK || out.RecoveredEntries != nil {
+		t.Fatalf("no_recovery must clear unverified RecoveredEntries: %+v", out)
+	}
+	// ok_false with otherwise valid fields must stay unconfirmed/frozen.
+	outBad := persistOutcomeFromRecover(desktopstore.RecoverResult{
+		OK:                    false,
+		Recovered:             true,
+		MatchesPending:        true,
+		Entries:               entries,
+		EntriesDigest:         d,
+		ExpectedEntriesDigest: d,
+		MainSHA256:            "abc",
+		ExpectedMainSHA256:    "abc",
+	})
+	if outBad.OK || outBad.Confirmed || !outBad.Frozen || !outBad.NeedsRecovery || outBad.RecoveredEntries != nil {
+		t.Fatalf("ok_false must fail closed: %+v", outBad)
+	}
 }

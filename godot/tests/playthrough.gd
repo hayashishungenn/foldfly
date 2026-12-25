@@ -179,7 +179,7 @@ func _check_layout(tag: String) -> void:
 	for b in _visible_buttons():
 		var r: Rect2 = (b as Button).get_global_rect()
 		count += 1
-		_check(r.size.x > 8.0 and r.size.y >= 40.0, "%s button %s size %s >= 44 target" % [tag, b.name, str(r.size)])
+		_check(r.size.x > 8.0 and r.size.y >= 40.0, "%s button %s size %s >= 40px min target" % [tag, b.name, str(r.size)])
 		if _in_scroll(b):
 			# ScrollContainer content may extend past the viewport and scroll.
 			_check(r.position.x >= -1.0 and r.end.x <= vp.x + 2.0, "%s scroll button %s fits width %s: %s" % [tag, b.name, str(vp), str(r)])

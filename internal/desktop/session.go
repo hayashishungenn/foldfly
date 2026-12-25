@@ -673,6 +673,10 @@ func (s *Session) loadHistory() {
 		s.quarantineWholeHistory(raw, "历史记录文件过大")
 		return
 	}
+	if hasDuplicateTopLevelKeys(raw) {
+		s.quarantineWholeHistory(raw, "历史记录顶层存在重复键")
+		return
+	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &top); err != nil || top == nil {
 		s.quarantineWholeHistory(raw, "历史记录 JSON 损坏")
@@ -731,6 +735,41 @@ func (s *Session) loadHistory() {
 	default:
 		s.quarantineWholeHistory(raw, fmt.Sprintf("不支持的历史记录版本 %d，原样只读保留", env.Version))
 	}
+}
+
+// hasDuplicateTopLevelKeys detects duplicate keys in the root JSON object
+// without rejecting valid legacy/quarantined nested payloads that may contain
+// null tokens or older schemas.
+func hasDuplicateTopLevelKeys(raw string) bool {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	d, ok := tok.(json.Delim)
+	if !ok || d != '{' {
+		return false
+	}
+	seen := map[string]struct{}{}
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return false
+		}
+		if _, dup := seen[key]; dup {
+			return true
+		}
+		seen[key] = struct{}{}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 func (s *Session) quarantineWholeHistory(raw, reason string) {
@@ -1771,10 +1810,18 @@ func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
 				res.Published = false
 				res.MainChanged = false
 				res.Confirmed = false
-				res.Frozen = false
-				res.NeedsRecovery = false
-				if res.Error == "" {
-					res.Error = "保存结果状态矛盾：saved 但 OK/Confirmed 不成立，按失败回滚处理"
+				if res.Frozen || res.NeedsRecovery {
+					res.Frozen = true
+					res.NeedsRecovery = true
+					if res.Error == "" {
+						res.Error = "保存结果状态矛盾：saved 却带冻结/恢复标记，保守保持写入冻结"
+					}
+				} else {
+					res.Frozen = false
+					res.NeedsRecovery = false
+					if res.Error == "" {
+						res.Error = "保存结果状态矛盾：saved 但 OK/Confirmed 不成立，按失败回滚处理"
+					}
 				}
 			}
 		}
@@ -1815,12 +1862,17 @@ func normalizePersistOutcome(res PersistOutcome) PersistOutcome {
 		}
 	case "frozen":
 		res.OK = false
-		res.Published = false
-		res.MainChanged = false
 		res.Confirmed = false
 		res.NeedsRecovery = true
 		res.Frozen = true
-		if res.Error == "" {
+		if res.Published || res.MainChanged {
+			res.Status = "unconfirmed"
+			res.Published = true
+			res.MainChanged = true
+			if res.Error == "" {
+				res.Error = "存档写入已冻结且包含发布痕迹，按未确认冻结处理并保留发布证据"
+			}
+		} else if res.Error == "" {
 			res.Error = "存档写入处于冻结状态，需要重新核对或恢复"
 		}
 	case "recovered":
@@ -1989,13 +2041,9 @@ func (s *Session) Act(a Action) (Outcome, error) {
 }
 
 func (s *Session) expectedPersistDigest() string {
-	if s.persistExpected != "" {
-		return s.persistExpected
-	}
-	if s.persistFrozen {
-		return s.persistInfo.EntriesDigest
-	}
-	return ""
+	// Only trust the independently recorded digest captured at freeze time;
+	// never allow a failed reload's persistInfo.EntriesDigest to supply it.
+	return s.persistExpected
 }
 
 // activeFlightID returns the flight whose authoritative samples may be shown
@@ -2868,13 +2916,22 @@ func (s *Session) advanceFold(target int) {
 	s.subOp = 0
 	next := draft.Snapshot{Step: target, SubOp: 0, Edits: map[string]draft.Edit{}}
 	for k, o := range s.adjustments {
-		// Preserve recorded fold quality/edit metadata when it still exists.
+		// Preserve recorded fold quality/edit metadata (including zero scores).
 		e, ok := s.draftHist.Cursor.Edits[k]
-		if !ok || e.Score <= 0 {
+		if !ok || e.Score < 0 {
 			e = draft.Edit{Score: 1}
 		}
 		e.Offset = &draft.Offset{AX: o.AX, AY: o.AY, BX: o.BX, BY: o.BY}
 		next.Edits[k] = e
+	}
+	// Preserve offset-free scores on steps strictly before target.
+	for k, e := range s.draftHist.Cursor.Edits {
+		var step, sub int
+		if _, err := fmt.Sscanf(k, "%d:%d", &step, &sub); err == nil && step < target {
+			if _, exists := next.Edits[k]; !exists {
+				next.Edits[k] = e
+			}
+		}
 	}
 	hist := draft.PushHistory(s.draftHist, draft.SnapshotAt(s.draftHist.Cursor, next, nil))
 	if hist.Cursor.Step == target && hist.Cursor.SubOp == 0 {

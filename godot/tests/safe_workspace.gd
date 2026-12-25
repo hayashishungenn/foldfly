@@ -133,12 +133,9 @@ static func create(tag: String) -> Dictionary:
 			"token": tok, "root": real, "base": base, "uid": uid,
 		}
 		var marker_path := real.path_join(MARKER_NAME)
-		var f := FileAccess.open(marker_path, FileAccess.WRITE)
-		if f == null:
-			return {"ok": false, "error": "无法写入测试目录标记"}
-		f.store_string(JSON.stringify(marker))
-		f.flush()
-		f.close()
+		var wr := _write_exclusive_nofollow(marker_path, JSON.stringify(marker))
+		if not bool(wr.get("ok", false)):
+			return {"ok": false, "error": "无法安全写入测试目录标记: " + str(wr.get("error", ""))}
 		if _is_link(marker_path):
 			return {"ok": false, "error": "测试目录标记是符号链接"}
 		var chk := _read_json(marker_path)
@@ -146,6 +143,22 @@ static func create(tag: String) -> Dictionary:
 			return {"ok": false, "error": "测试目录标记回读校验失败"}
 		return {"ok": true, "root": real, "real": real, "base": base, "token": tok, "uid": uid}
 	return {"ok": false, "error": "无法创建唯一测试目录"}
+
+static func _write_exclusive_nofollow(path: String, content: String) -> Dictionary:
+	# Exclusive, no-follow creation via kernel O_CREAT|O_EXCL|O_NOFOLLOW so a
+	# concurrent symlink or pre-existing file at marker_path cannot be
+	# truncated or overwritten.
+	var b64 := Marshalls.utf8_to_base64(content)
+	var py := "import base64, os, sys\np, d = sys.argv[1], base64.b64decode(sys.argv[2])\nflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)\nfd = os.open(p, flags, 0o600)\ntry:\n    view = memoryview(d)\n    while view:\n        n = os.write(fd, view)\n        view = view[n:]\n    os.fsync(fd)\nfinally:\n    os.close(fd)\n"
+	var r := _exec("/usr/bin/python3", ["-c", py, path, b64])
+	if int(r.code) != 0:
+		return {"ok": false, "error": str(r.text)}
+	return {"ok": true}
+
+static func validate_for_removal(path: String, expected_real: String, expected_token: String) -> Dictionary:
+	# Non-mutating public validation entry so tests can verify rejection of
+	# sensitive paths (e.g. '/' or HOME) without passing them to remove_tree.
+	return _validate_for_removal(path, expected_real, expected_token)
 
 static func _read_json(path: String) -> Dictionary:
 	if _is_link(path) or not FileAccess.file_exists(path):
@@ -238,15 +251,13 @@ static func remove_tree(path: String, expected_real: String, expected_token: Str
 	if not bool(v.get("ok", false)):
 		return v
 	var root := str(v.get("root", ""))
-	var r := _remove_contents(root, root, 0)
-	if not bool(r.get("ok", false)):
-		return r
-	if _is_link(root):
-		return {"ok": false, "error": "清理前根目录变成符号链接，停止"}
-	if DirAccess.remove_absolute(root) != OK:
-		var rr := _exec("/bin/rmdir", [root])
-		if int(rr.code) != 0:
-			return {"ok": false, "error": "无法移除测试根目录: " + root + " (" + str(rr.text) + ")"}
+	# Descriptor-relative, no-follow recursive deletion so a concurrent
+	# same-user symlink swap after validation cannot escape the root.
+	var py_src := "import os, stat, sys\nroot = sys.argv[2]\ndef rm_dir_fd(dir_fd, depth):\n    if depth > 64:\n        raise RuntimeError('depth limit exceeded')\n    for name in os.listdir(dir_fd):\n        if name in ('.', '..'):\n            continue\n        if '/' in name or name == '':\n            raise RuntimeError('invalid dir entry: ' + name)\n        st = os.lstat(name, dir_fd=dir_fd)\n        if stat.S_ISLNK(st.st_mode):\n            os.unlink(name, dir_fd=dir_fd)\n        elif stat.S_ISDIR(st.st_mode):\n            sub_fd = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dir_fd)\n            try:\n                rm_dir_fd(sub_fd, depth + 1)\n            finally:\n                os.close(sub_fd)\n            os.rmdir(name, dir_fd=dir_fd)\n        else:\n            os.unlink(name, dir_fd=dir_fd)\ndir_fd = os.open(root, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0))\ntry:\n    rm_dir_fd(dir_fd, 0)\nfinally:\n    os.close(dir_fd)\nos.rmdir(root)\n"
+	var b64 := Marshalls.utf8_to_base64(py_src)
+	var r := _exec("/usr/bin/python3", ["-c", "import base64,sys;exec(base64.b64decode(sys.argv[1]).decode('utf-8'))", b64, root])
+	if int(r.code) != 0:
+		return {"ok": false, "error": "安全清理失败: " + str(r.text)}
 	if _is_dir(root) or _is_link(root):
 		return {"ok": false, "error": "测试根目录清理后仍存在: " + root}
 	return {"ok": true, "removed": root}
