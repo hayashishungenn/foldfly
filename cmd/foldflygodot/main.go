@@ -904,6 +904,9 @@ func (b *FoldFlyBridge) StoreStatus() string {
 // adapter tests and tooling.
 func (b *FoldFlyBridge) StoreSave(entriesJSON string) string {
 	return b.guard(func() string {
+		b.mu.Lock()
+		startGen := b.storeGeneration
+		b.mu.Unlock()
 		entries := map[string]string{}
 		if err := strictjson.DecodeWithLimits(trimSpace(entriesJSON), &entries, desktopstore.MaxSaveBytes, 32); err != nil {
 			return jsonString(desktopstore.SaveResult{OK: false, Error: "存档 entries JSON 无效: " + err.Error()})
@@ -912,6 +915,9 @@ func (b *FoldFlyBridge) StoreSave(entriesJSON string) string {
 		defer b.mu.Unlock()
 		if b.store == nil {
 			return jsonString(desktopstore.SaveResult{OK: false, Error: "存档存储尚未打开"})
+		}
+		if b.storeGeneration != startGen {
+			return jsonString(desktopstore.SaveResult{OK: false, Error: "存档库已切换或关闭，拒绝迟到的直接保存请求"})
 		}
 		return jsonString(b.store.Save(entries))
 	})
@@ -922,19 +928,27 @@ func (b *FoldFlyBridge) StoreSave(entriesJSON string) string {
 // input invalidates all caches and drops the session (no stale buffers).
 func (b *FoldFlyBridge) SessionNew(storageJSON string) string {
 	return b.guard(func() string {
+		b.mu.Lock()
+		startGen := b.storeGeneration
+		b.mu.Unlock()
 		entries := map[string]string{}
 		if trimmed := trimSpace(storageJSON); trimmed != "" && trimmed != "{}" {
 			if err := strictjson.DecodeWithLimits(trimmed, &entries, desktopstore.MaxSaveBytes, 32); err != nil {
 				b.mu.Lock()
-				b.invalidateAllLocked()
-				b.session = nil
-				b.sessionStoreGen = 0
+				if b.storeGeneration == startGen {
+					b.invalidateAllLocked()
+					b.session = nil
+					b.sessionStoreGen = 0
+				}
 				b.mu.Unlock()
 				return jsonInvalidated(fmt.Errorf("存档快照 JSON 无效: %w", err))
 			}
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		if b.storeGeneration != startGen {
+			return jsonInvalidated(fmt.Errorf("存档库已切换或关闭，拒绝迟到的会话初始化请求"))
+		}
 		b.invalidateAllLocked()
 		b.session = desktop.NewSession(game.NewMemStorageFrom(entries))
 		b.sessionStoreGen = b.storeGeneration
@@ -1033,6 +1047,8 @@ func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
 			b.mu.Unlock()
 			return jsonInvalidated(fmt.Errorf("界面动作 JSON 无效: %w", err))
 		}
+		globalKernelMu.Lock()
+		defer globalKernelMu.Unlock()
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if b.session == nil {

@@ -104,7 +104,7 @@ godot-check:
 # Windows desktop export (W6). GODOT_BIN must point at the Godot 4.8
 # console binary; export templates for 4.8.stable.mono must be installed
 # under %APPDATA%/Godot/export_templates/4.8.stable.mono.
-godot-export:
+godot-export: godot-bridge
 	bash -c 'mkdir -p build/desktop && "$$GODOT_BIN" --headless --path godot --export-release "Windows Desktop" "$(CURDIR)/build/desktop/FoldFly.exe"'
 
 # --- macOS arm64 desktop bridge (2026-12-24) -------------------------------
@@ -178,24 +178,40 @@ godot-test-macos:
 	if [ "$$rc" -eq 0 ]; then $(MAKE) godot-probe-main-macos || rc=$$?; fi; \
 	if [ "$$rc" -eq 0 ]; then $(MAKE) godot-storage-test-macos || rc=$$?; fi; \
 	if [ "$$rc" -eq 0 ]; then $(MAKE) godot-playthrough-macos || rc=$$?; fi; \
-	$(MAKE) godot-bridge-macos || { if [ "$$rc" -eq 0 ]; then rc=$$?; fi; }; \
+	restore_rc=0; $(MAKE) godot-bridge-macos || restore_rc=$$?; \
+	if [ "$$restore_rc" -ne 0 ]; then \
+		echo "ERROR: clean bridge restore failed (rc=$$restore_rc)" >&2; \
+		if [ "$$rc" -eq 0 ]; then rc=$$restore_rc; fi; \
+	fi; \
 	exit "$$rc"
 
 # macOS app + DMG (ad-hoc signed; no Developer ID/notarization certificate is
 # available, so Gatekeeper distribution limits are reported honestly).
-# Product version 0.7.0 (realigned from legacy 1.x dev series: 1.5.0 -> 0.6.0),
-# internal monotonic build number 7.
+# Product version 0.7.1 (pure fixes/hardening/tests on top of 0.7.0),
+# internal monotonic build number 8.
 godot-export-macos: godot-bridge-macos
-	@if grep -aq 'injected-%s' godot/extensions/libfoldfly-darwin-arm64.dylib; then echo "ERROR: refusing to export with test-hook bridge"; exit 1; fi
-	rm -rf build/desktop-macos/FoldFly.app
-	mkdir -p build/desktop-macos
-	"$(GODOT_MACOS)" --headless --path godot --export-release "macOS" "$(CURDIR)/build/desktop-macos/FoldFly.app"
-	codesign --verify --deep --strict build/desktop-macos/FoldFly.app
+	@set -eu; \
+	grep -aq 'FOLDFLY_CLEAN_BRIDGE' godot/extensions/libfoldfly-darwin-arm64.dylib || { echo "ERROR: clean bridge marker missing"; exit 1; }; \
+	if grep -aq 'injected-%s' godot/extensions/libfoldfly-darwin-arm64.dylib; then echo "ERROR: refusing to export with test-hook bridge"; exit 1; fi; \
+	mkdir -p build/desktop-macos; \
+	STAGE_APP="build/desktop-macos/.FoldFly.app.stage.$$$$.app"; \
+	PREV_APP="build/desktop-macos/.FoldFly.app.prev.$$$$.app"; \
+	trap 'rm -rf "$$STAGE_APP"' EXIT; \
+	"$(GODOT_MACOS)" --headless --path godot --export-release "macOS" "$(CURDIR)/$$STAGE_APP"; \
+	codesign --verify --deep --strict "$$STAGE_APP"; \
+	if [ -e build/desktop-macos/FoldFly.app ]; then mv build/desktop-macos/FoldFly.app "$$PREV_APP"; fi; \
+	if mv "$$STAGE_APP" build/desktop-macos/FoldFly.app; then \
+		rm -rf "$$PREV_APP"; \
+		trap - EXIT; \
+	else \
+		if [ -e "$$PREV_APP" ] && [ ! -e build/desktop-macos/FoldFly.app ]; then mv "$$PREV_APP" build/desktop-macos/FoldFly.app; fi; \
+		exit 1; \
+	fi
 
 godot-dmg-macos: godot-export-macos
 	@set -eu; \
-	OUT_DMG="build/desktop-macos/FoldFly-macOS-arm64-v0.7.0.dmg"; \
-	TMP_DMG="build/desktop-macos/.FoldFly-macOS-arm64-v0.7.0.tmp.$$$$.dmg"; \
+	OUT_DMG="build/desktop-macos/FoldFly-macOS-arm64-v0.7.1.dmg"; \
+	TMP_DMG="build/desktop-macos/.FoldFly-macOS-arm64-v0.7.1.tmp.$$$$.dmg"; \
 	STAGE="$$(mktemp -d)"; \
 	trap 'rm -rf "$$STAGE" "$$TMP_DMG"' EXIT; \
 	cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; \

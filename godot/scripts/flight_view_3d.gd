@@ -447,6 +447,9 @@ func _gui_input(event: InputEvent) -> void:
 		_orbit_pitch = clampf(_orbit_pitch + d.y * 0.004, -0.15, 0.9)
 		showcase()
 
+func cancel_drag() -> void:
+	_dragging = false
+
 # --- launch preview (non-committing Go samples) ---------------------------
 func set_preview_path(points: Array) -> void:
 	_preview_count = points.size()

@@ -146,7 +146,11 @@ case "$CACHE_MODE" in
 esac
 tree_manifest_sha() {
   dir="$1"
-  (cd "$dir" && find . -type f -name '*.go' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
+  if [ -n "$(find "$dir" -type l -print -quit)" ]; then
+    echo "unsafe cache tree contains symlink: $dir" >&2
+    return 1
+  fi
+  (cd "$dir" && find . -type f ! -name '.foldfly-patched' -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | awk '{print $1}')
 }
 
 # Exact key: upstream SHA + full patch SHA + go version.
@@ -226,6 +230,8 @@ acquire_lock() {
         rm -f "$STALE_GUARD/pid" 2>/dev/null || true
         rmdir "$STALE_GUARD" 2>/dev/null || true
         if [ "$stale" -eq 1 ]; then
+          tries=$((tries + 1))
+          sleep 0.1
           continue
         fi
       elif [ -d "$STALE_GUARD" ] && [ ! -L "$STALE_GUARD" ]; then
@@ -243,11 +249,16 @@ acquire_lock() {
             ;;
         esac
         if [ "$gstale" -eq 1 ]; then
-          gdir="$STALE_GUARD.stale.$$"
-          if mv "$STALE_GUARD" "$gdir" 2>/dev/null; then
-            rm -f "$gdir/pid" 2>/dev/null || true
-            rmdir "$gdir" 2>/dev/null || true
+          gpid2="$(cat "$STALE_GUARD/pid" 2>/dev/null || true)"
+          if [ "$gpid2" = "$gpid" ]; then
+            gdir="$STALE_GUARD.stale.$$"
+            if mv "$STALE_GUARD" "$gdir" 2>/dev/null; then
+              rm -f "$gdir/pid" 2>/dev/null || true
+              rmdir "$gdir" 2>/dev/null || true
+            fi
           fi
+          tries=$((tries + 1))
+          sleep 0.1
           continue
         fi
       fi

@@ -362,8 +362,19 @@ func _test_real_process_locks(dir: String) -> void:
 	var stop := ctl.path_join("stop")
 	var pid := OS.create_process(OS.get_executable_path(), ["--headless", "--path", project_path, "--script", script_path, "--", sdir, ready, stop])
 	_check(pid > 0, "spawned lock holder process")
-	_check(_poll_file(ready, 8000), "holder process ready")
+	if pid <= 0:
+		return
+	var ready_ok := _poll_file(ready, 8000)
+	_check(ready_ok, "holder process ready")
+	if not ready_ok:
+		OS.kill(pid)
+		return
 	var ready_info := _json(_read(ready))
+	var holder_pid := int(ready_info.get("pid", -1))
+	_check(holder_pid == pid, "holder pid matches spawned process: spawned=%d ready=%d" % [pid, holder_pid])
+	if holder_pid != pid:
+		OS.kill(pid)
+		return
 	_check(ready_info.get("locked", false) == true and ready_info.get("backend", "") == "flock", "holder acquired OS lock: " + str(ready_info))
 	var lock_path := sdir.path_join(LOCK_NAME)
 	var lock_ino := _inode_of(lock_path)
@@ -377,13 +388,13 @@ func _test_real_process_locks(dir: String) -> void:
 	_check(refused.get("ok", true) == false and refused.get("published", true) == false, "read-only process save refused")
 	_check(_json(_read(sdir.path_join(SAVE_NAME))).get("entries", {}).get("seed", "") == "1", "holder main not modified by contender")
 	_check(FileAccess.file_exists(lock_path), "active lock file not unlinked by contender")
-	# Kill the holder process with SIGKILL (simulated crash): OS releases flock.
-	OS.kill(int(ready_info.get("pid", pid)))
+	# Kill ONLY our verified spawned child PID (simulated crash): OS releases flock.
+	OS.kill(pid)
 	var waited := 0
-	while waited < 5000 and _pid_alive(int(ready_info.get("pid", pid))):
+	while waited < 5000 and _pid_alive(pid):
 		OS.delay_msec(20)
 		waited += 20
-	_check(not _pid_alive(int(ready_info.get("pid", pid))), "holder process killed")
+	_check(not _pid_alive(pid), "holder process killed")
 	_check(FileAccess.file_exists(lock_path) and _inode_of(lock_path) == lock_ino, "lock file remains after holder crash with same inode")
 	var after := _json(str(bridge.store_open(sdir)))
 	_check(after.get("locked", false) == true, "new process acquires lock after holder crash: " + str(after))
@@ -402,10 +413,22 @@ func _test_real_process_locks(dir: String) -> void:
 	_check(_poll_file(stop2 + ".result", 6000), "second holder finished cleanly (result file)")
 	var holder_result := _json(_read(stop2 + ".result"))
 	_check(holder_result.get("ok", false) == true and holder_result.get("published", false) == true, "holder save succeeded: " + str(holder_result))
-	# Give the holder a moment to Close() its handle and exit; the OS lock
-	# releases on close/exit and the file stays in place (never unlinked).
-	OS.delay_msec(150)
-	var after2 := _json(str(bridge.store_open(sdir)))
+	# Wait boundedly for the holder process to exit and release the OS lock
+	# (never rely on a fixed sleep; verify the same lock inode is re-acquired).
+	var wait2 := 0
+	while wait2 < 5000 and _pid_alive(pid2):
+		OS.delay_msec(20)
+		wait2 += 20
+	var after2 := {}
+	var lock_wait := 0
+	while lock_wait < 5000:
+		after2 = _json(str(bridge.store_open(sdir)))
+		if after2.get("locked", false) == true:
+			break
+		bridge.store_close()
+		OS.delay_msec(20)
+		lock_wait += 20
+	_check(_inode_of(lock_path) == lock_ino, "lock inode unchanged after holder clean exit")
 	_check(after2.get("locked", false) == true, "lock released after holder clean exit: " + str(after2))
 	_check(after2.get("entries", {}).get("writer", "") == "holder", "holder save visible after clean exit")
 	bridge.store_close()

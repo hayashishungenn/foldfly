@@ -57,6 +57,12 @@ func set_target(t: Dictionary) -> void:
 	drag_active = false
 	queue_redraw()
 
+func cancel_drag() -> void:
+	if drag_active:
+		drag_active = false
+		drag_cancelled.emit()
+		queue_redraw()
+
 func clear_data() -> void:
 	layers = []
 	layer_groups = []

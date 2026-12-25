@@ -1665,6 +1665,10 @@ func _test_persistence_fail_closed_ui() -> void:
 	_check(bool(main._persist_frozen), "UI keeps freeze on contradictory saved outcome")
 	main._persist_frozen = true
 	main._apply_persistence({"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": "x", "error": ""}, "persistFrozen": false, "needsRecovery": false})
+	_check(bool(main._persist_frozen), "UI keeps freeze when recovered entries_digest is not 64-char hex (U03)")
+	main._persist_frozen = true
+	var good_digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	main._apply_persistence({"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": ""}, "persistFrozen": false, "needsRecovery": false})
 	_check(not bool(main._persist_frozen), "UI clears freeze only on fully confirmed recovered outcome")
 	main._persist_frozen = false
 	main._save_warning = ""

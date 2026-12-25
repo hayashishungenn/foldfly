@@ -167,6 +167,7 @@ type pendingPublish struct {
 type Store struct {
 	dir        string
 	lock       *FileLock
+	dirInfo    os.FileInfo
 	locked     bool
 	readOnly   bool
 	lockErr    string
@@ -247,8 +248,22 @@ func Open(dir string) *Store {
 	}
 	s.lock = fl
 	s.locked = true
+	if di, diErr := os.Stat(dir); diErr == nil {
+		s.dirInfo = di
+	}
 	s.loadPendingMarkerLocked()
 	return s
+}
+
+func (s *Store) dirIdentityOKLocked() bool {
+	if s.dirInfo == nil {
+		return true
+	}
+	cur, err := os.Stat(s.dir)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(s.dirInfo, cur)
 }
 
 // Close releases the OS lock (unlock + close). The lock file itself is kept so
@@ -475,8 +490,14 @@ func (s *Store) corruptArchiveName() string {
 			return cand
 		}
 	}
-	s.seq++
-	return filepath.Join(s.dir, fmt.Sprintf("foldfly_save.corrupt-%d-u%d.json", stamp, s.seq))
+	for attempt := 0; attempt < 1000; attempt++ {
+		s.seq++
+		cand := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.corrupt-%d-u%d.json", stamp, s.seq))
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
+			return cand
+		}
+	}
+	return filepath.Join(s.dir, fmt.Sprintf("foldfly_save.corrupt-%d-u%d-%d.json", stamp, os.Getpid(), s.now().UnixNano()))
 }
 
 // Load reads the current save (or one-generation backup fallback) without
@@ -527,6 +548,12 @@ func (s *Store) loadLocked() OpenResult {
 		LockError:  s.lockErr,
 		Backend:    s.backend,
 		LegacyLock: s.legacyLock,
+	}
+	if !s.dirIdentityOKLocked() {
+		res.ReadOnly = true
+		res.Notice = "存档目录身份发生变化（可能被重命名或替换），拒绝读取与写入"
+		res.NoticeTone = "warn"
+		return res
 	}
 	mainPath := s.savePath()
 	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
@@ -784,6 +811,11 @@ func (s *Store) Save(entries map[string]string) SaveResult {
 		s.fillHashes(&res, s.savePath(), s.backupPath())
 		return res
 	}
+	if !s.dirIdentityOKLocked() {
+		res.Status = SaveStatusFailed
+		res.Error = "存档目录身份发生变化（可能被重命名或替换），拒绝写入"
+		return res
+	}
 	if !s.locked {
 		res.Status = SaveStatusReadOnly
 		if s.lockErr != "" {
@@ -880,48 +912,61 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	// explicit verify/accept/restore decision; a pre-publish failure removes
 	// the marker so the untouched main/backup are not falsely frozen.
 	markerWritten := false
+	mainDisplaced := false
+	backupDisplaced := false
 	var markerRaw []byte
 	sameAsPreflight := func() bool {
 		return sameFileBytes(mainPath, mainExists, mainRaw) && sameFileBytes(backupPath, bakExists, bakRaw)
 	}
 	preFail := func(msg string) SaveResult {
 		if markerWritten {
-			cleaned, detail := s.removePendingMarkerConfirmedLocked(markerRaw)
+			// Check byte equality BEFORE removing the durable marker so a
+			// failed rollback never drops the recovery barrier (S01).
 			unchanged := sameAsPreflight()
-			if cleaned && s.markerAbsentLocked() && unchanged {
-				markerWritten = false
-				res.Status = SaveStatusFailed
-				res.Published = false
-				res.MainChanged = false
-				res.Frozen = false
-				res.NeedsRecovery = false
-				res.Error = msg
-				s.fillHashes(&res, mainPath, backupPath)
-				return res
-			}
-			// Not a clean, verified pre-publish failure: keep the durable marker
-			// (reinstall as evidence if cleanup removed it) and freeze memory.
-			if s.markerAbsentLocked() {
-				if !s.reinstallPendingMarkerLocked(markerRaw) {
-					if detail != "" {
-						detail += "；"
+			if unchanged && !mainDisplaced && !backupDisplaced {
+				cleaned, detail := s.removePendingMarkerConfirmedLocked(markerRaw)
+				unchangedAfter := sameAsPreflight()
+				if cleaned && s.markerAbsentLocked() && unchangedAfter {
+					markerWritten = false
+					res.Status = SaveStatusFailed
+					res.Published = false
+					res.MainChanged = false
+					res.Frozen = false
+					res.NeedsRecovery = false
+					res.Error = msg
+					s.fillHashes(&res, mainPath, backupPath)
+					return res
+				}
+				if s.markerAbsentLocked() {
+					if !s.reinstallPendingMarkerLocked(markerRaw) {
+						if detail != "" {
+							detail += "；"
+						}
+						detail += "重装待确认标记失败（仅内存冻结）"
 					}
-					detail += "重装待确认标记失败"
 				}
-			}
-			reason := detail
-			if !unchanged {
+				reason := detail
+				if !unchangedAfter {
+					if reason != "" {
+						reason += "；"
+					}
+					reason += "主存档或备份字节与写入前不一致"
+				}
 				if reason != "" {
-					reason += "；"
+					msg += "；预发布失败未能确认清理/回滚（写入冻结）: " + reason
 				}
-				reason += "主存档或备份字节与写入前不一致"
-			}
-			if reason != "" {
-				msg += "；预发布失败未能确认清理/回滚（写入冻结）: " + reason
+			} else {
+				reason := "主存档或备份字节与写入前不一致，保留待确认标记"
+				if mainDisplaced {
+					reason = "原损坏主存档已移位且未能回滚（见 Archived），保留待确认标记"
+				} else if backupDisplaced {
+					reason = "原备份已改动且未能回滚，保留待确认标记"
+				}
+				msg += "；预发布失败且回滚未证实（写入冻结）: " + reason
 			}
 			res.Status = SaveStatusFrozen
 			res.Published = false
-			res.MainChanged = false
+			res.MainChanged = mainDisplaced
 			res.NeedsRecovery = true
 			res.Frozen = true
 			res.EntriesDigest = entriesDigest(entries)
@@ -991,8 +1036,9 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 			s.fillHashes(&res, mainPath, backupPath)
 			return res
 		}
-		if s.markerAbsentLocked() {
-			_ = s.reinstallPendingMarkerLocked(mraw)
+		markerRetained := !strings.Contains(detail, "无法恢复标记证据") && !s.markerAbsentLocked()
+		if !markerRetained && s.markerAbsentLocked() {
+			markerRetained = s.reinstallPendingMarkerLocked(mraw)
 		}
 		reason := detail
 		if cleaned && !unchanged {
@@ -1006,7 +1052,11 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		res.NeedsRecovery = true
 		res.Frozen = true
 		res.EntriesDigest = entriesDigest(entries)
-		res.Error = "待确认保存标记目录同步失败且无法确认清理，写入已冻结（主存档与备份未修改，标记证据保留）: " + merr.Error()
+		evNote := "磁盘标记证据已保留"
+		if !markerRetained {
+			evNote = "未能确认磁盘标记存在，仅内存冻结"
+		}
+		res.Error = "待确认保存标记目录同步失败且无法确认清理，写入已冻结（主存档与备份未修改，" + evNote + "）: " + merr.Error()
 		if reason != "" {
 			res.Error += "；" + reason
 		}
@@ -1031,6 +1081,7 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		notes := []string{}
 		if archivedPath != "" {
 			if rerr := os.Rename(archivedPath, mainPath); rerr != nil {
+				mainDisplaced = true
 				notes = append(notes, "原损坏主存档回滚失败（保留于 "+filepath.Base(archivedPath)+"）")
 				res.Archived = filepath.Base(archivedPath)
 			} else {
@@ -1040,9 +1091,11 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		if rotatedBackup {
 			if bakExists {
 				if rerr := writeDirectAtomic(backupPath, bakRaw); rerr != nil {
+					backupDisplaced = true
 					notes = append(notes, "原备份回滚失败: "+rerr.Error())
 				}
 			} else if rerr := os.Remove(backupPath); rerr != nil && !os.IsNotExist(rerr) {
+				backupDisplaced = true
 				notes = append(notes, "移除刚生成的备份失败: "+rerr.Error())
 			}
 		}
@@ -1076,9 +1129,14 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 			return preFail("损坏主存档归档失败，未覆盖主存档: " + err.Error())
 		}
 		archivePath := s.corruptArchiveName()
-		if err := os.Rename(mainPath, archivePath); err != nil {
+		if err := os.Link(mainPath, archivePath); err != nil {
 			cleanupTmp()
-			return preFail("损坏主存档归档失败，未覆盖主存档: " + err.Error())
+			return preFail("损坏主存档归档失败（不覆盖已有证据），未覆盖主存档: " + err.Error())
+		}
+		if err := os.Remove(mainPath); err != nil {
+			_ = os.Remove(archivePath)
+			cleanupTmp()
+			return preFail("损坏主存档归档失败（移除原主档失败），未覆盖主存档: " + err.Error())
 		}
 		archivedPath = archivePath
 		res.Archived = filepath.Base(archivePath)
@@ -1193,6 +1251,10 @@ func (s *Store) Recover() RecoverResult {
 		res.ExpectedEntriesDigest = s.pending.entriesDigest
 		res.ExpectedMainSHA256 = s.pending.rawSHA256
 	}
+	if !s.dirIdentityOKLocked() {
+		res.Error = "存档目录身份发生变化（可能被重命名或替换），拒绝核对恢复"
+		return res
+	}
 	mainPath := s.savePath()
 	backupPath := s.backupPath()
 	if bExists, braw, bUnsafe, bErr := safeRead(backupPath, MaxLoadBytes); bExists && bUnsafe == "" && bErr == nil {
@@ -1248,11 +1310,18 @@ func (s *Store) Recover() RecoverResult {
 		res.Error = fmt.Sprintf("主存档字节与待确认写入不一致（期望 %s，实际 %s）；业务内容可能相同但元数据/尾随字节不同，继续保持写入冻结，原备份保留", s.pending.rawSHA256, res.MainSHA256)
 		return res
 	}
+	// Re-verify exact main bytes immediately before lifting the freeze so an
+	// external change between initial read and marker removal cannot unlock (S08).
+	if !sameFileBytes(mainPath, true, mainRaw) {
+		res.MatchesPending = false
+		res.Error = "核对期间主存档发生外部变化，继续保持写入冻结"
+		return res
+	}
 	mRaw := s.pendingMarkerRawLocked()
 	if cleaned, detail := s.removePendingMarkerConfirmedLocked(mRaw); !cleaned {
 		if s.markerAbsentLocked() {
 			if !s.reinstallPendingMarkerLocked(mRaw) {
-				detail += "；重装待确认标记失败"
+				detail += "；重装待确认标记失败（仅内存冻结）"
 			}
 		}
 		res.Error = "主档摘要已一致，但清理待确认标记失败，继续保持写入冻结: " + detail

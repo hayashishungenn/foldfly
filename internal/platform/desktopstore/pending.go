@@ -243,16 +243,16 @@ func (s *Store) removePendingMarkerConfirmedLocked(markerRaw []byte) (cleaned bo
 	if syncErr != nil {
 		restored := s.reinstallPendingMarkerLocked(markerRaw)
 		if restored {
-			return false, "同步待确认标记删除失败，已保留标记证据: " + syncErr.Error()
+			return false, "同步待确认标记删除失败，磁盘待确认标记证据已恢复: " + syncErr.Error()
 		}
-		return false, "同步待确认标记删除失败且无法恢复标记证据: " + syncErr.Error()
+		return false, "同步待确认标记删除失败且无法恢复标记证据（仅内存冻结）: " + syncErr.Error()
 	}
 	if !s.markerAbsentLocked() {
 		restored := s.reinstallPendingMarkerLocked(markerRaw)
 		if restored {
-			return false, "无法确认待确认标记已删除，已保留标记证据"
+			return false, "无法确认待确认标记已删除，磁盘待确认标记证据已保留"
 		}
-		return false, "无法确认待确认标记已删除"
+		return false, "无法确认待确认标记已删除且未能保留磁盘证据（仅内存冻结）"
 	}
 	return true, ""
 }
@@ -344,6 +344,11 @@ func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 	if err := os.Link(path, cand); err != nil {
 		return "", fmt.Errorf("归档待确认标记失败（不覆盖已有证据）: %w", err)
 	}
+	// Make the archive link durable before removing the active marker path.
+	if err := syncDir(s.dir); err != nil {
+		_ = os.Remove(cand)
+		return "", fmt.Errorf("同步归档链接目录失败，活动待确认标记保留: %w", err)
+	}
 	if err := os.Remove(path); err != nil {
 		_ = os.Remove(cand)
 		return "", fmt.Errorf("移除已归档待确认标记失败: %w", err)
@@ -351,7 +356,7 @@ func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 	if herr := s.hook("archive_marker_dir_sync"); herr != nil {
 		// Restore the marker path as a hard link and sync dir so restart still sees pending.
 		if lerr := os.Link(cand, path); lerr != nil {
-			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复待确认标记: %v (%v)", herr, lerr)
+			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复活动待确认标记（仅归档 %s 存在，冻结未解除）: %v (%v)", filepath.Base(cand), herr, lerr)
 		}
 		if serr := syncDir(s.dir); serr != nil {
 			return filepath.Base(cand), fmt.Errorf("同步标记归档失败，恢复待确认标记后目录同步仍失败: %v (%v)", herr, serr)
@@ -360,7 +365,7 @@ func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 	}
 	if err := syncDir(s.dir); err != nil {
 		if lerr := os.Link(cand, path); lerr != nil {
-			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复待确认标记: %v (%v)", err, lerr)
+			return filepath.Base(cand), fmt.Errorf("同步标记归档失败且无法恢复活动待确认标记（仅归档 %s 存在，冻结未解除）: %v (%v)", filepath.Base(cand), err, lerr)
 		}
 		if serr := syncDir(s.dir); serr != nil {
 			return filepath.Base(cand), fmt.Errorf("同步标记归档失败，恢复待确认标记后目录同步仍失败: %v (%v)", err, serr)
@@ -418,6 +423,10 @@ func (s *Store) AcceptCurrent() RecoverResult {
 	res.ExpectedEntriesDigest, res.ExpectedMainSHA256 = s.pending.entriesDigest, s.pending.rawSHA256
 	if !s.locked || s.readOnlyLocked() {
 		res.Error = "只读模式，无法接受当前主档"
+		return res
+	}
+	if !s.dirIdentityOKLocked() {
+		res.Error = "存档目录身份发生变化（可能被重命名或替换），拒绝接受当前主档"
 		return res
 	}
 	mainPath, backupPath := s.savePath(), s.backupPath()
@@ -527,6 +536,10 @@ func (s *Store) RestoreBackup() RecoverResult {
 	res.ExpectedEntriesDigest, res.ExpectedMainSHA256 = s.pending.entriesDigest, s.pending.rawSHA256
 	if !s.locked || s.readOnlyLocked() {
 		res.Error = "只读模式，无法恢复备份"
+		return res
+	}
+	if !s.dirIdentityOKLocked() {
+		res.Error = "存档目录身份发生变化（可能被重命名或替换），拒绝恢复备份"
 		return res
 	}
 	mainPath, backupPath := s.savePath(), s.backupPath()

@@ -247,8 +247,16 @@ func _ready() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or what == NOTIFICATION_APPLICATION_FOCUS_OUT:
 		# Cancel in-progress drags on focus loss so macOS never leaves stuck
-		# pointer/charge states when switching windows or Mission Control.
+		# pointer/charge states when switching windows or Mission Control (U01).
 		_fold_dragging = false
+		if _fold_canvas != null and _fold_canvas.has_method("cancel_drag"):
+			_fold_canvas.cancel_drag()
+		if _fold_mesh_view != null and _fold_mesh_view.has_method("cancel_drag"):
+			_fold_mesh_view.cancel_drag()
+		if _launch_view != null and _launch_view.has_method("cancel_drag"):
+			_launch_view.cancel_drag()
+		if _flight_view != null and _flight_view.has_method("cancel_drag"):
+			_flight_view.cancel_drag()
 		if _charge_pad != null and _charge_pad.has_method("reset_state"):
 			_charge_pad.reset_state()
 
@@ -293,10 +301,18 @@ func _init_session() -> void:
 	_persistence = {}
 	_store_choice_armed = ""
 	var opened := _json(str(bridge.store_open(_save_dir())))
-	var opened_ok: bool = bool(opened.get("ok", false))
-	var locked: bool = bool(opened.get("locked", false))
-	_read_only = (not locked) or bool(opened.get("read_only", true)) or (not opened_ok)
+	var raw_ok = opened.get("ok", null)
+	var raw_locked = opened.get("locked", null)
+	var raw_ro = opened.get("read_only", null)
+	var opened_bool_ok: bool = typeof(raw_ok) == TYPE_BOOL and typeof(raw_locked) == TYPE_BOOL and (not opened.has("read_only") or typeof(raw_ro) == TYPE_BOOL)
+	var opened_ok: bool = opened_bool_ok and raw_ok == true
+	var locked: bool = opened_bool_ok and raw_locked == true
+	var opened_ro: bool = (typeof(raw_ro) != TYPE_BOOL) or (raw_ro == true)
+	_read_only = (not locked) or opened_ro or (not opened_ok)
 	_lock_warning = str(opened.get("lock_error", ""))
+	if not opened_bool_ok:
+		var type_why := "store_open 返回字段类型无效，已强制只读保护"
+		_lock_warning = type_why if _lock_warning == "" else _lock_warning + "；" + type_why
 	if not opened_ok:
 		var why := "存档读取无效或路径异常，当前仅只读查看，禁止写入"
 		var notice := str(opened.get("notice", ""))
@@ -980,6 +996,15 @@ func _json(raw: String) -> Dictionary:
 		return {"ok": false, "error": "无法解析内核返回数据"}
 	return parsed
 
+func _is_hex64(s: String) -> bool:
+	if s.length() != 64:
+		return false
+	for i in range(64):
+		var c := s.unicode_at(i)
+		if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+			return false
+	return true
+
 func _apply_persistence(res: Dictionary) -> void:
 	var raw_p = res.get("persistence", null)
 	var p: Dictionary = raw_p if typeof(raw_p) == TYPE_DICTIONARY else {}
@@ -1001,7 +1026,9 @@ func _apply_persistence(res: Dictionary) -> void:
 	var recovered := bool(p.get("recovered", false))
 	var perr := str(p.get("error", ""))
 	var frozen_flag: bool = bool(p.get("frozen", false)) or bool(p.get("needs_recovery", false)) or res_frozen
-	var recovered_confirmed: bool = status == "recovered" and ok and recovered and confirmed and perr == "" and not frozen_flag and str(p.get("entries_digest", "")) != ""
+	var raw_digest = p.get("entries_digest", null)
+	var valid_digest: bool = typeof(raw_digest) == TYPE_STRING and _is_hex64(str(raw_digest))
+	var recovered_confirmed: bool = status == "recovered" and ok and recovered and confirmed and perr == "" and not frozen_flag and valid_digest
 	if recovered_confirmed:
 		_persist_frozen = false
 	elif status == "saved":
