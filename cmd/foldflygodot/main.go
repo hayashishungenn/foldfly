@@ -61,16 +61,16 @@ import (
 	"github.com/godot-go/godot-go/pkg/log"
 )
 
+// globalKernelMu serializes Go kernel calls that use package-level scratch
+// state (geomunion etc.) across ALL bridge instances in this process.
+var globalKernelMu sync.Mutex
+
 // FoldFlyBridge is the scene-side handle. It embeds NodeImpl so GDScript
 // can parent it anywhere in the tree.
 type FoldFlyBridge struct {
 	NodeImpl
 
 	mu sync.Mutex
-	// kernelMu serializes Go kernel calls that use package-level scratch
-	// state (geomunion etc.) across concurrent bridge callers; request
-	// sequence checks still reject stale results that finish late.
-	kernelMu sync.Mutex
 	// legacy W1 probe state
 	launch      godot.LaunchSnapshot
 	meshRev     string
@@ -389,8 +389,8 @@ func (b *FoldFlyBridge) I18nCatalog(lang string) string {
 func (b *FoldFlyBridge) FoldState(requestJSON string) string {
 	seq := b.nextRequestSeq()
 	return b.guardSeq(seq, func() string {
-		b.kernelMu.Lock()
-		defer b.kernelMu.Unlock()
+		globalKernelMu.Lock()
+		defer globalKernelMu.Unlock()
 		req, err := godot.DecodeFoldRequest(requestJSON)
 		if err != nil {
 			return b.failRequest(seq, err)
@@ -417,8 +417,8 @@ func (b *FoldFlyBridge) FoldState(requestJSON string) string {
 func (b *FoldFlyBridge) FoldMesh(requestJSON string) string {
 	seq := b.nextRequestSeq()
 	return b.guardSeq(seq, func() string {
-		b.kernelMu.Lock()
-		defer b.kernelMu.Unlock()
+		globalKernelMu.Lock()
+		defer globalKernelMu.Unlock()
 		req, err := godot.DecodeFoldRequest(requestJSON)
 		if err != nil {
 			return b.failRequest(seq, err)
@@ -552,8 +552,8 @@ func (b *FoldFlyBridge) MeshMeta() string {
 func (b *FoldFlyBridge) Fly(requestJSON string) string {
 	seq := b.nextRequestSeq()
 	return b.guardSeq(seq, func() string {
-		b.kernelMu.Lock()
-		defer b.kernelMu.Unlock()
+		globalKernelMu.Lock()
+		defer globalKernelMu.Unlock()
 		req, err := godot.DecodeFlyRequest(requestJSON)
 		if err != nil {
 			return b.failRequest(seq, err)
@@ -1109,8 +1109,8 @@ func (b *FoldFlyBridge) SessionAction(actionJSON string) string {
 // cursor (the operation about to be performed) at N+1 progress samples.
 func (b *FoldFlyBridge) FoldAnimFrames(requestJSON string) string {
 	return b.guard(func() string {
-		b.kernelMu.Lock()
-		defer b.kernelMu.Unlock()
+		globalKernelMu.Lock()
+		defer globalKernelMu.Unlock()
 		req, err := godot.DecodeFoldRequest(requestJSON)
 		if err != nil {
 			return jsonError(err)
@@ -1130,8 +1130,8 @@ func (b *FoldFlyBridge) FoldAnimFrames(requestJSON string) string {
 // flight, token, history entry or save.
 func (b *FoldFlyBridge) Preview(requestJSON string) string {
 	return b.guard(func() string {
-		b.kernelMu.Lock()
-		defer b.kernelMu.Unlock()
+		globalKernelMu.Lock()
+		defer globalKernelMu.Unlock()
 		req, err := godot.DecodeFlyRequest(requestJSON)
 		if err != nil {
 			return jsonError(err)
@@ -1175,8 +1175,8 @@ func (b *FoldFlyBridge) ThrowControl(anchorX, anchorY, pointerX, pointerY float6
 // mesh from another plane/paper/adjustment set.
 func (b *FoldFlyBridge) FlightMesh(revision string) string {
 	return b.guard(func() string {
-		b.kernelMu.Lock()
-		defer b.kernelMu.Unlock()
+		globalKernelMu.Lock()
+		defer globalKernelMu.Unlock()
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if b.session == nil || b.samplesToken == "" || revision == "" || revision != b.samplesToken {

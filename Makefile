@@ -84,7 +84,7 @@ calibrate-go:
 flight3d-validation:
 	go run $(TOOLS_GCFLAGS) ./cmd/tools/flight3d-validation
 
-e2e-g2:
+e2e-g2: build-wasm
 	npx playwright test --config=playwright.g2.config.ts
 
 e2e-g11: build-app
@@ -169,18 +169,22 @@ godot-playthrough-macos: godot-bridge-test-macos
 	FOLDFLY_REDUCE_MOTION=1 "$(GODOT_MACOS)" --headless --path godot --script res://tests/playthrough.gd
 
 # Run macOS Godot suites sequentially so clean-bridge probes and test-hook
-# suites never race over godot/extensions/libfoldfly-darwin-arm64.dylib, then
-# restore the clean bridge at the end so subsequent runs never inherit hooks.
+# suites never race over godot/extensions/libfoldfly-darwin-arm64.dylib, and
+# always restore the clean bridge even if a suite fails.
 godot-test-macos:
-	$(MAKE) godot-bridge-macos
-	$(MAKE) godot-probe-macos
-	$(MAKE) godot-probe-main-macos
-	$(MAKE) godot-storage-test-macos
-	$(MAKE) godot-playthrough-macos
-	$(MAKE) godot-bridge-macos
+	@set -u; rc=0; \
+	$(MAKE) godot-bridge-macos || exit $$?; \
+	$(MAKE) godot-probe-macos || rc=$$?; \
+	if [ "$$rc" -eq 0 ]; then $(MAKE) godot-probe-main-macos || rc=$$?; fi; \
+	if [ "$$rc" -eq 0 ]; then $(MAKE) godot-storage-test-macos || rc=$$?; fi; \
+	if [ "$$rc" -eq 0 ]; then $(MAKE) godot-playthrough-macos || rc=$$?; fi; \
+	$(MAKE) godot-bridge-macos || { if [ "$$rc" -eq 0 ]; then rc=$$?; fi; }; \
+	exit "$$rc"
 
 # macOS app + DMG (ad-hoc signed; no Developer ID/notarization certificate is
 # available, so Gatekeeper distribution limits are reported honestly).
+# Product version 0.7.0 (realigned from legacy 1.x dev series: 1.5.0 -> 0.6.0),
+# internal monotonic build number 7.
 godot-export-macos: godot-bridge-macos
 	@if grep -aq 'injected-%s' godot/extensions/libfoldfly-darwin-arm64.dylib; then echo "ERROR: refusing to export with test-hook bridge"; exit 1; fi
 	rm -rf build/desktop-macos/FoldFly.app
@@ -190,8 +194,8 @@ godot-export-macos: godot-bridge-macos
 
 godot-dmg-macos: godot-export-macos
 	@set -eu; \
-	OUT_DMG="build/desktop-macos/FoldFly-macOS-arm64-v1.5.0.dmg"; \
-	TMP_DMG="build/desktop-macos/.FoldFly-macOS-arm64-v1.5.0.tmp.$$$$.dmg"; \
+	OUT_DMG="build/desktop-macos/FoldFly-macOS-arm64-v0.7.0.dmg"; \
+	TMP_DMG="build/desktop-macos/.FoldFly-macOS-arm64-v0.7.0.tmp.$$$$.dmg"; \
 	STAGE="$$(mktemp -d)"; \
 	trap 'rm -rf "$$STAGE" "$$TMP_DMG"' EXIT; \
 	cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; \

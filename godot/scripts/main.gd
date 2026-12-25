@@ -221,7 +221,16 @@ func _ready() -> void:
 		return
 	var got_ver := str(bridge.ping())
 	if got_ver != BRIDGE_VERSION:
-		push_warning("FoldFly bridge version mismatch: got %s want %s" % [got_ver, BRIDGE_VERSION])
+		var ver_layer := CanvasLayer.new()
+		ver_layer.name = "BridgeMissingFallback"
+		add_child(ver_layer)
+		var ver_lbl := Label.new()
+		ver_lbl.name = "BridgeMissingLabel"
+		ver_lbl.text = "FoldFly 内核桥版本不匹配（得到 %s，需要 %s），已拒绝加载存档。" % [got_ver, BRIDGE_VERSION]
+		ver_lbl.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
+		ver_layer.add_child(ver_lbl)
+		bridge = null
+		return
 	bridge.name = "Bridge"
 	add_child(bridge)
 	_load_catalog()
@@ -234,6 +243,14 @@ func _ready() -> void:
 	add_child(_auto_timer)
 	if OS.get_environment("FOLDFLY_BRIDGE_PROBE") == "1":
 		_probe_bridge()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_WINDOW_FOCUS_OUT or what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		# Cancel in-progress drags on focus loss so macOS never leaves stuck
+		# pointer/charge states when switching windows or Mission Control.
+		_fold_dragging = false
+		if _charge_pad != null and _charge_pad.has_method("reset_state"):
+			_charge_pad.reset_state()
 
 func _exit_tree() -> void:
 	if _auto_timer != null:
@@ -289,8 +306,13 @@ func _init_session() -> void:
 	_store_backend = str(opened.get("backend", ""))
 	_store_notice = str(opened.get("notice", ""))
 	_store_notice_tone = str(opened.get("notice_tone", "info"))
-	var raw_entries = opened.get("entries", {}) if opened_ok else {}
-	var entries: Dictionary = raw_entries if typeof(raw_entries) == TYPE_DICTIONARY else {}
+	var raw_entries = opened.get("entries", null)
+	if opened_ok and typeof(raw_entries) != TYPE_DICTIONARY:
+		opened_ok = false
+		_read_only = true
+		var bad_why := "store_open 返回了畸形 entries，已强制只读保护"
+		_lock_warning = bad_why if _lock_warning == "" else _lock_warning + "；" + bad_why
+	var entries: Dictionary = raw_entries if (opened_ok and typeof(raw_entries) == TYPE_DICTIONARY) else {}
 	var res := _json(str(bridge.session_new(JSON.stringify(entries))))
 	if not bool(res.get("ok", false)) or typeof(res.get("state", null)) != TYPE_DICTIONARY:
 		_error = str(res.get("error", "会话初始化失败"))
@@ -1087,7 +1109,10 @@ func _act(action: Dictionary, from_playback: bool = false) -> Dictionary:
 	var raw_state = res.get("state", null)
 	if typeof(raw_state) != TYPE_DICTIONARY:
 		_error = "桥返回了无效状态（state 非对象）"
+		_apply_persistence(res)
 		_render_notice()
+		if _current_screen == "flight" or state.get("screen", "") == "flight":
+			_abort_flight_after_error()
 		return {"ok": false, "error": _error}
 	_error = ""
 	_session_meta = res
@@ -1466,8 +1491,8 @@ func _decode_mesh_payload(meta: Dictionary, expected_digest: String = "") -> Dic
 	var vbytes := int(meta.get("vertexBytes", 0))
 	var nbytes := int(meta.get("normalBytes", 0))
 	var ibytes := int(meta.get("indexBytes", 0))
-	if vcount <= 0 or tris <= 0 or vbytes <= 0 or nbytes != vbytes or ibytes <= 0:
-		return {"ok": false, "error": "网格元数据无效"}
+	if vcount <= 0 or tris <= 0 or vcount > 200000 or tris > 200000 or vbytes <= 0 or nbytes != vbytes or ibytes <= 0:
+		return {"ok": false, "error": "网格元数据无效或超出安全上限"}
 	if vbytes != vcount * 3 * 8 or nbytes != vcount * 3 * 8 or ibytes != tris * 3 * 4:
 		return {"ok": false, "error": "网格字节数与顶点/三角形数量不一致"}
 	var verts: PackedByteArray = bridge.mesh_vertices(token)
@@ -1929,7 +1954,10 @@ func _on_auto_tick() -> void:
 	# screen change are stopped by _apply_state/_on_auto_tick guards above.
 	if _is_fold_animating():
 		return
-	_perform_fold_action({"type": "fold_next"}, true, true)
+	var step_res := _perform_fold_action({"type": "fold_next"}, true, true)
+	if not bool(step_res.get("ok", false)):
+		_stop_auto()
+		return
 	if bool(state.get("foldComplete", false)) and not _is_fold_animating():
 		_stop_auto()
 
@@ -2116,8 +2144,12 @@ func _enter_flight_playback(_screen_changed: bool) -> void:
 	if count <= 0 or count > 20000 or width != 14:
 		_refuse_flight_display("飞行样本元数据无效，已拒绝回放")
 		return
-	if str(smeta.get("requestDigest", "")) != str(lf.get("requestDigest", "")) or str(smeta.get("geometryDigest", "")) != str(lf.get("geometryDigest", "")):
-		_refuse_flight_display("飞行样本摘要与权威飞行不一致，已拒绝回放")
+	var sm_req_d := str(smeta.get("requestDigest", ""))
+	var sm_geo_d := str(smeta.get("geometryDigest", ""))
+	var lf_req_d := str(lf.get("requestDigest", ""))
+	var lf_geo_d := str(lf.get("geometryDigest", ""))
+	if sm_req_d == "" or sm_geo_d == "" or lf_req_d == "" or lf_geo_d == "" or sm_req_d != lf_req_d or sm_geo_d != lf_geo_d:
+		_refuse_flight_display("飞行样本摘要缺失或与权威飞行不一致，已拒绝回放")
 		return
 	# Read and validate authoritative samples BEFORE mutating the 3D view.
 	var bytes: PackedByteArray = bridge.samples_chunk(0, count, rev)
@@ -2330,6 +2362,9 @@ class PaperBackground extends Control:
 # =========================================================================
 func _probe_bridge() -> void:
 	var probe = ClassDB.instantiate("FoldFlyBridge")
+	if probe == null:
+		printerr("FoldFly probe failed: FoldFlyBridge instantiation returned null")
+		return
 	var ping: String = probe.ping()
 	probe.set_launch(20.0, 12.0, 1.5, -0.5, 0.1, 0.2, 0.3, 0.4, "legacy-empirical-v7", "digest0")
 	var packed: PackedFloat64Array = probe.get_launch()

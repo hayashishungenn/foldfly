@@ -144,22 +144,30 @@ case "$CACHE_MODE" in
     esac
     ;;
 esac
+tree_manifest_sha() {
+  dir="$1"
+  (cd "$dir" && find . -type f -name '*.go' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')
+}
+
 # Exact key: upstream SHA + full patch SHA + go version.
 KEY="v1-${EXPECTED_UPSTREAM_SHA}-${PATCH_SHA}-go${GO_VERSION}"
 DST="$REAL_CACHE/$KEY"
 READY_MARK="$DST/.foldfly-patched"
 LOCK="$REAL_CACHE/$KEY.lock"
-EXPECTED_MARKER="$(printf 'version=1\nkey=%s\nupstream=%s\npatch=%s\ngo=%s' "$KEY" "$EXPECTED_UPSTREAM_SHA" "$PATCH_SHA" "$GO_VERSION")"
+EXPECTED_MARKER_PREFIX="$(printf 'version=1\nkey=%s\nupstream=%s\npatch=%s\ngo=%s\ntree=' "$KEY" "$EXPECTED_UPSTREAM_SHA" "$PATCH_SHA" "$GO_VERSION")"
 
 cache_valid() {
   [ -d "$DST" ] && [ ! -L "$DST" ] || return 1
   [ "$(/usr/bin/stat -f '%u' "$DST")" = "$UID_NUM" ] || return 1
   [ -f "$READY_MARK" ] && [ ! -L "$READY_MARK" ] || return 1
-  [ "$(cat "$READY_MARK" 2>/dev/null || true)" = "$EXPECTED_MARKER" ] || return 1
   [ -f "$DST/pkg/core/method_bind_callback.go" ] || return 1
   cmp -s "$PATCHED" "$DST/pkg/core/method_bind_callback.go" || return 1
   [ "$(shasum -a 256 "$DST/pkg/core/method_bind_callback.go" | awk '{print $1}')" = "$PATCH_SHA" ] || return 1
   grep -q 'FOLDFLY_GODOTGO_PINNER_PATCH' "$DST/pkg/core/method_bind_callback.go" || return 1
+  cur_tree="$(tree_manifest_sha "$DST")"
+  [ -n "$cur_tree" ] || return 1
+  want_marker="${EXPECTED_MARKER_PREFIX}${cur_tree}"
+  [ "$(cat "$READY_MARK" 2>/dev/null || true)" = "$want_marker" ] || return 1
   return 0
 }
 
@@ -186,6 +194,7 @@ acquire_lock() {
       # two contenders cannot both declare the lock stale and move away a live
       # lock acquired by the winner.
       if mkdir "$STALE_GUARD" 2>/dev/null; then
+        printf '%s\n' "$$" > "$STALE_GUARD/pid" 2>/dev/null || true
         stale=0
         if [ -d "$LOCK" ] && [ ! -L "$LOCK" ]; then
           owner="$(cat "$LOCK/owner" 2>/dev/null || true)"
@@ -214,8 +223,31 @@ acquire_lock() {
             fi
           fi
         fi
+        rm -f "$STALE_GUARD/pid" 2>/dev/null || true
         rmdir "$STALE_GUARD" 2>/dev/null || true
         if [ "$stale" -eq 1 ]; then
+          continue
+        fi
+      elif [ -d "$STALE_GUARD" ] && [ ! -L "$STALE_GUARD" ]; then
+        # Recover an abandoned STALE_GUARD if its owner died or is >30s old.
+        gpid="$(cat "$STALE_GUARD/pid" 2>/dev/null || true)"
+        gstale=0
+        case "$gpid" in
+          ''|*[!0-9]*)
+            gmtime="$(/usr/bin/stat -f '%m' "$STALE_GUARD" 2>/dev/null || echo 0)"
+            gnow="$(date +%s)"
+            if [ $((gnow - gmtime)) -gt 30 ]; then gstale=1; fi
+            ;;
+          *)
+            if ! kill -0 "$gpid" 2>/dev/null; then gstale=1; fi
+            ;;
+        esac
+        if [ "$gstale" -eq 1 ]; then
+          gdir="$STALE_GUARD.stale.$$"
+          if mv "$STALE_GUARD" "$gdir" 2>/dev/null; then
+            rm -f "$gdir/pid" 2>/dev/null || true
+            rmdir "$gdir" 2>/dev/null || true
+          fi
           continue
         fi
       fi
@@ -240,7 +272,9 @@ release_lock() {
 
 if ! cache_valid; then
   acquire_lock || exit 1
-  trap 'release_lock' EXIT INT TERM
+  trap 'release_lock' EXIT
+  trap 'release_lock; exit 130' INT
+  trap 'release_lock; exit 143' TERM
   if ! cache_valid; then
     STAGE="$(mktemp -d "$REAL_CACHE/.stage-$KEY.XXXXXX")"
     /bin/chmod 700 "$STAGE"
@@ -250,6 +284,9 @@ if ! cache_valid; then
     cmp -s "$PATCHED" "$STAGE/pkg/core/method_bind_callback.go" || { echo "staged patch byte compare failed" >&2; exit 1; }
     grep -q 'FOLDFLY_GODOTGO_PINNER_PATCH' "$STAGE/pkg/core/method_bind_callback.go" || { echo "staged patch marker missing" >&2; exit 1; }
     [ "$(shasum -a 256 "$STAGE/pkg/core/method_bind_callback.go" | awk '{print $1}')" = "$PATCH_SHA" ] || { echo "staged patch hash mismatch" >&2; exit 1; }
+    STAGE_TREE_SHA="$(tree_manifest_sha "$STAGE")"
+    [ -n "$STAGE_TREE_SHA" ] || { echo "staged tree manifest empty" >&2; exit 1; }
+    EXPECTED_MARKER="${EXPECTED_MARKER_PREFIX}${STAGE_TREE_SHA}"
     printf '%s' "$EXPECTED_MARKER" > "$STAGE/.foldfly-patched"
     [ "$(cat "$STAGE/.foldfly-patched")" = "$EXPECTED_MARKER" ] || { echo "staged marker read-back failed" >&2; exit 1; }
     if [ -e "$DST" ] || [ -L "$DST" ]; then

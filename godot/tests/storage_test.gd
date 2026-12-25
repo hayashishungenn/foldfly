@@ -999,6 +999,8 @@ func _test_post_publish_corruption_bridge(dir: String) -> void:
 	_check(str(entries2.get("foldfly-workshop-draft-v1", "")) != "" and _read(main_path) == corrupt_raw and _sha_of(bak_path) == pre_main_sha, "post_publish restart preserved corrupt main raw bytes + backup")
 	var s2 := _json(str(bridge.session_new(JSON.stringify(entries2))))
 	_check(s2.get("ok", false) and bool(s2.get("persistFrozen", false)) and bool(s2.get("needsRecovery", false)) and str(s2.get("persistence", {}).get("status", "")) == "frozen" and str(s2.get("saveWarning", "")).contains("冻结"), "restarted session starts write-frozen from durable marker: " + str(s2.get("persistence", {})))
+	var nav2 := _sact({"type": "open_plane", "planeId": "dart"})
+	_check(nav2.get("ok", false) and bool(nav2.get("persistFrozen", false)), "restarted frozen session allows read-only navigation to paper screen")
 	var frozen2 := _sact({"type": "begin_fold"})
 	_check(frozen2.get("ok", true) == false and str(frozen2.get("error", "")).contains("冻结") and bool(frozen2.get("persistFrozen", false)), "restarted frozen session refuses dirty action")
 	_check(_read(main_path) == corrupt_raw and _sha_of(bak_path) == pre_main_sha, "restarted frozen refusal left evidence+backup untouched")

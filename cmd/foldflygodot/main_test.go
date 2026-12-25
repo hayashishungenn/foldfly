@@ -259,6 +259,13 @@ func TestBridgeStoreSessionIdentityIsolation(t *testing.T) {
 	if tokB == "" {
 		t.Fatalf("B mesh setup failed: %+v", meshB)
 	}
+	// Stale A mesh/sample tokens must remain invalid even AFTER B populates caches.
+	if len(b.MeshVertices(oldMeshToken)) != 0 {
+		t.Fatal("stale A mesh token accessed B mesh buffer after B populated cache")
+	}
+	if len(b.SamplesChunk(0, 1, oldSampleRev)) != 0 {
+		t.Fatal("stale A sample token accessed B sample buffer after B populated cache")
+	}
 	closeRes := jsonMap(t, b.StoreClose())
 	if closeRes["ok"] != true || closeRes["session_invalidated"] != true {
 		t.Fatalf("close must invalidate session: %+v", closeRes)
@@ -290,7 +297,7 @@ func hashFileForTest(t *testing.T, path string) string {
 	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return "<missing>"
+		t.Fatalf("hashFileForTest failed reading %s: %v", path, err)
 	}
 	return sha256HexForBridgeTest(raw)
 }

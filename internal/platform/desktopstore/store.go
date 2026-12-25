@@ -532,6 +532,7 @@ func (s *Store) loadLocked() OpenResult {
 	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
 	if mainExists && mainUnsafe != "" {
 		res.OK = false
+		res.ReadOnly = true
 		res.CorruptMain = true
 		res.UnsafePath = true
 		res.Notice = "主存档路径异常（" + mainUnsafe + "），已拒绝读取与写入（原文件保留）"
@@ -576,6 +577,7 @@ func (s *Store) loadLocked() OpenResult {
 			}
 			reason := "损坏（" + err.Error() + "）"
 			res.OK = false
+			res.ReadOnly = true
 			res.CorruptBackup = true
 			res.CorruptMain = mainExists
 			res.NoticeTone = "warn"
@@ -591,6 +593,7 @@ func (s *Store) loadLocked() OpenResult {
 			reason = "读取失败: " + bakErr.Error()
 		}
 		res.OK = false
+		res.ReadOnly = true
 		res.CorruptBackup = true
 		res.CorruptMain = mainExists
 		res.NoticeTone = "warn"

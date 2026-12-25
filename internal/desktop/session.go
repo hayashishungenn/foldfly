@@ -760,10 +760,11 @@ func hasDuplicateTopLevelKeys(raw string) bool {
 		if !ok {
 			return false
 		}
-		if _, dup := seen[key]; dup {
+		canonKey := strings.ToLower(key)
+		if _, dup := seen[canonKey]; dup {
 			return true
 		}
-		seen[key] = struct{}{}
+		seen[canonKey] = struct{}{}
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
 			return false
@@ -2252,6 +2253,10 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		if err = a.only(); err != nil {
 			break
 		}
+		if s.screen != ScreenPaper {
+			err = fmt.Errorf("当前不在选纸界面，禁止重置折叠草稿")
+			break
+		}
 		if _, ok := s.planeInfo(s.planeID); !ok || s.totalSteps == 0 {
 			err = fmt.Errorf("未选择有效机型")
 			break
@@ -2367,8 +2372,8 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		s.applyUndoHistory(h)
 		if err = s.saveDraft(); err == nil {
 			dirty = true
+			s.setNotice("已撤销到上一步（草稿已保存）", "info")
 		}
-		s.setNotice("已撤销到上一步（草稿已保存）", "info")
 	case "fold_redo":
 		if err = a.only(); err != nil {
 			break
@@ -2385,8 +2390,8 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		s.applyUndoHistory(h)
 		if err = s.saveDraft(); err == nil {
 			dirty = true
+			s.setNotice("已重做到下一步（草稿已保存）", "info")
 		}
-		s.setNotice("已重做到下一步（草稿已保存）", "info")
 	case "fold_step":
 		if err = a.only("step"); err != nil {
 			break
@@ -3033,9 +3038,20 @@ func (s *Session) clone() *Session {
 	cp.adjustments = cloneFoldAdjustments(s.adjustments)
 	cp.draftHist = cloneDraftHistory(s.draftHist)
 	cp.history = cloneHistoryRecords(s.history)
-	cp.legacyRaw = append([]json.RawMessage(nil), s.legacyRaw...)
+	if len(s.legacyRaw) > 0 {
+		cp.legacyRaw = make([]json.RawMessage, len(s.legacyRaw))
+		for i, raw := range s.legacyRaw {
+			cp.legacyRaw[i] = append(json.RawMessage(nil), raw...)
+		}
+	}
 	cp.legacyViews = append([]HistorySummary(nil), s.legacyViews...)
-	cp.quarantined = append([]quarantinedRecord(nil), s.quarantined...)
+	if len(s.quarantined) > 0 {
+		cp.quarantined = make([]quarantinedRecord, len(s.quarantined))
+		for i, q := range s.quarantined {
+			q.Raw = append(json.RawMessage(nil), q.Raw...)
+			cp.quarantined[i] = q
+		}
+	}
 	cp.quarantineViews = append([]HistorySummary(nil), s.quarantineViews...)
 	cp.archived = append([]string(nil), s.archived...)
 	if s.lastFlight != nil {

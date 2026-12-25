@@ -552,11 +552,11 @@ func (s *Store) RestoreBackup() RecoverResult {
 	res.BackupSHA256 = bakHash
 	// Preserve the current main (conflict/corrupt evidence) before replacing it.
 	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
-	if mainExists && mainUnsafe != "" {
+	if mainUnsafe != "" {
 		res.Error = "主存档路径异常（" + mainUnsafe + "），拒绝覆盖"
 		return res
 	}
-	if mainExists && mainErr != nil {
+	if mainErr != nil {
 		res.Error = "读取当前主存档失败，无法保留证据，拒绝恢复: " + mainErr.Error()
 		return res
 	}
