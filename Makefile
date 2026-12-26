@@ -142,7 +142,7 @@ godot-test-macos:
 
 # macOS app + DMG (ad-hoc signed; no Developer ID/notarization certificate is
 # available, so Gatekeeper distribution limits are reported honestly).
-# Standalone desktop 0.8.0, build 11.
+# Standalone desktop 0.8.1, build 12.
 godot-export-macos: godot-bridge-macos
 	@$(BRIDGE_LOCK) sh -c 'set -eu; \
 	./scripts/bridge-artifact-macos.sh guard-export; \
@@ -182,8 +182,8 @@ godot-export-macos: godot-bridge-macos
 
 godot-dmg-macos: godot-export-macos
 	@set -eu; \
-	OUT_DMG="build/desktop-macos/FoldFly-macOS-arm64-v0.8.0.dmg"; \
-	TMP_DMG="build/desktop-macos/.FoldFly-macOS-arm64-v0.8.0.tmp.$$$$.dmg"; \
+	OUT_DMG="build/desktop-macos/FoldFly-macOS-arm64-v0.8.1.dmg"; \
+	TMP_DMG="build/desktop-macos/.FoldFly-macOS-arm64-v0.8.1.tmp.$$$$.dmg"; \
 	STAGE="$$(mktemp -d)"; \
 	trap 'rm -rf "$$STAGE" "$$TMP_DMG"' EXIT; \
 	cp -R build/desktop-macos/FoldFly.app "$$STAGE/"; \

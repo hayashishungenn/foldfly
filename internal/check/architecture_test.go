@@ -30,7 +30,7 @@ func TestDesktopBoundaries(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if dep == "syscall/js" {
+				if dep == "syscall/js" || (strings.HasPrefix(rel, "internal/desktop/") && strings.HasPrefix(dep, "github.com/godot-go/")) {
 					t.Errorf("%s imports %s", rel, dep)
 				}
 				if strings.HasPrefix(rel, "internal/game/") && (dep == "foldfly/internal/aero" || dep == "foldfly/internal/flight") {

@@ -37,7 +37,6 @@ const PLANE_NOTES := {
 
 var bridge: Object
 var catalog := {}
-var i18n := {}
 var state := {}
 var _session_meta := {}
 var _planes_by_id := {}
@@ -297,11 +296,6 @@ func _load_catalog() -> void:
 				_papers_by_id[id] = item
 			else:
 				_grades_by_id[id] = item
-	var i18n_res := _json(str(bridge.i18n_catalog("zh")))
-	# 009-1 #3: require a real JSON boolean, never bool("false") == true.
-	var i18n_ok = i18n_res.get("ok", null)
-	if typeof(i18n_ok) == TYPE_BOOL and i18n_ok == true and typeof(i18n_res.get("dictionary", null)) == TYPE_DICTIONARY:
-		i18n = i18n_res.get("dictionary", {})
 
 func _save_dir() -> String:
 	var env_dir := OS.get_environment("FOLDFLY_SAVE_DIR")
@@ -2326,9 +2320,6 @@ func _process(delta: float) -> void:
 func get_state() -> Dictionary:
 	return state.duplicate(true)
 
-func get_screen() -> String:
-	return _current_screen
-
 func get_debug_snapshot() -> Dictionary:
 	var fold_summary := {}
 	if _fold_canvas != null:
@@ -2401,12 +2392,6 @@ func get_debug_snapshot() -> Dictionary:
 		"charge_active": _charge_pad.dragging if _charge_pad != null else false,
 		"state": state.duplicate(true),
 	}
-
-func get_playback_view() -> Control:
-	return _flight_view
-
-func get_node_named(node_name: String) -> Node:
-	return find_child(node_name, true, false)
 
 # =========================================================================
 # Paper background (作业本方格纸)

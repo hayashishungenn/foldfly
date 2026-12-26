@@ -328,7 +328,7 @@ func (s *Session) startDaily(planeID string) error {
 	s.angle, s.speed = 20, 15
 	s.wind, s.crosswind = ch.Wind.Head, ch.Wind.Cross
 	s.lastFlight = nil
-	s.cancelToken()
+	s.cancelSettlement()
 	s.daily = &dailyRun{Challenge: ch, StartedAt: now.Format(time.RFC3339Nano)}
 	s.screen = ScreenPaper
 	return nil
@@ -348,7 +348,7 @@ func (s *Session) leaveDaily() {
 // records are written.
 func (s *Session) openDaily() {
 	if s.lastFlight != nil && !s.lastFlight.Settled {
-		s.cancelToken()
+		s.cancelSettlement()
 	}
 	s.lastFlight = nil
 	s.leaveDaily()

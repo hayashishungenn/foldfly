@@ -1,6 +1,6 @@
 // Command sim-samples runs the fixed flight sample set through the unified
-// internal/flight pipeline and prints JSON suitable for cross-entry comparison
-// (native Go vs browser WASM vs the frozen TS baseline). It never writes
+// internal/flight pipeline and prints JSON suitable for comparison
+// against the frozen sample baseline. It never writes
 // records or changes fixtures.
 package main
 

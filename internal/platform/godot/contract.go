@@ -29,8 +29,7 @@ const (
 	SampleFieldSpec = "t,px,py,pz,pitch,psi,phi,vx,vy,vz,alpha,beta,cl,cd"
 )
 
-// Throw input bounds are the gameplay contract shared with the web app
-// (cmd/foldflyapp sliders and internal/game/throwcontrol).
+// Throw input bounds are shared with internal/game/throwcontrol.
 const (
 	MinAngle     = 0.0
 	MaxAngle     = 75.0
@@ -41,7 +40,7 @@ const (
 )
 
 // OffsetInput is the JSON-facing crease offset (fractions of sheet width /
-// height). Field names match the web controller's adjustment payload.
+// height).
 type OffsetInput struct {
 	AX float64 `json:"ax"`
 	AY float64 `json:"ay"`
@@ -60,7 +59,7 @@ type FoldRequest struct {
 }
 
 // FlyRequest is the complete immutable input of one scored flight. Geometry
-// is resolved from the same embedded plane programs the web app uses; the
+// is resolved from the embedded plane programs; the
 // bridge never accepts caller-supplied aero parameters.
 type FlyRequest struct {
 	PlaneID     string                 `json:"planeId"`
@@ -244,7 +243,7 @@ type BridgeInfo struct {
 }
 
 // BuildCatalog assembles the embedded plane/paper/material catalog. All data
-// comes from the same packages the web app serves (data/planes, paperdata,
+// comes from the kernel packages (data/planes, paperdata,
 // paper), so the two front ends cannot drift.
 func BuildCatalog() (Catalog, error) {
 	index, err := fold.LoadPlaneIndex()
@@ -617,7 +616,7 @@ func FoldMeshFor(req FoldRequest) (ResolvedFold, RenderMesh, FoldMeshResult, err
 }
 
 // ValidateFlyRequest enforces the gameplay input contract before the kernel
-// runs. Bounds mirror throwcontrol / the web sliders and paper/material rules.
+// runs. Bounds mirror throwcontrol and paper/material rules.
 func ValidateFlyRequest(req FlyRequest) error {
 	if _, ok := paperdata.PaperByID(req.PaperID); !ok {
 		return fmt.Errorf("未知纸张规格: %q", req.PaperID)

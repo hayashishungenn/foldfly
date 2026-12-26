@@ -53,7 +53,7 @@ func TestNoticesConsumedViaI18nMeta(t *testing.T) {
 		t.Fatalf("dictionary parity: %v", problems)
 	}
 	for _, key := range []string{
-		game.NoticeLegacyDraft, game.NoticeOtherVersionResult, game.NoticeLegacyCareer,
+		game.NoticeLegacyDraft, game.NoticeOtherVersionResult,
 		game.NoticeQuarantined, game.NoticeFormatVersion,
 	} {
 		if i18n.T(i18n.EN, key) == "" {

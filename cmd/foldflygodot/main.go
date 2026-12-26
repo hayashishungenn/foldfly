@@ -397,8 +397,7 @@ func (b *FoldFlyBridge) Catalog() string {
 	})
 }
 
-// I18nCatalog returns the embedded zh/en UI dictionary as JSON so the native
-// scene and the web app share the same copy keys.
+// I18nCatalog returns the embedded zh/en UI dictionary as JSON.
 func (b *FoldFlyBridge) I18nCatalog(lang string) string {
 	return b.guardReadOnly(func() string {
 		l := i18n.Language(lang)

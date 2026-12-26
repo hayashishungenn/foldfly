@@ -88,7 +88,7 @@ func _probe_static() -> void:
 	_check(int(info.get("sampleRowWidth", 0)) == ROW_WIDTH, "bridge_info row width 14")
 	_check(info.get("sampleFields", "") == SAMPLE_FIELDS, "bridge_info sample fields")
 	var i18n := _json(b.i18n_catalog("zh"))
-	_check(i18n.get("ok", false) == true and str(i18n.get("dictionary", {}).get("投掷角度", "")) == "投掷角度", "i18n zh dictionary shared with web")
+	_check(i18n.get("ok", false) == true and str(i18n.get("dictionary", {}).get("投掷角度", "")) == "投掷角度", "embedded zh dictionary")
 	var i18n_en := _json(b.i18n_catalog("en"))
 	_check(i18n_en.get("ok", false) == true and str(i18n_en.get("dictionary", {}).get("投掷角度", "")) != "", "i18n en dictionary present")
 	_check(_json(b.i18n_catalog("xx")).get("ok", true) == false, "i18n rejects unknown language")

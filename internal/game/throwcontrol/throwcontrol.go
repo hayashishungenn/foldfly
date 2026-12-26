@@ -1,8 +1,5 @@
-// Package throwcontrol maps a slingshot pull-back drag into launch
-// parameters. It is a pure port of src/game/throw-control.ts
-// (mapDragToThrow): canvas geometry in, clamped angle/speed out. It never
-// touches the DOM, so it stays unit-testable; the wasm bridge feeds it
-// pointer coordinates and renders the returned charge state.
+// Package throwcontrol maps a slingshot drag to clamped launch parameters
+// and a charge state, independently of the scene renderer.
 package throwcontrol
 
 import "math"

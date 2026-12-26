@@ -4,16 +4,16 @@
 
 FoldFly is a paper-airplane workshop and flight simulator: pick real paper → fold classic plane designs step by step → launch → get flight results from a geometry-driven aerodynamic simulation.
 
-## Standalone desktop app · 0.8.0 (build 11)
+## Standalone desktop app · 0.8.1 (build 12)
 
 Open FoldFly.app to play offline. Godot 4.8 draws the workshop and flight scenes. The bundled Go library computes folds, simulates flight and manages local saves. Players need no separate engine, compiler or server.
 
 ## What actually works
 
-- **Real paper and materials**: 7 paper sizes (A4 / A3 / A6 / A5 / B5 / Letter / square) plus custom rectangles, GSM weights, and 8 material profiles; fold compatibility is pre-checked and material differences feed into crease setting and aerodynamic extraction.
+- **Real paper and materials**: 7 paper sizes (A4 / A3 / A6 / A5 / B5 / Letter / square), GSM weights, and 8 material profiles; fold compatibility is pre-checked and material differences feed into crease setting and aerodynamic extraction.
 - **Seven classic planes and fold sequences**: Classic Dart, Suzanne, Mach 5, Sky King, Zero Fighter and more, driven by `data/planes/*.json`; step-by-step folding, undo/redo, auto demo, crease dragging, and crease offsets entering geometry.
 - **Geometry-driven aerodynamics and flight**: `internal/aero` computes mass, center of gravity, wing area, aspect ratio, etc. from folded geometry + paper weight (aerodynamic parameters are not hand-tuned); flight model v7, fold engine v6; wind/crosswind/gusts, launch angle/speed and trims (dihedral, winglet, trailing edge), and an optional 3D flight view (Godot SubViewport).
-- **Gameplay and records**: free flight, daily challenges (distance / accuracy / duration with deterministic seeds and wind), flight history, plane catalog, and bilingual UI (Chinese/English).
+- **Gameplay and records**: free flight, daily challenges (distance / accuracy / duration with deterministic seeds and wind), flight history, and plane catalog.
 - **Local persistence and safety**: `internal/platform/desktopstore` uses an exclusive OS `flock`, temp-file → `fsync` → verify → atomic replace → directory sync → read-back confirmation, identity/byte checks of main/backup/marker before and after confirmation barriers, backup rotation, corrupt-evidence archiving, a durable pending marker, and two explicit recovery choices (`Accept current` / `Restore backup`). Saves written by newer versions are opened read-only and downgrade writes are blocked. Tests use only private `0700` synthetic workspaces (`FOLDFLY_SAVE_DIR` / controlled `TMPDIR`) and never touch real user saves.
 - **Three calibration anchors match in order of magnitude**: Suzanne 69.14 m, Mach 5 88 m (historical milestone 88.31 m), duration 27.9 s / 29.2 s (Sky King / Zero Fighter engineering approximation targeting the 2009 / 2010 milestones). Use `make calibrate-go` below. Formulas, coordinates and audits: [docs/AERO-FORMULAS.md](docs/AERO-FORMULAS.md), [docs/COORDINATES.md](docs/COORDINATES.md), [docs/AERO-VALIDATION.md](docs/AERO-VALIDATION.md), [docs/MATERIALS.md](docs/MATERIALS.md), [docs/FOLD-TOPOLOGY.md](docs/FOLD-TOPOLOGY.md), [docs/DESIGN.md](docs/DESIGN.md).
 
@@ -28,7 +28,7 @@ make gate
 make godot-dmg-macos
 ```
 
-Run `make test` for Go tests or `make gate-go` to also run the geometry probe, calibration and 3D validation. On Apple Silicon, `make gate` adds native bridge, storage and playthrough tests. The exported app and `FoldFly-macOS-arm64-v0.8.0.dmg` are in `build/desktop-macos/`. Local ad hoc signing only. No Developer ID or notarization.
+Run `make test` for Go tests or `make gate-go` to also run the geometry probe, calibration and 3D validation. On Apple Silicon, `make gate` adds native bridge, storage and playthrough tests. The exported app and `FoldFly-macOS-arm64-v0.8.1.dmg` are in `build/desktop-macos/`. Local ad hoc signing only. No Developer ID or notarization.
 
 ## Storage lock, recovery and migration notes
 

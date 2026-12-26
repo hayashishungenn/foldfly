@@ -36,7 +36,7 @@ make godot-storage-test-macos    # 真实多进程/跨库会话身份/安全测�
 make godot-playthrough-macos     # 无头场景全流程（1152 断言，FOLDFLY_REDUCE_MOTION=1）
 make godot-test-macos            # 以上探针 + 场景测试
 make godot-export-macos          # build/desktop-macos/FoldFly.app（ad-hoc 签名）
-make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v0.8.0.dmg（含 Applications 链接）
+make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v0.8.1.dmg（含 Applications 链接）
 ```
 
 macOS 桥初始化时通过 `RTLD_NOLOAD` 为当前动态库保留一个进程级引用，避免 Godot 退出卸载扩展时 Go 后台线程仍执行库内代码。场景与存档资源仍按原流程释放。
@@ -126,7 +126,6 @@ macOS 桥初始化时通过 `RTLD_NOLOAD` 为当前动态库保留一个进程�
 - 键盘：折纸页 ←/→ 步进、空格下一步；发射台空格投掷；飞行页空格暂停/继续；Esc 返回上级。
 - 已接入每日挑战/PB：主菜单入口、挑战卡（日期/规则/事件/seed/风场/目标/今日最佳）、真实选纸→折纸→
   发射台（风场锁定）→试飞→结算成绩与最佳纪录、返回挑战卡/机库、刷新隔日挑战、损坏纪录提示。
-- 未接入：生涯、机库、自定义（仅 Go 包实现，UI 未放假按钮）。
 
 ## 构建与排错
 

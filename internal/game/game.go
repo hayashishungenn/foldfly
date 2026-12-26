@@ -3,13 +3,11 @@
 package game
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 
-	"foldfly/internal/compat/jsjson"
 	"foldfly/internal/fold"
 	"foldfly/internal/paper"
 )
@@ -35,12 +33,6 @@ func NewMeta(key string, vars map[string]string) *Meta {
 	return &Meta{Key: key, Vars: copied}
 }
 
-// Num formats a float for use as a translation variable (ECMAScript-like).
-func Num(v float64) string { return jsjson.FormatNumber(v) }
-
-// Int formats an integer translation variable.
-func Int(v int) string { return strconv.Itoa(v) }
-
 // Notice keys below are existing zh source keys of data/i18n/*.json. They are
 // emitted as metadata; the UI translates them with i18n.TMeta/TWith.
 const (
@@ -50,30 +42,9 @@ const (
 
 	NoticeOtherVersionResult = "当前模型结果不同，可能来自其他版本。"
 
-	NoticeLegacyCareer  = "检测到不兼容的旧版生涯存档,已完成进度不可读;请重置后重新开始。"
 	NoticeFormatVersion = "格式版本不兼容(需要 v{version})"
-	NoticeHangarCorrupt = "整档机库存档已损坏，原文已隔离；保存新机型不会覆盖它。"
 	NoticeQuarantined   = "{count} 条隔离存档未参与飞行"
 	NoticeTimeLimit     = "模拟达到时限，未计入纪录。"
-)
-
-// Invalid-reason keys mirror the TS competition module.
-const (
-	ReasonNotLanded    = "超过模拟时限未落地（无效）"
-	ReasonNoDistance   = "落点未越过起飞线（无效）"
-	ReasonNoDuration   = "滞空时间无效"
-	ReasonNoTarget     = "精准赛缺少靶线距离"
-	ReasonBadPaper     = "未知的纸张规格"
-	ReasonBadGSM       = "未知的纸张克重"
-	ReasonBadGrade     = "未知的纸张材质"
-	ReasonBadPlane     = "未知的参赛机型"
-	ReasonBadSeed      = "比赛种子必须是 0–4294967295 内的整数"
-	ReasonBadRounds    = "比赛轮数必须是 1–9 的整数"
-	ReasonBadPlayers   = "比赛人数必须在 1 到 4 人之间"
-	ReasonDuplicateID  = "选手 ID 必须唯一"
-	ReasonOtherModel   = "比赛记录于其他物理模型版本(v{version}),不能以 v{current} 提交"
-	ReasonDuplicate    = "该选手本轮成绩已提交,不能重复记录"
-	ReasonWindMismatch = "投掷配置风况与当轮锁定风场不一致"
 )
 
 // Version tags describe which fold engine / flight model produced a record.
@@ -261,30 +232,6 @@ func ValidGrade(id string) bool {
 	return false
 }
 
-// CanonicalJSON emits JSON.stringify-compatible bytes for a value. Struct
-// field order is preserved; numbers are normalised through jsjson.
-func CanonicalJSON(v any) ([]byte, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	parsed, err := jsjson.Parse(raw)
-	if err != nil {
-		return nil, err
-	}
-	return jsjson.Marshal(parsed), nil
-}
-
-// SignatureOf hashes the JSON.stringify representation with the ECMAScript
-// UTF-16 FNV-1a used by the TS baseline.
-func SignatureOf(v any) (string, error) {
-	b, err := CanonicalJSON(v)
-	if err != nil {
-		return "", err
-	}
-	return jsjson.FNV1aString(string(b)), nil
-}
-
 // Finite reports whether v is a finite float (JS Number.isFinite equivalent).
 func Finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
@@ -296,9 +243,4 @@ func FiniteFields(values ...float64) bool {
 		}
 	}
 	return true
-}
-
-// FormatVersionMeta builds the shared format-version notice.
-func FormatVersionMeta(version int) *Meta {
-	return NewMeta(NoticeFormatVersion, map[string]string{"version": Int(version)})
 }

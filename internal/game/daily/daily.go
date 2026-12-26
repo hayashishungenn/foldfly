@@ -92,11 +92,6 @@ func ForDate(date string) Challenge {
 	return ch
 }
 
-// TodayUTC returns the challenge for the current UTC date.
-func TodayUTC() Challenge {
-	return ForDate(time.Now().UTC().Format("2006-01-02"))
-}
-
 func dayOfYear(date string) int {
 	t, err := time.Parse("2006-01-02", date)
 	if err != nil {

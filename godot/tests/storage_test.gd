@@ -349,9 +349,6 @@ func LockNameLeftovers(dir: String) -> Array:
 func _set_mode(path: String, mode: String) -> bool:
 	return OS.execute("/bin/chmod", [mode, path], [], true) == 0
 
-func _is_root() -> bool:
-	return str(OS.get_environment("USER")) == "root" or str(OS.get_environment("EUID")) == "0"
-
 func _test_store_fault_and_corruption(dir: String) -> void:
 	DirAccess.make_dir_recursive_absolute(dir)
 	var main_p := dir.path_join(SAVE_NAME)
@@ -597,9 +594,6 @@ func _test_real_process_locks(dir: String) -> void:
 	_check(after2.get("locked", false) == true, "lock released after holder clean exit: " + str(after2))
 	_check(after2.get("entries", {}).get("writer", "") == "holder", "holder save visible after clean exit")
 	bridge.store_close()
-
-func _drive_to_launch() -> void:
-	pass
 
 func _test_session_transaction(dir: String) -> void:
 	DirAccess.make_dir_recursive_absolute(dir)
@@ -999,12 +993,6 @@ func _daily_throw_settle(angle: float, speed: float) -> Dictionary:
 	var th := _sact({"type": "throw"})
 	_check(th.get("ok", false) and str(th.get("state", {}).get("screen", "")) == "flight", "daily throw")
 	return _sact({"type": "settle"})
-
-func _daily_pb_keys(entries: Dictionary, date: String) -> Dictionary:
-	return {
-		"key": "foldfly-daily-best-" + date,
-		"value": str(entries.get("foldfly-daily-best-" + date, "")),
-	}
 
 func _test_daily_challenge_bridge(dir: String) -> void:
 	DirAccess.make_dir_recursive_absolute(dir)

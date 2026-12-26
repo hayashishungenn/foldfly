@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -539,30 +537,6 @@ func TestEncodeSamplesConsistencyWithBridge(t *testing.T) {
 	}
 }
 
-func TestNoForbiddenImports(t *testing.T) {
-	// The desktop controller must stay pure Go (no DOM/Godot/wasm imports).
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(".", e.Name()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, bad := range []string{`"syscall/js"`, `"foldfly/internal/render2d"`, `"foldfly/internal/platform/js"`} {
-			if strings.Contains(string(raw), bad) {
-				t.Errorf("%s imports forbidden %s", e.Name(), bad)
-			}
-		}
-	}
-}
-
-// --- stage 3: transaction, frozen history, trim ----------------------------
-
 func driveToLaunch(t *testing.T, s *Session, plane, paper string, gsm float64, grade string, angle, speed float64) {
 	t.Helper()
 	mustAct(t, s, Action{Type: "open_plane", PlaneID: plane})
@@ -576,16 +550,17 @@ func driveToLaunch(t *testing.T, s *Session, plane, paper string, gsm float64, g
 func fingerprint(t *testing.T, s *Session) string {
 	t.Helper()
 	payload := struct {
-		View       StateView           `json:"view"`
-		Storage    map[string]string   `json:"storage"`
-		SessionID  uint64              `json:"sessionId"`
-		ThrowID    uint64              `json:"throwId"`
-		Draft      draft.History       `json:"draft"`
-		History    []historyRecord     `json:"history"`
-		Legacy     []json.RawMessage   `json:"legacy"`
-		Quarantine []quarantinedRecord `json:"quarantine"`
-		Notice     string              `json:"notice"`
-	}{func() StateView { v := s.view(); v.Notice = ""; v.NoticeTone = ""; return v }(), s.StorageSnapshot(), s.tokens.SessionID(), s.tokens.CurrentThrow(), s.draftHist, s.history, s.legacyRaw, s.quarantined, ""}
+		View            StateView         `json:"view"`
+		Storage         map[string]string `json:"storage"`
+		PendingFlightID string
+		PendingPlaneID  string
+		Sequence        uint64
+		Draft           draft.History       `json:"draft"`
+		History         []historyRecord     `json:"history"`
+		Legacy          []json.RawMessage   `json:"legacy"`
+		Quarantine      []quarantinedRecord `json:"quarantine"`
+		Notice          string              `json:"notice"`
+	}{func() StateView { v := s.view(); v.Notice = ""; v.NoticeTone = ""; return v }(), s.StorageSnapshot(), s.pendingFlightID, s.pendingPlaneID, s.seq, s.draftHist, s.history, s.legacyRaw, s.quarantined, ""}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -1867,8 +1842,13 @@ func TestSessionM7StateMachineFixes(t *testing.T) {
 		if out := mustAct(t, s, Action{Type: "throw"}); out.State.Screen != ScreenFlight {
 			t.Fatalf("throw failed: %s", out.State.Screen)
 		}
-		// Advance the live throw token (stale snapshot relative to live state).
-		s.appState.Tokens.NextThrow()
+		s.pendingPlaneID = "different-plane"
+		if _, err := s.Act(Action{Type: "settle"}); err == nil || s.lastFlight.Settled || len(s.history) != 0 {
+			t.Fatal("mismatched plane must not be credited")
+		}
+		s.pendingPlaneID = s.lastFlight.PlaneID
+		// A different flight of the same plane must not be credited.
+		s.pendingFlightID = "different-flight"
 		if _, err := s.Act(Action{Type: "settle"}); err == nil || !strings.Contains(err.Error(), "快照已失效") {
 			t.Fatalf("settle with stale live throw token must be rejected: %v", err)
 		}
@@ -1930,8 +1910,8 @@ func TestSessionM7StateMachineFixes(t *testing.T) {
 		if len(s.draftHist.UndoStack) != 0 || len(s.draftHist.RedoStack) != 0 || s.draftHist.Cursor.Step != 0 {
 			t.Fatalf("replay_history left stale draft undo history: %+v", s.draftHist)
 		}
-		if s.tokens.CurrentThrow() != 0 || s.snapshot.SessionID != 0 || s.snapshot.ThrowID != 0 {
-			t.Fatalf("replay_history left outstanding throw token/snapshot: throw=%d snap=%+v", s.tokens.CurrentThrow(), s.snapshot)
+		if s.pendingFlightID != "" || s.pendingPlaneID != "" {
+			t.Fatal("replay_history left an outstanding flight for settlement")
 		}
 		if !s.lastFlight.Settled || s.lastFlight.ID != id {
 			t.Fatalf("replayed flight not settled/identity mismatch: %+v", s.lastFlight)

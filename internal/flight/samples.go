@@ -54,8 +54,7 @@ type FixedSampleResult struct {
 	Samples       []model.Sample `json:"samples,omitempty"`
 }
 
-// FixedSamplesOutput is the JSON written by cmd/tools/sim-samples and the
-// browser WASM diagnostic probe.
+// FixedSamplesOutput is the JSON written by cmd/tools/sim-samples.
 type FixedSamplesOutput struct {
 	Schema  int                 `json:"schema"`
 	Model   aero.ModelID        `json:"model"`

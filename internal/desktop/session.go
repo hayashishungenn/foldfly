@@ -1,10 +1,7 @@
 // Package desktop is the pure-Go session controller for the native Godot
 // front end. It owns screen transitions, selection state, frozen flight
-// identity, history/draft persistence rules and calls the same authoritative
-// kernel packages as the web app (fold.Replay -> flight.Prepare/Run,
-// paper, draft, challenge). It never imports syscall/js, DOM, Godot or a
-// renderer; the scene renders whatever StateView reports and never computes
-// scores or physics itself.
+// identity, history and draft persistence. Go computes the flight and
+// scores; Godot renders the resulting StateView.
 //
 // Persistence: the controller works on an injected game.Storage (a key/value
 // snapshot supplied by the platform adapter). Keys follow the shared game
@@ -24,7 +21,6 @@ import (
 	"time"
 
 	"foldfly/internal/aero"
-	"foldfly/internal/app"
 	"foldfly/internal/flight"
 	"foldfly/internal/fold"
 	"foldfly/internal/game"
@@ -49,7 +45,7 @@ const (
 	ScreenDaily   = "daily"
 )
 
-// Gameplay input bounds shared with the web sliders and internal/game.
+// Gameplay input bounds for the desktop controls.
 const (
 	MinAngle     = 0.0
 	MaxAngle     = 75.0
@@ -467,9 +463,9 @@ type Session struct {
 	draftHist   draft.History
 
 	angle, speed, wind, crosswind float64
-	tokens                        *app.TokenSource
-	appState                      app.State
-	snapshot                      app.ThrowSnapshot
+	// Only this flight may settle. Value fields roll back with the session.
+	pendingFlightID string
+	pendingPlaneID  string
 
 	trim paper.TrimConfig
 
@@ -547,9 +543,7 @@ func NewSession(initStorage *game.MemStorage) *Session {
 		angle:     20,
 		speed:     12,
 		draftHist: draft.CreateHistory(),
-		tokens:    app.NewTokenSource(),
 	}
-	s.appState = app.State{Machine: app.NewMachine(), Session: app.NewSession(), Tokens: s.tokens}
 	indexOK := false
 	if idx, err := fold.LoadPlaneIndex(); err == nil {
 		s.index = idx
@@ -1202,7 +1196,7 @@ func (s *Session) applyUndoHistory(h draft.History) {
 }
 
 // adjustedProgram returns the embedded fold program with committed crease
-// offsets applied (same program the web workshop uses for target resolution).
+// offsets applied for drag target resolution.
 func (s *Session) adjustedProgram() ([]fold.FoldStep, error) {
 	steps, err := fold.LoadPlaneSteps(s.planeID)
 	if err != nil {
@@ -1251,18 +1245,6 @@ func (s *Session) targetView() *TargetView {
 }
 
 // --- kernel calls ----------------------------------------------------------
-
-func (s *Session) resolveState() (fold.FoldState, []fold.FoldStep, error) {
-	steps, err := s.adjustedProgram()
-	if err != nil {
-		return fold.FoldState{}, nil, err
-	}
-	state, err := fold.Replay(s.sheet(), len(steps), steps)
-	if err != nil {
-		return fold.FoldState{}, nil, err
-	}
-	return state, steps, nil
-}
 
 func cloneAdjustmentsJSON(in map[string]CreaseAdjustment) map[string]CreaseAdjustment {
 	if len(in) == 0 {
@@ -1346,17 +1328,6 @@ func (s *Session) runFlight() (*flightRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Freeze the throw through the shared app snapshot/token contract; a late
-	// settlement can only match this snapshot's session/throw tokens.
-	nextState, snap := app.FreezeThrow(s.appState, launch, s.planeID, false)
-	if !snap.Matches(nextState.Tokens.SessionID(), nextState.Tokens.CurrentThrow()) {
-		return nil, fmt.Errorf("冻结投掷快照失败")
-	}
-	s.appState = nextState
-	// Keep the standalone token source synchronized with the frozen throw
-	// snapshot so clone/restore and settlement verify the same live token.
-	s.tokens = nextState.Tokens
-	s.snapshot = snap
 	s.seq++
 	now := s.now().UTC()
 	planeName := s.planeName(s.planeID)
@@ -1388,7 +1359,6 @@ func (s *Session) runFlight() (*flightRecord, error) {
 		Samples:        samples,
 		Settled:        false,
 	}
-	_ = prepared
 	return rec, nil
 }
 
@@ -1521,12 +1491,9 @@ func (s *Session) meshRequestForRecord(rec *flightRecord) MeshRequest {
 	return MeshRequest{PlaneID: rec.PlaneID, PaperID: rec.PaperID, Adjustments: cloneAdjustmentsJSON(rec.Adjustments)}
 }
 
-// cancelToken invalidates outstanding throws when leaving a flight unsettled,
-// mirroring abandonFlight.
-func (s *Session) cancelToken() {
-	s.tokens = app.NewTokenSource()
-	s.appState = app.State{Machine: app.NewMachine(), Session: app.NewSession(), Tokens: s.tokens}
-	s.snapshot = app.ThrowSnapshot{}
+// Cancel settlement when leaving a live flight or entering a replay.
+func (s *Session) cancelSettlement() {
+	s.pendingFlightID, s.pendingPlaneID = "", ""
 }
 
 // --- view ------------------------------------------------------------------
@@ -2086,7 +2053,7 @@ func (s *Session) recoverByChoice(kind string) (Outcome, error) {
 		s.loadHistory()
 		s.loadDraftQuiet()
 		s.lastFlight = nil
-		s.cancelToken()
+		s.cancelSettlement()
 		s.leaveDaily()
 		s.screen = ScreenHome
 		s.persistFrozen = false
@@ -2216,7 +2183,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		s.screen = ScreenPaper
 		s.lastFlight = nil
 		s.leaveDaily()
-		s.cancelToken()
+		s.cancelSettlement()
 	case "select_paper":
 		if err = a.only("paperId", "gsm", "grade"); err != nil {
 			break
@@ -2269,7 +2236,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		s.trim = paper.TrimConfig{}
 		s.draftHist = draft.CreateHistory()
 		s.lastFlight = nil
-		s.cancelToken()
+		s.cancelSettlement()
 		if err = s.saveDraft(); err == nil {
 			dirty = true
 		}
@@ -2317,7 +2284,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		s.draftHist.Cursor = s.snapshotForCursor(s.cursorNow())
 		s.screen = ScreenFold
 		s.lastFlight = nil
-		s.cancelToken()
+		s.cancelSettlement()
 		s.setNotice("已恢复上次折叠进度", "info")
 	case "fold_next":
 		if err = a.only(); err != nil {
@@ -2503,7 +2470,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 				cand[key] = offset
 				adjProg := fold.AdjustProgram(s.steps, cand)
 				if _, rerr := fold.Replay(sh, len(adjProg), adjProg); rerr == nil {
-					// Commit the miss as real geometry, mirroring web commitWorkshopFold.
+					// Apply the missed distance to the crease geometry.
 					s.adjustments = cand
 					edit.Offset = &draft.Offset{AX: offset.AX, AY: offset.AY, BX: offset.BX, BY: offset.BY}
 				}
@@ -2617,6 +2584,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			s.daily.FlightID = rec.ID
 			s.daily.Result = nil
 		}
+		s.pendingFlightID, s.pendingPlaneID = rec.ID, rec.PlaneID
 		s.lastFlight = rec
 		s.screen = ScreenFlight
 	case "settle":
@@ -2628,12 +2596,12 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		if !s.lastFlight.Settled {
-			// Only the frozen snapshot's throw may settle; a stale token is rejected.
-			if fn, bound := s.lastFlight, s.snapshot.Matches(s.appState.Tokens.SessionID(), s.appState.Tokens.CurrentThrow()); !bound || fn.PlaneID != s.snapshot.PlaneID {
+			if s.pendingFlightID == "" || s.lastFlight.ID != s.pendingFlightID || s.lastFlight.PlaneID != s.pendingPlaneID {
 				err = fmt.Errorf("投掷快照已失效，不能结算")
 				break
 			}
 			s.lastFlight.Settled = true
+			s.cancelSettlement()
 			if s.daily != nil && s.lastFlight.ID == s.daily.FlightID {
 				var dailyDirty bool
 				dailyDirty, err = s.settleDailyFlight(s.daily, s.lastFlight)
@@ -2673,7 +2641,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		if s.lastFlight != nil && !s.lastFlight.Settled {
-			s.cancelToken()
+			s.cancelSettlement()
 		}
 		s.lastFlight = nil
 		s.screen = ScreenLaunch
@@ -2687,7 +2655,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		s.lastFlight = nil
-		s.cancelToken()
+		s.cancelSettlement()
 		s.screen = ScreenLaunch
 	case "back_to_fold":
 		if err = a.only(); err != nil {
@@ -2698,7 +2666,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		s.lastFlight = nil
-		s.cancelToken()
+		s.cancelSettlement()
 		s.screen = ScreenFold
 	case "back_to_paper":
 		if err = a.only(); err != nil {
@@ -2709,7 +2677,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		if s.lastFlight != nil && !s.lastFlight.Settled {
-			s.cancelToken()
+			s.cancelSettlement()
 		}
 		s.lastFlight = nil
 		s.step = 0
@@ -2723,7 +2691,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		if s.lastFlight != nil && !s.lastFlight.Settled {
-			s.cancelToken()
+			s.cancelSettlement()
 		}
 		s.lastFlight = nil
 		s.leaveDaily()
@@ -2733,7 +2701,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 			break
 		}
 		if s.lastFlight != nil && !s.lastFlight.Settled {
-			s.cancelToken()
+			s.cancelSettlement()
 		}
 		s.lastFlight = nil
 		s.leaveDaily()
@@ -2795,7 +2763,7 @@ func (s *Session) actInner(a Action) (Outcome, error) {
 		}
 		// A history replay is a fresh settled flight: cancel any unsettled
 		// throw token, leave daily mode and reset stale fold undo history.
-		s.cancelToken()
+		s.cancelSettlement()
 		s.leaveDaily()
 		s.draftHist = draft.CreateHistory()
 		s.planeID, s.paperID, s.gsm, s.grade = found.PlaneID, found.PaperID, found.GSM, found.Grade
@@ -3056,9 +3024,6 @@ func (s *Session) clone() *Session {
 		}
 		cp.daily = &dr
 	}
-	cp.tokens = s.tokens.Clone()
-	cp.appState = s.appState
-	cp.appState.Tokens = cp.tokens
 	cp.draftView = cloneDraftView(s.draftView)
 	return &cp
 }

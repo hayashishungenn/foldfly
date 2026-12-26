@@ -60,7 +60,7 @@ type SampleFrame struct {
 }
 
 // LaunchSnapshot freezes one throw exactly as the kernel Flight consumed
-// it. It mirrors app.ThrowSnapshot at the boundary so the scene layer can
+// it. The scene can
 // echo the launch readout without re-deriving it from sliders.
 type LaunchSnapshot struct {
 	AngleDeg float64    `json:"angleDeg"`

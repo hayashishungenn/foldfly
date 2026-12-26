@@ -5,11 +5,8 @@ import (
 	"math"
 )
 
-// This file ports the pure interaction geometry of src/fold/interact.ts:
-// cursor replay, drag-target resolution, grab testing, drag evaluation and
-// crease scoring. It stays in the pure fold package (no syscall/js, no DOM)
-// so `go test` covers it. Rendering consumes InteractiveTarget through
-// internal/render2d; scoring feeds the workshop draft in internal/game/draft.
+// Interaction geometry covers cursor replay, drag targets, grab testing,
+// drag evaluation and crease scoring for internal/game/draft.
 
 // Cursor is a position inside a fold program: the step index plus the
 // sub-operation inside a multi-operation step.

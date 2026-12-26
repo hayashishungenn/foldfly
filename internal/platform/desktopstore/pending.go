@@ -320,20 +320,6 @@ func (s *Store) removePendingMarkerConfirmedLocked(markerRaw []byte) (cleaned bo
 	return true, ""
 }
 
-// clearPendingMarkerLocked removes the durable marker and fsyncs the directory.
-func (s *Store) clearPendingMarkerLocked() error {
-	if herr := s.hook("marker_clear"); herr != nil {
-		return fmt.Errorf("清理待确认标记失败: %w", herr)
-	}
-	if err := os.Remove(s.pendingPath()); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("删除待确认标记失败: %w", err)
-	}
-	if err := syncDir(s.dir); err != nil {
-		return fmt.Errorf("同步待确认标记删除失败: %w", err)
-	}
-	return nil
-}
-
 // archivePendingMarkerLocked atomically moves the durable marker to a
 // resolved-evidence file without ever overwriting an existing file: it creates
 // a hard link at a unique candidate (fails on EEXIST) then removes the marker
