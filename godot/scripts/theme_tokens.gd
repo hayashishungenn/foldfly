@@ -1,6 +1,6 @@
 extends RefCounted
 ## FoldFly visual tokens — single source for the native scene, matching
-## docs/DESIGN.md and docs/ui-reference.html (作业本 × 航空图鉴).
+## docs/DESIGN.md (作业本 × 航空图鉴).
 ## No colours or fonts outside this token set are introduced here.
 ## System fonts follow the DESIGN fallback chain; LXGW WenKai is used when the
 ## user has it installed, otherwise Songti/Hiragino/PingFang/Noto fallbacks.

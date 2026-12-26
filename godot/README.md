@@ -12,7 +12,7 @@ Desktop 会话控制器在 `internal/desktop`（屏幕状态机、光标子操�
 
 - `project.godot` — 工程配置（GL Compatibility，1280×720，stretch `canvas_items`/`expand`）
 - `scenes/main.tscn` — 主场景；`scripts/main.gd` 程序化构建原生 UI 并绑定真实 Control 信号
-- `scripts/theme_tokens.gd` — DESIGN.md 色板/字体 token（共享缓存的 UI/mono SystemFont、对比度达标的文本色）
+- `scripts/theme_tokens.gd` — [桌面视觉规范](../docs/DESIGN.md) 色板/字体 token（共享缓存的 UI/mono SystemFont、对比度达标的文本色）
 - `scripts/paper_canvas.gd` — 折纸 2D 画布：Go 内核图层、拖拽目标/幽灵面片/进度、Go 折叠动画帧、真实指针拖拽
 - `scripts/flight_view_3d.gd` — SubViewport 3D：真实折叠网格（ArrayMesh，按冻结几何/geometryDigest 重建）、权威轨迹回放、Go 预演路径
 - `scripts/charge_pad.gd` — 发射台蓄力拖拽垫（位移写回 trim 滑杆，角度/力度由 Go `throw_control` 计算）
@@ -127,23 +127,10 @@ macOS 桥初始化时通过 `RTLD_NOLOAD` 为当前动态库保留一个进程�
 - 已接入每日挑战/PB：主菜单入口、挑战卡（日期/规则/事件/seed/风场/目标/今日最佳）、真实选纸→折纸→
   发射台（风场锁定）→试飞→结算成绩与最佳纪录、返回挑战卡/机库、刷新隔日挑战、损坏纪录提示。
 - 未接入：生涯、机库、自定义（仅 Go 包实现，UI 未放假按钮）。
-- 无头测试环境使用 dummy 渲染器：布局/信号/姿态/数据全部真实执行，但**真实 GPU 画面、帧率与截图未验证**（需前台窗口，按约束未测）。
-- 正式安装到 `/Applications`、Developer ID 与公证未做（ad-hoc 签名）；Windows 锁运行时未在实机验证（仅 GOOS=windows 交叉编译）。
-- cgo/Pinner 崩溃根因与本地补丁（阶段 5）：godot-go v0.3.75 用 `cgo.NewHandle(inst)`（小整数，如 0x33）
-  作为 `GDExtensionClassInstancePtr`；`pkg/core/method_bind_callback.go` 对它调用 `runtime.Pinner.Pin(instPtr)`
-  时把该小整数装箱进指针栈槽，Go 1.27.5 栈复制/收缩（`adjustpointers`）对 `0 < p < minLegalPointer` 抛
-  `fatal error: invalid pointer found on stack`。本地补丁移除该无效 pin（`third_party/godot-go-patch/method_bind_callback.go.txt`，
-  由 `scripts/prepare-godot-go-patched.sh` 在临时目录复制模块并写入 `build/go.work`，桥构建以 `GOWORK` 使用），
-  二进制门禁断言 `FOLDFLY_GODOTGO_PINNER_PATCH` 存在；预补丁压力在 30 轮阶段第 14 轮复现 exit 134 并保留完整栈，
-  补丁后压力结果见阶段 5 执行记录。
-- 已知 F4：全新 `.godot` 的首次无头 `--import` 在编辑器退出时信号 11（exit 134），最小复现指向
-  godot-go v0.3.75 `ClassDBRegisterClass` 与 Godot 4.8 headless 编辑器退出交互；导入产物有效，第二次导入退出 0，
-  运行与导出应用稳定。详见 `docs/2026-12-24-FoldFly-macOS阶段2执行记录.md`。
-- 阶段 6（待确认标记事务整改）详情见 `docs/2026-12-24-FoldFly-macOS阶段6执行记录.md`；
-  阶段 7（存档身份隔离、安全测试工作区与原生游戏验收）见 `docs/2026-12-25-FoldFly-M7-存档身份隔离与原生游戏安全验收执行记录.md`。
-- 阶段 3 详情与证据见 `docs/2026-12-24-FoldFly-macOS阶段3执行记录.md`；
-  阶段 4（事务真相修复 + 每日挑战）见 `docs/2026-12-24-FoldFly-macOS阶段4执行记录.md`。
-- 阶段 4 观察到 1 次无头 playthrough 中 Go 运行时 `fatal error: invalid pointer found on stack`
-  （`runtime.(*Pinner).Pin`，exit 134，cgo 跨边界偶发）；该次输出随后被复跑日志覆盖未单独留存，
-  相同二进制之后连续完整通过；原因未定位，列为已知风险。阶段 5 在最终构建上重跑有界压力并保留每轮独立日志，
-  详见 `docs/2026-12-24-FoldFly-macOS阶段5执行记录.md`。
+
+## 构建与排错
+
+- 使用匹配 Godot 4.8 的导出模板。macOS 包采用本地临时签名，未做 Developer ID 签名和公证。
+- `make godot-import-macos` 报告首次导入的真实退出状态。若出现 `IMPORT_FRESH_KNOWN_F4`，先保留日志及崩溃报告，用 `make godot-fresh-import-repro-macos` 隔离复现。后续缓存导入成功不能代替首次导入检查。
+- [桥接构建脚本](../scripts/prepare-godot-go-patched.sh) 在私有副本中应用 [godot-go 补丁](../third_party/godot-go-patch/method_bind_callback.go.txt)，避免将整数句柄当作 Go 指针固定。升级依赖时复核补丁和 `FOLDFLY_GODOTGO_PINNER_PATCH` 标记。
+- 退出异常时运行 `make godot-probe-main-macos`。同时检查试飞输出、进程退出码和新增崩溃报告。发布前用 `./scripts/bridge-artifact-macos.sh guard-export` 确认加载的是正式桥。

@@ -10,7 +10,7 @@ import (
 	"foldfly/internal/model"
 )
 
-// B-level frozen threshold from docs/GO-PARITY.md §3: per-frame telemetry.
+// Frozen per-frame telemetry tolerance. See docs/FLIGHT3D-VALIDATION.md.
 const telemetryTolerance = 1e-8
 
 type goldenBody struct {

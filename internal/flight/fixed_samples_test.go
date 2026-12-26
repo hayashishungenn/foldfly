@@ -88,7 +88,7 @@ type baselineSample struct {
 const SampleFieldTolerance = 1e-8
 
 // isRecordingPlatform reports whether this build matches the platform that
-// recorded tests/fixed-samples/baseline-go.json (docs/GO-REWRITE-PLAN.md).
+// recorded tests/fixed-samples/baseline-go.json (docs/AERO-VALIDATION.md).
 func isRecordingPlatform() bool {
 	return runtime.GOOS == "windows" && runtime.GOARCH == "amd64"
 }

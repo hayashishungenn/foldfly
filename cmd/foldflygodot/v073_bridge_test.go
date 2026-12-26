@@ -12,8 +12,7 @@ import (
 	"foldfly/internal/platform/desktopstore"
 )
 
-// v0.7.3 M10.3 bridge residuals from the 004 review reports (red->green in
-// docs/FoldFly-v0.7.3-evidence/m10.3-go-red.log / m10.3-go-green.log).
+// Regression tests for bridge cache identity and session handling.
 
 // 004-2 #1: a cached mesh with an empty state digest must not match an empty
 // flight geometry digest; Fly drops it instead of presenting stale geometry.
