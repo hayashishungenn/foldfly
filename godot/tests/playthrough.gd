@@ -305,6 +305,16 @@ func _test_initial_home() -> void:
 	await _layout_at(Vector2i(1280, 720), "home-default")
 	await _layout_at(Vector2i(960, 620), "home-narrow")
 	await _layout_at(Vector2i(1280, 720), "home-restore")
+	var initial := _st().duplicate(true)
+	await _press("ThemeButton")
+	_check(main._night and _btn("ThemeButton").text == "日间", "night palette applied")
+	_check(not main._motion.sheet.visible, "reduced motion bypasses mirror pass")
+	await _press("ThemeButton")
+	_check(not main._night and _st() == initial, "theme round trip preserves kernel state")
+	await _press("MotionButton")
+	_check(not main._motion.reduced and not main._hangar.reduced, "motion enabled across scenes")
+	await _press("MotionButton")
+	_check(main._motion.reduced and main._hangar.reduced and not main._hangar.is_processing(), "motion disabled stops hangar")
 	print("HOME layout default+narrow ok, buttons checked")
 
 func _test_dart_full_flow() -> void:
@@ -313,6 +323,7 @@ func _test_dart_full_flow() -> void:
 	var st := _st()
 	_check(st.get("screen", "") == "paper" and st.get("planeId", "") == "dart", "open dart -> paper")
 	_check(_panel("PaperPanel").visible, "paper panel visible")
+	_check(main._sheets.dimensions.is_equal_approx(Vector2(0.21,0.297)), "A4 preview uses kernel dimensions")
 	_check(_btn("PaperButton_a4").button_pressed == true and _btn("WeightButton_80").button_pressed == true and _btn("GradeButton_copy").button_pressed == true, "default paper chips pressed")
 	_check(_label("MaterialLabel").text.contains("µm") and _label("MaterialLabel").text.contains("N·m"), "material profile rendered from Go")
 	# Select different paper/weight/grade, then return to the baseline selection.
@@ -487,6 +498,7 @@ func _test_dart_full_flow() -> void:
 	await _press("SkipButton")
 	st = _st()
 	_check(st.get("screen", "") == "result" and _panel("ResultPanel").visible, "skip -> result screen")
+	_check(main._chart.visible and main._chart.samples == main._play_rows, "height chart uses exact playback rows")
 	_check(int(st.get("history", []).size()) == 1, "settled flight recorded once in history")
 	var lf: Dictionary = st.get("lastFlight", {})
 	_near(float(lf.get("distance", 0)), DART_DISTANCE, 1e-8, "result distance frozen baseline")
@@ -1224,6 +1236,10 @@ func _test_fold_animation_and_auto_cancel_ui() -> void:
 	await _press("FoldNextButton")
 	var snap := _snap()
 	_check(bool(snap.get("fold_animating", false)) == true and int(snap.get("fold_anim_frames", 0)) > 0, "fold_next starts real 800ms Go-frame animation")
+	var samples: Array = main.find_child("FoldCanvas", true, false).get("anim_frames")
+	var middle = samples[samples.size() >> 1] if not samples.is_empty() else null
+	_check(middle is Array and not middle.is_empty() and middle[0].get("points", []).size() >= 3,
+		"fold canvas receives drawable polygons at the animation midpoint")
 	_check(_btn("FoldNextButton").disabled and _btn("FoldPrevButton").disabled, "fold controls disabled while animating")
 	var t0 := Time.get_ticks_msec()
 	await create_timer(0.32).timeout
@@ -2104,6 +2120,9 @@ func _u07_u10_view() -> void:
 	await process_frame
 	await process_frame
 	view.showcase()
+	_check(FV.sheet_to_body(0, -1, 0) == Vector3.RIGHT, "paper nose points in the direction of flight")
+	_check(FV.sheet_to_body(1, 0, 0) == Vector3.BACK, "paper right wing points along lateral +Z")
+	_check(FV.sheet_to_body(0, 0, -1) == Vector3.DOWN, "paper keel below wings")
 	var fwd: Vector3 = view.plane_forward()
 	# 008-2 #2: plane_forward/plane_up are unit directions; the 4× display
 	# scale lives on the basis axes.

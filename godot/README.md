@@ -13,6 +13,9 @@ Desktop 会话控制器在 `internal/desktop`（屏幕状态机、光标子操�
 - `project.godot` — 工程配置（GL Compatibility，1280×720，stretch `canvas_items`/`expand`）
 - `scenes/main.tscn` — 主场景；`scripts/main.gd` 程序化构建原生 UI 并绑定真实 Control 信号
 - `scripts/theme_tokens.gd` — [桌面视觉规范](../docs/DESIGN.md) 色板/字体 token（共享缓存的 UI/mono SystemFont、对比度达标的文本色）
+- `scripts/hangar_view.gd`、`scripts/valley.gd` — 机库预览、试飞场地形和昼夜环境
+- `scripts/paper_motion.gd`、`scripts/ink_island.gd`、`scripts/ink_feedback.gd` — 页面转场、阶段提示和按钮反馈
+- `scripts/flight_instruments.gd` — 纸张尺寸、挑战风向和真实高度样本绘图
 - `scripts/paper_canvas.gd` — 折纸 2D 画布：Go 内核图层、拖拽目标/幽灵面片/进度、Go 折叠动画帧、真实指针拖拽
 - `scripts/flight_view_3d.gd` — SubViewport 3D：真实折叠网格（ArrayMesh，按冻结几何/geometryDigest 重建）、权威轨迹回放、Go 预演路径
 - `scripts/charge_pad.gd` — 发射台蓄力拖拽垫（位移写回 trim 滑杆，角度/力度由 Go `throw_control` 计算）
@@ -36,7 +39,7 @@ make godot-storage-test-macos    # 真实多进程/跨库会话身份/安全测�
 make godot-playthrough-macos     # 无头场景全流程（1152 断言，FOLDFLY_REDUCE_MOTION=1）
 make godot-test-macos            # 以上探针 + 场景测试
 make godot-export-macos          # build/desktop-macos/FoldFly.app（ad-hoc 签名）
-make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v0.8.1.dmg（含 Applications 链接）
+make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v0.9.0.dmg（含 Applications 链接）
 ```
 
 macOS 桥初始化时通过 `RTLD_NOLOAD` 为当前动态库保留一个进程级引用，避免 Godot 退出卸载扩展时 Go 后台线程仍执行库内代码。场景与存档资源仍按原流程释放。

@@ -4,9 +4,11 @@
 
 FoldFly is a paper-airplane workshop and flight simulator: pick real paper → fold classic plane designs step by step → launch → get flight results from a geometry-driven aerodynamic simulation.
 
-## Standalone desktop app · 0.8.1 (build 12)
+## Standalone desktop app · 0.9.0 (build 13)
 
 Open FoldFly.app to play offline. Godot 4.8 draws the workshop and flight scenes. The bundled Go library computes folds, simulates flight and manages local saves. Players need no separate engine, compiler or server.
+
+Pick a plane in the hangar or start with the classic dart. The toolbar switches between day and night and can disable interface motion. The results chart plots altitude over time and marks the peak in orange.
 
 ## What actually works
 
@@ -28,7 +30,7 @@ make gate
 make godot-dmg-macos
 ```
 
-Run `make test` for Go tests or `make gate-go` to also run the geometry probe, calibration and 3D validation. On Apple Silicon, `make gate` adds native bridge, storage and playthrough tests. The exported app and `FoldFly-macOS-arm64-v0.8.1.dmg` are in `build/desktop-macos/`. Local ad hoc signing only. No Developer ID or notarization.
+Run `make test` for Go tests or `make gate-go` to also run the geometry probe, calibration and 3D validation. On Apple Silicon, `make gate` adds native bridge, storage and playthrough tests. The exported app and `FoldFly-macOS-arm64-v0.9.0.dmg` are in `build/desktop-macos/`. Local ad hoc signing only. No Developer ID or notarization.
 
 ## Storage lock, recovery and migration notes
 

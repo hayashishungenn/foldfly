@@ -10,6 +10,7 @@ extends SubViewportContainer
 ## No physics runs here: planes collide with nothing and frame rate cannot
 ## change results.
 
+const Valley = preload("res://scripts/valley.gd")
 const Tokens = preload("res://scripts/theme_tokens.gd")
 
 const ROW_WIDTH := 14
@@ -60,7 +61,7 @@ func _ready() -> void:
 	_vp.name = "Viewport"
 	_vp.own_world_3d = true
 	_vp.transparent_bg = false
-	_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	_vp.render_target_update_mode = SubViewport.UPDATE_WHEN_VISIBLE
 	# SubViewportContainer(stretch=true) manages the SubViewport size from the
 	# control rect; do not set _vp.size manually (Godot warns and ignores it).
 	add_child(_vp)
@@ -71,23 +72,8 @@ func _build_world() -> void:
 	_world.name = "Field"
 	_vp.add_child(_world)
 
-	var we := WorldEnvironment.new()
-	var env := Environment.new()
-	env.background_mode = Environment.BG_SKY
-	var sky := Sky.new()
-	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Tokens.SKY
-	sky_mat.sky_horizon_color = Tokens.SKY_HI
-	sky_mat.ground_bottom_color = Tokens.GRASS
-	sky_mat.ground_horizon_color = Tokens.SKY_HI
-	sky.sky_material = sky_mat
-	env.sky = sky
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 0.55
-	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
-	we.environment = env
-	_world.add_child(we)
-
+	Valley.install(_world, true)
+	_vp.msaa_3d = Viewport.MSAA_2X
 	_sun = DirectionalLight3D.new()
 	_sun.rotation_degrees = Vector3(-48, -35, 0)
 	_sun.light_energy = 1.15
@@ -104,18 +90,17 @@ func _build_world() -> void:
 	# Grass range along +X (kernel forward = distance).
 	var ground := MeshInstance3D.new()
 	var gplane := PlaneMesh.new()
-	gplane.size = Vector2(260, 140)
-	var gmat := StandardMaterial3D.new()
-	gmat.albedo_color = Tokens.GRASS
-	gmat.roughness = 1.0
-	gplane.material = gmat
+	gplane.size = Vector2(415, 58)
+	ground.material_override = Valley.surface()
+	ground.material_override.set_shader_parameter("meadow", true)
 	ground.mesh = gplane
 	ground.position = Vector3(90, 0, 0)
 	_world.add_child(ground)
 
 	# Runway strip + centerline dashes (presentation only).
 	var strip_mat := StandardMaterial3D.new()
-	strip_mat.albedo_color = Color(Tokens.PAPER_BACK, 1.0)
+	strip_mat.albedo_color = Color("#568193")
+	strip_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	strip_mat.roughness = 0.95
 	var strip := MeshInstance3D.new()
 	var sbox := BoxMesh.new()
@@ -137,7 +122,7 @@ func _build_world() -> void:
 	for d in [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]:
 		var tick := MeshInstance3D.new()
 		var tb := BoxMesh.new()
-		tb.size = Vector3(0.22, 0.06, 5.0)
+		tb.size = Vector3(0.10, 0.06, 4.0)
 		tb.material = _mat(Tokens.INK, 1.0)
 		tick.mesh = tb
 		tick.position = Vector3(d, 0.04, 0)
@@ -156,7 +141,7 @@ func _build_world() -> void:
 	pb.size = Vector3(0.08, 3.2, 0.08)
 	pb.material = _mat(Tokens.PENCIL, 0.9)
 	pole.mesh = pb
-	pole.position = Vector3(-1.2, 1.6, -2.4)
+	pole.position = Vector3(8, 1.6, 5)
 	_world.add_child(pole)
 	var sock := MeshInstance3D.new()
 	var cone := CylinderMesh.new()
@@ -165,7 +150,7 @@ func _build_world() -> void:
 	cone.height = 1.4
 	cone.material = _mat(Tokens.MARK_RED, 0.9)
 	sock.mesh = cone
-	sock.position = Vector3(-0.6, 2.95, -2.4)
+	sock.position = Vector3(8.6, 2.95, 5)
 	sock.rotation_degrees = Vector3(0, 0, 90)
 	_world.add_child(sock)
 
@@ -202,13 +187,18 @@ func _build_world() -> void:
 	# Record/target marker near the current flight direction (hidden until flight).
 	_marker = MeshInstance3D.new()
 	var mb := BoxMesh.new()
-	mb.size = Vector3(0.12, 2.2, 0.12)
-	mb.material = _mat(Tokens.GOLD, 0.8)
+	mb.size = Vector3(0.018, 2.2, 0.018)
+	var guide := _mat(Color(Tokens.GOLD, 0.38), 0.8)
+	guide.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mb.material = guide
 	_marker.mesh = mb
 	_marker.visible = false
 	_world.add_child(_marker)
 
 	showcase()
+
+func set_night(enabled: bool) -> void:
+	Valley.set_night(_world, enabled)
 
 func _mat(color: Color, roughness: float) -> StandardMaterial3D:
 	var m := StandardMaterial3D.new()
@@ -217,6 +207,11 @@ func _mat(color: Color, roughness: float) -> StandardMaterial3D:
 	return m
 
 # --- mesh (from Go folded geometry) ---------------------------------------
+
+# Sheet coordinates: x right, y toward tail, z above paper. Map only
+# local geometry here. Flight samples already use the world axes.
+static func sheet_to_body(x: float, y: float, z: float) -> Vector3:
+	return Vector3(-y, z, x)
 
 ## apply_mesh builds an ArrayMesh from the bridge's exact binary64/int32
 ## buffers. Passing the same token reuses the existing mesh (no rebuild).
@@ -251,7 +246,7 @@ func apply_mesh(vertices: PackedFloat64Array, normals: PackedFloat64Array, indic
 	var raw := PackedVector3Array()
 	raw.resize(_vertex_count)
 	for i in _vertex_count:
-		var p := Vector3(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2])
+		var p := sheet_to_body(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2])
 		raw[i] = p
 		min_p = min_p.min(p)
 		max_p = max_p.max(p)
@@ -266,20 +261,15 @@ func apply_mesh(vertices: PackedFloat64Array, normals: PackedFloat64Array, indic
 	var n := PackedVector3Array()
 	n.resize(_vertex_count)
 	for i in _vertex_count:
-		n[i] = Vector3(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2])
+		n[i] = sheet_to_body(normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2])
 	arr[Mesh.ARRAY_VERTEX] = v
 	arr[Mesh.ARRAY_NORMAL] = n
 	arr[Mesh.ARRAY_INDEX] = indices
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
-	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Tokens.PAPER_LIGHT
-	mat.roughness = 0.85
-	mat.metallic = 0.0
-	# Paper is a two-sided sheet: keep both sides visible; normals stay the
-	# kernel's true Newell normals so lighting remains physically oriented.
-	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	mat.rim_enabled = false
+	var mat := ShaderMaterial.new()
+	mat.shader = preload("res://scripts/folded_paper.gdshader")
+	mat.set_shader_parameter("chord", _bbox.size.x)
 	mesh.surface_set_material(0, mat)
 	_plane.mesh = mesh
 	_mesh_token = token
@@ -461,9 +451,15 @@ func _apply_plane_transform(pos: Vector3, pitch: float, psi: float, phi: float, 
 func _update_trail(t: float) -> void:
 	if _trail_mesh == null or _sample_count == 0:
 		return
+	# Upper bound also works for backward seeks and repeated timestamps.
 	var count := 0
-	while count < _sample_count and _row_time(count) <= t + 1e-12:
-		count += 1
+	var end := _sample_count
+	while count < end:
+		var mid := (count + end) / 2
+		if _row_time(mid) <= t + 1e-12:
+			count = mid + 1
+		else:
+			end = mid
 	if count == _trail_idx:
 		return
 	_trail_idx = count
@@ -479,10 +475,17 @@ func _update_trail(t: float) -> void:
 
 func _update_camera(pos: Vector3) -> void:
 	if _camera_mode == "flight":
-		var target := pos + Vector3(0.35, 0.05, 0.0)
-		var cam_pos := pos + Vector3(-1.65, 0.75, 2.35)
-		_cam.position = cam_pos
-		_cam.look_at(target, Vector3.UP)
+		# Sample-relative tracking is seekable: identical frame at 1× and 4×.
+		var t := float(_pose.time)
+		var ahead: Vector3 = pose_at(t + 0.16).pos
+		var behind: Vector3 = pose_at(t - 0.16).pos
+		var course := ahead - behind
+		var turn := clampf(course.z / maxf(1.0, absf(course.x)), -0.6, 0.6)
+		var arm := Vector3(-1.90, 0.54, 1.77).rotated(Vector3.UP, -turn * 0.44)
+		var lead := Vector3(0.34, 0.17 + clampf(course.y * 0.04, -0.08, 0.12), turn * 0.24)
+		_cam.position = pos + arm
+		_cam.position.y = maxf(0.48, _cam.position.y)
+		_cam.look_at(pos + lead, Vector3.UP)
 	else:
 		showcase()
 
@@ -491,10 +494,10 @@ func showcase() -> void:
 	_trail_idx = -1
 	_trail_mesh.clear_surfaces()
 	_apply_plane_transform(Vector3.ZERO, 0.0, 0.0, 0.0, true)
-	var base_yaw := 0.55 + _orbit_yaw
-	var base_pitch := 0.34 + _orbit_pitch
-	var dist := 3.4
-	var target := Vector3(0.25, 1.25, 0)
+	var base_yaw := 0.66 + _orbit_yaw
+	var base_pitch := 0.22 + _orbit_pitch
+	var dist := 2.12
+	var target := Vector3(0.12, 1.49, 0)
 	var offset := Vector3(-cos(base_pitch) * cos(base_yaw), sin(base_pitch), cos(base_pitch) * sin(base_yaw)) * dist
 	_cam.position = target + offset
 	_cam.look_at(target, Vector3.UP)

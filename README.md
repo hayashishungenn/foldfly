@@ -4,9 +4,11 @@
 
 FoldFly 是“选真实纸张 → 按经典机型折序折纸 → 投掷 → 由几何驱动的空气动力学计算飞行成绩”的纸飞机工坊与飞行模拟项目。
 
-## 独立桌面版 · 0.8.1（构建 12）
+## 独立桌面版 · 0.9.0（构建 13）
 
 双击 FoldFly.app 即可离线使用。Godot 4.8 负责工作台和飞行场景，应用内置的 Go 动态库负责折纸、飞行计算和本地存档。玩家无需安装开发工具或启动服务器。
+
+在机库直接选择机型，或点「开始试飞」从经典尖头机开始。顶栏可以切换昼夜或关闭动效。试飞结束后可查看高度曲线，橙点标出最高点。
 
 ## 真实能力
 
@@ -28,7 +30,7 @@ make gate
 make godot-dmg-macos
 ```
 
-`make test` 执行 Go 检查和单测，`make gate-go` 加跑几何探针、校准和三维验证。Apple 芯片 Mac 上的 `make gate` 还会验证原生桥、存档和场景流程。应用与 `FoldFly-macOS-arm64-v0.8.1.dmg` 位于 `build/desktop-macos/`，仅本地临时签名，未做 Developer ID 签名和公证。
+`make test` 执行 Go 检查和单测，`make gate-go` 加跑几何探针、校准和三维验证。Apple 芯片 Mac 上的 `make gate` 还会验证原生桥、存档和场景流程。应用与 `FoldFly-macOS-arm64-v0.9.0.dmg` 位于 `build/desktop-macos/`，仅本地临时签名，未做 Developer ID 签名和公证。
 
 ## 存储锁、恢复与迁移说明
 

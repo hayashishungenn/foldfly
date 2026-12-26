@@ -117,7 +117,8 @@ func summary() -> Dictionary:
 
 func _sheet_rect() -> Rect2:
 	var margin_x := 28.0
-	var margin_y := 22.0
+	var radius := maxf(_safe_metric("grabRadius", 0.03), _safe_metric("snapDistance", 0.02))
+	var margin_y := maxf(26.0, size.y * radius / (sheet_h + 2 * radius) + 5)
 	var avail_w := maxf(40.0, size.x - margin_x * 2.0)
 	var avail_h := maxf(40.0, size.y - margin_y * 2.0)
 	var aspect := sheet_w / sheet_h
@@ -210,8 +211,12 @@ func _gui_input(event: InputEvent) -> void:
 				if target.is_empty():
 					return
 				var norm := sheet_from_local(mb.position)
-				if norm.x < 0.0 or norm.x > 1.0 or norm.y < 0.0 or norm.y > 1.0:
+				# A viewport round trip can put an exact paper corner a few
+				# float32 units outside the sheet. Only snap subpixel residue.
+				var bounded := norm.clamp(Vector2.ZERO, Vector2.ONE)
+				if norm.distance_to(bounded) > 0.000001:
 					return
+				norm = bounded
 				if not _hits_target(norm):
 					return
 				drag_active = true
@@ -381,21 +386,13 @@ func _draw_target_overlay(r: Rect2) -> void:
 	var snap := _snap_radius_px(r)
 	# Grab handle (ink ring) and landing target (gold ring + cross).
 	draw_arc(g, grad, 0.0, TAU, 28, Color(Tokens.INK, 0.85), 2.0, true)
-	draw_circle(g, 4.0, Tokens.INK)
+	draw_circle(g, grad, Color(Tokens.SKY, 0.20))
+	draw_circle(g, 6.0, Tokens.INK)
 	draw_arc(tg, snap, 0.0, TAU, 28, Tokens.GOLD, 2.4, true)
 	draw_line(tg + Vector2(-8, 0), tg + Vector2(8, 0), Tokens.GOLD, 2.0)
 	draw_line(tg + Vector2(0, -8), tg + Vector2(0, 8), Tokens.GOLD, 2.0)
 	if g.distance_to(tg) > 1.0:
 		_draw_pattern_line(g, tg, Color(Tokens.PENCIL, 0.7), false)
-	# Hint chip (top-left of the sheet).
-	var hint: String = str(target.get("hint", ""))
-	if hint != "":
-		var ts := _font.get_string_size(hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 13)
-		var org := Vector2(r.position.x + 6, r.position.y - 8)
-		draw_string(_font, org, hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Tokens.INK)
-		var underline := maxf(0.0, minf(ts.x, r.size.x - 12.0))
-		if underline > 0.0:
-			draw_line(org + Vector2(0, 4), org + Vector2(underline, 4), Color(Tokens.GOLD, 0.8), 2.0)
 
 ## _grab_radius_px / _snap_radius_px are the single source for the drawn ring
 ## radii AND the green-hit predicate (010-2 #2: the ring floored at 4 px while
@@ -502,7 +499,7 @@ func _draw_step_chip() -> void:
 	if step_label != "":
 		var ts := _font.get_string_size(step_label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13)
 		var origin := Vector2(18, size.y - 16)
-		draw_string(_font, origin, step_label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Tokens.PENCIL)
+		draw_string(_font, origin, step_label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, get_theme_color("font_color", "Label"))
 		draw_line(origin + Vector2(0, 4), origin + Vector2(ts.x, 4), Color(Tokens.PENCIL, 0.35), 1.0)
 
 func _draw_pattern_line(a: Vector2, b: Vector2, col: Color, dotted: bool) -> void:

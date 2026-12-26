@@ -3,7 +3,7 @@ extends Node3D
 ##
 ## The scene owns only presentation and input. Every fold layer, folded 3D
 ## mesh, flight trajectory, score, digest and persistence rule comes from the
-## Go kernel through the FoldFlyBridge GDExtension (schema 3). Screen flow:
+## Go kernel through the FoldFlyBridge GDExtension (schema 4). Screen flow:
 ##   home (hangar) -> paper & material -> fold steps (2D layers) ->
 ##   complete real mesh -> launch params -> flight playback -> result -> history
 ## Playback interpolates authoritative samples for display only; pausing or
@@ -15,6 +15,7 @@ extends Node3D
 const Tokens = preload("res://scripts/theme_tokens.gd")
 const PaperCanvas = preload("res://scripts/paper_canvas.gd")
 const FlightView3D = preload("res://scripts/flight_view_3d.gd")
+const Sketch = preload("res://scripts/plane_sketch.gd")
 const ChargePad = preload("res://scripts/charge_pad.gd")
 const StorePolicy = preload("res://scripts/store_policy.gd")
 const UiRules = preload("res://scripts/ui_rules.gd")
@@ -93,7 +94,21 @@ var _daily_plane_buttons: Array = []
 
 # named node references
 var _notice_label: Label
-var _screen_tag: Label
+const Instruments = preload("res://scripts/flight_instruments.gd")
+var _sheets: Instruments.Sheets
+var _chart: Instruments.Altitude
+var _wind_dial: Instruments.Wind
+const Feedback = preload("res://scripts/ink_feedback.gd")
+const Island = preload("res://scripts/ink_island.gd")
+const Motion = preload("res://scripts/paper_motion.gd")
+const Hangar = preload("res://scripts/hangar_view.gd")
+var _island: Island
+var _motion: Motion
+var _hangar: Hangar
+var _night := false
+var _theme_button: Button
+var _motion_button: Button
+var _backdrop: ColorRect
 var _readonly_badge: Label
 var _frozen_badge: Label
 var _reload_store_button: Button
@@ -391,6 +406,11 @@ func _init_session() -> void:
 func _mk_lbl(node_name: String, text: String, size: int = 16, color: Color = Tokens.INK, mono: bool = false, wrap: bool = true) -> Label:
 	var l: Label = Tokens.label(text, size, color, mono)
 	l.name = node_name
+	l.set_meta("day_color", color)
+	if _night:
+		l.add_theme_color_override("font_color", Tokens.night_text(color))
+	if size >= 19 and not mono:
+		l.add_theme_font_override("font", Tokens.bold_font())
 	if not wrap:
 		l.autowrap_mode = TextServer.AUTOWRAP_OFF
 	return l
@@ -398,6 +418,10 @@ func _mk_lbl(node_name: String, text: String, size: int = 16, color: Color = Tok
 func _mk_btn(node_name: String, text: String, variation: String = "") -> Button:
 	var b: Button = Tokens.button(text, variation)
 	b.name = node_name
+	var fx := Feedback.new()
+	fx.name = "InkFeedback"
+	fx.reduced = _reduce_motion
+	b.add_child(fx)
 	return b
 
 func _vbox(node_name: String = "", sep: int = 10) -> VBoxContainer:
@@ -435,11 +459,11 @@ func _build_ui() -> void:
 	_root.theme = Tokens.make_theme()
 	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	layer.add_child(_root)
-	var bg := PaperBackground.new()
-	bg.name = "Background"
-	bg.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_root.add_child(bg)
+	_backdrop = ColorRect.new()
+	_backdrop.color = Tokens.PAPER
+	_backdrop.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_backdrop.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_root.add_child(_backdrop)
 	var margin := MarginContainer.new()
 	margin.name = "PageMargin"
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -451,11 +475,6 @@ func _build_ui() -> void:
 	var page := _vbox("Page", 10)
 	margin.add_child(page)
 	page.add_child(_build_topbar())
-	var rule := ColorRect.new()
-	rule.name = "Rule"
-	rule.color = Tokens.INK
-	rule.custom_minimum_size = Vector2(0, 2)
-	page.add_child(rule)
 	var host := Control.new()
 	host.name = "PanelHost"
 	host.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -494,21 +513,28 @@ func _build_ui() -> void:
 	_restore_backup_button.visible = false
 	notice_row.add_child(_restore_backup_button)
 	page.add_child(notice_row)
+	_motion = Motion.new()
+	_motion.reduced = _reduce_motion
+	_root.add_child(_motion)
 
 func _build_topbar() -> Control:
 	var bar := _hbox("TopBar", 12)
-	var stamp := _mk_lbl("Stamp", "一纸冲天", 15, Tokens.MARK_RED, false, false)
-	stamp.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	bar.add_child(stamp)
-	var title := _mk_lbl("BrandTitle", "FoldFly", 30, Tokens.INK, false, false)
-	bar.add_child(title)
-	var sub := _mk_lbl("BrandSub", "作业本 × 航空图鉴", 13, Tokens.PENCIL, false, false)
-	sub.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	bar.add_child(sub)
+	var brand := _mk_lbl("BrandTitle", "FoldFly", 29, Tokens.INK, false, false)
+	brand.add_theme_font_override("font", Tokens.bold_font())
+	bar.add_child(brand)
+	bar.add_child(_mk_lbl("Stamp", "一纸冲天", 16, Tokens.PENCIL, false, false))
 	bar.add_child(_spacer())
-	_screen_tag = _mk_lbl("ScreenTag", "", 14, Tokens.PENCIL, false, false)
-	_screen_tag.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	bar.add_child(_screen_tag)
+	_island = Island.new()
+	bar.add_child(_island)
+	bar.add_child(_spacer())
+	_motion_button = _mk_btn("MotionButton", "动效：关" if _reduce_motion else "动效：开")
+	_motion_button.tooltip_text = "切换界面动效和折纸动画"
+	_motion_button.pressed.connect(_on_fold_motion)
+	bar.add_child(_motion_button)
+	_theme_button = _mk_btn("ThemeButton", "夜间")
+	_theme_button.tooltip_text = "切换日间与夜间主题"
+	_theme_button.pressed.connect(_switch_theme)
+	bar.add_child(_theme_button)
 	_readonly_badge = _mk_lbl("ReadOnlyBadge", "只读", 13, Tokens.MARK_RED, true, false)
 	_readonly_badge.visible = false
 	_readonly_badge.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -527,20 +553,32 @@ func _build_topbar() -> Control:
 
 func _build_home_panel() -> Control:
 	var v := _vbox("HomePanel", 10)
-	var head := _vbox("HomeHead", 2)
-	head.add_child(_mk_lbl("HomeTitle", "选一架经典机型", 24, Tokens.INK))
-	head.add_child(_mk_lbl("HomeSub", "按历史经典折序，从真实纸张折起——成绩由 Go 几何气动内核计算，不受帧率影响。", 14, Tokens.PENCIL))
-	v.add_child(head)
-	_daily_entry_card = _panel("DailyEntryCard", "SoftCard")
-	var der := _hbox("DailyEntryRow", 12)
-	_daily_entry_label = _mk_lbl("DailyEntryLabel", "", 14, Tokens.INK, false, true)
-	_daily_entry_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	der.add_child(_daily_entry_label)
-	_daily_entry_button = _mk_btn("DailyChallengeButton", "每日挑战 →", "PrimaryButton")
-	_daily_entry_button.pressed.connect(_on_open_daily)
-	der.add_child(_daily_entry_button)
-	_daily_entry_card.add_child(der)
-	v.add_child(_daily_entry_card)
+	var panorama := Control.new()
+	panorama.name = "Panorama"
+	panorama.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	panorama.custom_minimum_size.y = 202
+	panorama.clip_contents = true
+	v.add_child(panorama)
+	_hangar = Hangar.new()
+	_hangar.reduced = _reduce_motion
+	panorama.add_child(_hangar)
+	_hangar.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var welcome := _vbox("Welcome", 8)
+	welcome.set_anchors_and_offsets_preset(Control.PRESET_CENTER_LEFT)
+	welcome.position = Vector2(42, -83)
+	panorama.add_child(welcome)
+	var heading := Tokens.label("一纸冲天", 50, Tokens.INK)
+	heading.add_theme_font_override("font", Tokens.bold_font())
+	heading.autowrap_mode = TextServer.AUTOWRAP_OFF
+	welcome.add_child(heading)
+	var lead := Tokens.label("选一张纸，折出你的第一条航线。", 17, Tokens.INK)
+	lead.autowrap_mode = TextServer.AUTOWRAP_OFF
+	welcome.add_child(lead)
+	var start := _mk_btn("FirstFlightButton", "开始试飞   →", "PrimaryButton")
+	start.tooltip_text = "从经典尖头机开始，选择纸张并折叠"
+	start.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	start.pressed.connect(_on_plane_pressed.bind("dart"))
+	welcome.add_child(start)
 	_draft_banner = _panel("DraftBanner", "SoftCard")
 	var dh := _hbox("DraftRow", 10)
 	_draft_label = _mk_lbl("DraftLabel", "", 14, Tokens.INK, false, false)
@@ -554,40 +592,52 @@ func _build_home_panel() -> Control:
 	dh.add_child(_draft_discard)
 	_draft_banner.add_child(dh)
 	v.add_child(_draft_banner)
-	var scroll := ScrollContainer.new()
-	scroll.name = "HomeScroll"
-	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var head := _hbox("HomeHead", 12)
+	head.add_child(_mk_lbl("HomeTitle", "选择机型", 20, Tokens.INK, false, false))
+	head.add_child(_mk_lbl("HomeSub", "7 款经典折法", 14, Tokens.PENCIL, false, false))
+	v.add_child(head)
 	_plane_grid = GridContainer.new()
 	_plane_grid.name = "PlaneGrid"
-	_plane_grid.columns = 3
-	_plane_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_plane_grid.add_theme_constant_override("h_separation", 12)
-	_plane_grid.add_theme_constant_override("v_separation", 12)
-	scroll.add_child(_plane_grid)
-	v.add_child(scroll)
-	var order := ["dart", "suzanne", "mach5", "skyking", "nakamura", "zerofighter", "blackburn"]
-	for id in order:
+	_plane_grid.columns = 7
+	_plane_grid.add_theme_constant_override("h_separation", 9)
+	v.add_child(_plane_grid)
+	for id in ["dart", "suzanne", "mach5", "skyking", "nakamura", "zerofighter", "blackburn"]:
 		var info: Dictionary = _planes_by_id.get(id, {})
-		var note: Dictionary = PLANE_NOTES.get(id, {"tag": "", "story": ""})
-		var card := _panel("PlaneCard_" + id, "Card")
-		card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		var cv := _vbox("CardBody_" + id, 6)
-		cv.add_child(_mk_lbl("PlaneName_" + id, str(info.get("name", id)), 19, Tokens.INK))
-		cv.add_child(_mk_lbl("PlaneTag_" + id, str(note.get("tag", "")), 13, Tokens.GOLD.darkened(0.38), false, false))
-		var story := _mk_lbl("PlaneStory_" + id, str(note.get("story", "")), 13, Tokens.PENCIL)
-		story.size_flags_vertical = Control.SIZE_EXPAND_FILL
-		cv.add_child(story)
-		cv.add_child(_mk_lbl("PlaneSteps_" + id, "折序 " + str(int(info.get("stepCount", 0))) + " 步 · 由 Go 内核重放", 12, Tokens.PENCIL, true, false))
-		var btn := _mk_btn("PlaneButton_" + id, "选这架 · 选纸 →", "PrimaryButton")
-		if info.is_empty():
-			btn.text = "无可用机型"
-			btn.disabled = true
+		var note: Dictionary = PLANE_NOTES[id]
+		var btn := _mk_btn("PlaneButton_" + id, "")
+		btn.custom_minimum_size = Vector2(108, 122)
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.disabled = info.is_empty()
+		btn.accessibility_name = str(info.get("name", id)) + " · 选纸"
+		btn.tooltip_text = str(note.story)
 		btn.pressed.connect(_on_plane_pressed.bind(id))
-		cv.add_child(btn)
-		card.add_child(cv)
-		_plane_grid.add_child(card)
+		var cv := _vbox("CardBody_" + id, 3)
+		cv.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		btn.add_child(cv)
+		cv.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		cv.alignment = BoxContainer.ALIGNMENT_CENTER
+		var sketch := Sketch.new(id)
+		sketch.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		cv.add_child(sketch)
+		var title := str(info.get("name", id)).get_slice("（", 0)
+		var caption := _mk_lbl("PlaneName_" + id, title, 15, Tokens.INK, false, false)
+		caption.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		cv.add_child(caption)
+		var tag := str(note.tag).replace("里程碑 ", " ").get_slice(" · 20", 0)
+		var detail := _mk_lbl("PlaneTag_" + id, tag, 12, Tokens.PENCIL, false, false)
+		detail.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		cv.add_child(detail)
+		_plane_grid.add_child(btn)
+	_daily_entry_card = _panel("DailyEntryCard")
+	var der := _hbox("DailyEntryRow", 12)
+	_daily_entry_label = _mk_lbl("DailyEntryLabel", "", 14, Tokens.INK)
+	_daily_entry_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	der.add_child(_daily_entry_label)
+	_daily_entry_button = _mk_btn("DailyChallengeButton", "每日挑战 →", "PrimaryButton")
+	_daily_entry_button.pressed.connect(_on_open_daily)
+	der.add_child(_daily_entry_button)
+	_daily_entry_card.add_child(der)
+	v.add_child(_daily_entry_card)
 	return v
 
 func _build_paper_panel() -> Control:
@@ -611,7 +661,7 @@ func _build_paper_panel() -> Control:
 	var body := _hbox("PaperBody", 16)
 	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	body_scroll.add_child(body)
+	body.add_child(body_scroll)
 	var left := _vbox("PaperChoices", 6)
 	left.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	left.add_child(_mk_lbl("PaperSpecLabel", "纸张规格", 16, Tokens.INK))
@@ -678,20 +728,30 @@ func _build_paper_panel() -> Control:
 	_begin_fold.custom_minimum_size = Vector2(190, 46)
 	_begin_fold.pressed.connect(_on_begin_fold)
 	actions.add_child(_begin_fold)
-	actions.add_child(_mk_lbl("PaperSaveHint", "折纸进度自动保存为草稿（当前版本 v6/f7 隔离）", 12, Tokens.PENCIL, false, false))
-	left.add_child(actions)
-	body.add_child(left)
+	actions.add_child(_mk_lbl("PaperSaveHint", "折纸进度会自动保存为草稿", 12, Tokens.PENCIL, false, false))
+	body_scroll.add_child(left)
 	var side := _panel("PaperPreviewCard", "SoftCard")
 	side.custom_minimum_size = Vector2(280, 0)
 	var sv := _vbox("PaperPreviewBody", 8)
 	sv.add_child(_mk_lbl("SheetPreviewLabel", "当前纸张", 15, Tokens.INK))
 	_sheet_summary = _mk_lbl("SheetSummary", "", 26, Tokens.INK, true)
 	sv.add_child(_sheet_summary)
-	sv.add_child(_mk_lbl("SheetNote", "真实尺寸以米进入折叠与气动提取；成绩只来自 Go 内核。", 12, Tokens.PENCIL))
+	_sheets = Instruments.Sheets.new()
+	_sheets.name = "SheetStack"
+	_sheets.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_sheets.custom_minimum_size.y = 164
+	sv.add_child(_sheets)
+	sv.add_child(_mk_lbl("SheetNote", "纸张尺寸和克重会影响机身重量与翼载荷。", 12, Tokens.PENCIL))
 	sv.add_child(_mk_lbl("SheetLegend", "谷折：墨蓝虚线　山折：朱红点线", 12, Tokens.PENCIL))
 	side.add_child(sv)
 	body.add_child(side)
-	v.add_child(body_scroll)
+	v.add_child(body)
+	v.add_child(actions)
+	body_scroll.resized.connect(func():
+		var compact := body_scroll.size.x < 710
+		pgrid.columns = 3 if compact else 4
+		ggrid.columns = 3 if compact else 4
+	)
 	return v
 
 func _build_fold_panel() -> Control:
@@ -765,7 +825,7 @@ func _build_fold_panel() -> Control:
 	_to_launch.pressed.connect(_on_to_launch)
 	controls.add_child(_to_launch)
 	v.add_child(controls)
-	v.add_child(_mk_lbl("FoldLegend", "真实拖拽：抓住墨圈纸角/金框目标点拉到金色落点（偏差经 Go 写入真实几何）；也可用按钮/方向键/空格/自动演示。完成全部子操作后展示真实 3D 网格。", 12, Tokens.PENCIL))
+	v.add_child(_mk_lbl("FoldLegend", "将蓝圈拖到金色落点，偏差会影响折痕。也可用方向键逐步折叠，或按空格自动演示。", 12, Tokens.PENCIL))
 	return v
 
 func _build_launch_panel() -> Control:
@@ -812,7 +872,7 @@ func _build_launch_panel() -> Control:
 	side_scroll.custom_minimum_size = Vector2(356, 0)
 	side_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	side_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	var side := _vbox("LaunchSide", 6)
+	var side := _vbox("LaunchSide", 4)
 	side.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	side_scroll.add_child(side)
 	side.add_child(_mk_lbl("ThrowParamsTitle", "投掷参数", 18, Tokens.INK))
@@ -847,11 +907,11 @@ func _build_launch_panel() -> Control:
 		slider.set_value_no_signal(float(spec.get("default", spec["min"])))
 		_update_slider_label(str(spec["id"]), float(spec.get("default", spec["min"])))
 		side.add_child(row)
-	side.add_child(_mk_lbl("ThrowRangeHint", "边界：角度 0–75° · 力度 6–28 m/s · 风与侧风 ±4 m/s。越界值由内核拒绝。", 12, Tokens.PENCIL))
+	side.add_child(_mk_lbl("ThrowRangeHint", "角度 0–75°   ·   速度 6–28 m/s   ·   风速 ±4 m/s", 12, Tokens.PENCIL))
 	_launch_daily_hint = _mk_lbl("LaunchDailyHint", "", 13, Tokens.mark_red_text(), false, true)
 	_launch_daily_hint.visible = false
 	side.add_child(_launch_daily_hint)
-	side.add_child(_mk_lbl("TrimTitle", "机翼调校（trim，经 paper.ValidateTrim）", 16, Tokens.INK))
+	side.add_child(_mk_lbl("TrimTitle", "机翼微调", 16, Tokens.INK))
 	var trim_specs := [
 		{"id": "DihedralLeft", "label": "左上反角", "min": -20.0, "max": 20.0, "step": 0.5},
 		{"id": "DihedralRight", "label": "右上反角", "min": -20.0, "max": 20.0, "step": 0.5},
@@ -885,9 +945,13 @@ func _build_launch_panel() -> Control:
 	_throw_button = _mk_btn("ThrowButton", "投掷纸飞机 →", "PrimaryButton")
 	_throw_button.custom_minimum_size = Vector2(0, 52)
 	_throw_button.pressed.connect(_on_throw)
-	side.add_child(_throw_button)
-	side.add_child(_mk_lbl("ThrowNote", "预演仅为 Go 样本展示，不写历史；投掷结果、样本与摘要完全由 Go 内核计算，机翼调校进入真实气动提取。", 12, Tokens.PENCIL))
-	body.add_child(side_scroll)
+
+	side.add_child(_mk_lbl("ThrowNote", "调整机翼后，预演轨迹会随之更新。", 12, Tokens.PENCIL))
+	var rail := _vbox("LaunchRail", 8)
+	side_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	rail.add_child(side_scroll)
+	rail.add_child(_throw_button)
+	body.add_child(rail)
 	v.add_child(body)
 	return v
 
@@ -940,7 +1004,7 @@ func _build_flight_panel() -> Control:
 	_cancel_flight_button.pressed.connect(_on_cancel_flight)
 	controls.add_child(_cancel_flight_button)
 	v.add_child(controls)
-	v.add_child(_mk_lbl("FlightHint", "轨迹与姿态按 Go 内核固定样本插值回放；暂停、倍速或拖动进度都不会改变成绩。未落地前取消不计入历史。", 12, Tokens.PENCIL))
+	v.add_child(_mk_lbl("FlightHint", "暂停、倍速或拖动进度不会改变成绩。落地前取消试飞，不记入历史。", 12, Tokens.PENCIL))
 	return v
 
 func _build_result_panel() -> Control:
@@ -971,6 +1035,12 @@ func _build_result_panel() -> Control:
 		else:
 			_result_height = num
 	cv.add_child(metrics)
+	cv.add_child(_mk_lbl("ChartCaption", "飞行高度随时间变化   ·   橙点为最高点", 13, Tokens.PENCIL, false, false))
+	_chart = Instruments.Altitude.new()
+	_chart.name = "HeightOverTime"
+	_chart.custom_minimum_size.y = 94
+	_chart.tooltip_text = "飞行高度随时间变化，橙点标记最高点"
+	cv.add_child(_chart)
 	_result_drift = _mk_lbl("ResultDrift", "", 14, Tokens.PENCIL, true)
 	cv.add_child(_result_drift)
 	var rule := ColorRect.new()
@@ -1041,7 +1111,7 @@ func _build_history_panel() -> Control:
 	_history_empty = _mk_lbl("HistoryEmpty", "还没有飞行记录。完成一次试飞后，成绩与轨迹会保存在这里。", 16, Tokens.PENCIL)
 	_history_empty.visible = false
 	v.add_child(_history_empty)
-	v.add_child(_mk_lbl("HistoryNote", "历史保存在当前版本键 foldfly-flight-history-v1-f6-a7；旧版本记录只读保留，不混入当前列表。", 12, Tokens.PENCIL))
+	v.add_child(_mk_lbl("HistoryNote", "飞行记录保存在本机，旧版成绩只供查阅。", 12, Tokens.PENCIL))
 	return v
 
 # =========================================================================
@@ -1191,6 +1261,7 @@ func _abort_flight_after_error() -> void:
 	_play_active = false
 	_settling = false
 	_play_rows = PackedFloat64Array()
+	_chart.hide()
 	_play_revision = ""
 	_play_time = 0.0
 	_play_duration = 0.0
@@ -1210,6 +1281,7 @@ func _refuse_flight_display(message: String) -> void:
 	_play_active = false
 	_settling = false
 	_play_rows = PackedFloat64Array()
+	_chart.hide()
 	_play_revision = ""
 	_play_time = 0.0
 	_play_duration = 0.0
@@ -1245,7 +1317,7 @@ func _render_notice() -> void:
 		color = Tokens.mark_red_text()
 	elif tone == "good":
 		color = Tokens.GRASS.darkened(0.25)
-	_notice_label.add_theme_color_override("font_color", color)
+	_notice_label.add_theme_color_override("font_color", Tokens.night_text(color) if _night else color)
 	if _readonly_badge != null:
 		_readonly_badge.visible = _read_only
 	if _frozen_badge != null:
@@ -1266,7 +1338,7 @@ func _render_notice() -> void:
 # State -> UI
 # =========================================================================
 
-func _apply_state(_animate_enter: bool) -> void:
+func _apply_state(animate_enter: bool) -> void:
 	if state.is_empty():
 		return
 	var screen: String = str(state.get("screen", "home"))
@@ -1288,13 +1360,17 @@ func _apply_state(_animate_enter: bool) -> void:
 		_charge_pad.reset_state()
 	for key in _panels:
 		_panels[key].visible = (key == screen)
-	_screen_tag.text = {
+	var stage: String = {
 		"home": "机库", "paper": "选纸", "fold": "折纸",
 		"launch": "发射台", "flight": "试飞", "result": "结算", "history": "飞行记录",
 		"daily": "每日挑战",
 	}.get(screen, "")
+	if screen == "fold":
+		stage += "  %d / %d" % [int(state.get("step", 0)), int(state.get("totalSteps", 0))]
+	if screen != "flight":
+		_island.show_stage(stage, _reduce_motion)
 	_home_button.disabled = (screen == "home")
-	_home_button.visible = screen != "flight"
+	_home_button.visible = screen not in ["flight", "home"]
 	_history_button.disabled = (screen == "history")
 	_history_button.visible = screen != "flight" and screen != "history"
 	match screen:
@@ -1325,6 +1401,46 @@ func _apply_state(_animate_enter: bool) -> void:
 			_set_status("未知页面状态：" + str(screen), "bad")
 			if _panels.has("home") and _panels["home"] != null:
 				_panels["home"].visible = true
+
+	if changed and _panels.has(screen):
+		_motion.stop()
+		if animate_enter:
+			_motion.unfold(_panels[screen], screen in ["home", "history"])
+		match screen:
+			"home": _motion.fan(_plane_grid)
+			"history": _motion.fan(_history_list)
+			"daily": _motion.fan(_panels.daily.find_child("DailyPlaneGrid", true, false))
+			"result": _motion.fan(_panels.result.find_child("ResultMetrics", true, false))
+		if screen in ["result", "flight"]:
+			_scatter_at_stage.call_deferred(screen)
+
+func _scatter_at_stage(screen: String) -> void:
+	if is_inside_tree() and _current_screen == screen:
+		_motion.scatter(_island.get_global_rect().get_center() + Vector2.DOWN * 18)
+
+func _switch_theme() -> void:
+	var old: Texture2D
+	if not _reduce_motion and DisplayServer.get_name() != "headless":
+		old = ImageTexture.create_from_image(get_viewport().get_texture().get_image())
+	_night = not _night
+	_charge_pad.night = _night
+	_charge_pad.queue_redraw()
+	_hangar.set_night(_night)
+	for view in [_flight_view, _launch_view, _fold_mesh_view]:
+		view.set_night(_night)
+	for child in _panels.home.find_child("Welcome", true, false).get_children():
+		if child is Label:
+			child.add_theme_color_override("font_color", Tokens.NIGHT_TEXT if _night else Tokens.INK)
+	_theme_button.text = "日间" if _night else "夜间"
+	_root.theme = Tokens.night_theme() if _night else Tokens.make_theme()
+	_backdrop.color = Tokens.NIGHT if _night else Tokens.PAPER
+	for label in _root.find_children("*", "Label", true, false):
+		if label.has_meta("day_color"):
+			var base: Color = label.get_meta("day_color")
+			label.add_theme_color_override("font_color", Tokens.night_text(base) if _night else base)
+	_render_notice()
+	if old:
+		_motion.unfold(_root, not _night, old)
 
 func _update_home() -> void:
 	var raw_offer = state.get("dailyOffer", null)
@@ -1378,6 +1494,7 @@ func _update_paper() -> void:
 		float(mat.get("thicknessUm", 0)), float(mat.get("bendingMdMnM", 0)), float(mat.get("bendingCdMnM", 0)),
 		float(mat.get("anisotropy", 0)), float(mat.get("minRadiusMm", 0)), float(mat.get("crispnessPct", 0)), float(mat.get("bulkDensity", 0)),
 	]
+	_sheets.select(Vector2(state.get("paperWidth", 0.0), state.get("paperHeight", 0.0)), str(state.get("grade", "")), _reduce_motion)
 	_sheet_summary.text = "%s\n%.1f × %.1f cm" % [str(state.get("paperName", "")), float(state.get("paperWidth", 0.0)) * 100.0, float(state.get("paperHeight", 0.0)) * 100.0]
 	_begin_fold.disabled = false
 
@@ -1403,8 +1520,8 @@ func _update_fold() -> void:
 	_fold_mesh_view.mouse_filter = Control.MOUSE_FILTER_STOP if show_fold_mesh else Control.MOUSE_FILTER_IGNORE
 	var hint := ""
 	if complete and not animating:
-		_fold_title.text = "折叠完成 · 已生成真实 3D 网格"
-		_fold_desc.text = "全部 %d 步已完成。下方网格由 Go 内核的折叠面片生成，可直接前往发射台试飞。" % total
+		_fold_title.text = "折叠完成"
+		_fold_desc.text = "已完成全部 %d 步。拖动查看机翼和机腹，准备好后前往发射台。" % total
 		_fold_progress.text = "已完成 %d / %d 步" % [step, total]
 	else:
 		if typeof(cs) == TYPE_DICTIONARY:
@@ -1469,7 +1586,6 @@ func _refresh_fold_geometry() -> void:
 			var caption := "第 %d/%d 步 · 已折 %d 步" % [step + 1, int(state.get("totalSteps", 0)), step]
 			if sub > 0:
 				caption += " · 子操作 %d" % (sub + 1)
-			caption += " · 2D 图层来自 Go StateAtCursor"
 			_fold_canvas.set_fold_data(res.get("layers", []), res.get("groups", []), float(state.get("paperWidth", 0.21)), float(state.get("paperHeight", 0.297)), crease, caption)
 			_fold_canvas.set_target(tgt if typeof(tgt) == TYPE_DICTIONARY else {})
 			_fold_layers_report = _fold_canvas.summary()
@@ -1782,6 +1898,9 @@ func _update_history() -> void:
 			if legacy:
 				meta = "旧版记录不可可信重建 · " + meta
 			info.add_child(_mk_lbl("HistoryTime_%d" % i, meta, 12, Tokens.PENCIL, true, false))
+		var plane_id := str(h.get("planeId", ""))
+		if not invalid and Sketch.OUTLINES.has(plane_id):
+			hb.add_child(Sketch.new(plane_id))
 		hb.add_child(info)
 		var replay := _mk_btn("HistoryReplay_%d" % i, "重播" if replayable else "只读", "" if replayable else "AccentButton")
 		if replayable:
@@ -1866,9 +1985,16 @@ func _fetch_fold_frames_at(step: int, sub: int, adj) -> Array:
 	if typeof(adj) == TYPE_DICTIONARY and adj.size() > 0:
 		req["adjustments"] = adj
 	var res := _json(str(bridge.fold_anim_frames(JSON.stringify(req))))
-	if bool(res.get("ok", false)):
-		return res.get("frames", [])
-	return []
+	# Go sends uniform samples as {progress, frames}. The canvas indexes polygon lists.
+	var samples = res.get("frames")
+	if not res.get("ok", false) or not samples is Array:
+		return []
+	var polygons := []
+	for sample in samples:
+		if not sample is Dictionary or not sample.get("frames") is Array or sample.frames.is_empty():
+			return []
+		polygons.append(sample.frames)
+	return polygons
 
 func _perform_fold_action(action: Dictionary, animate: bool, keep_auto: bool = false) -> Dictionary:
 	if _is_fold_animating():
@@ -1896,8 +2022,7 @@ func _perform_fold_action(action: Dictionary, animate: bool, keep_auto: bool = f
 				_fold_canvas.set_anim_frames(frames)
 				_update_fold()
 				return res
-		_refresh_fold_geometry()
-		_update_fold()
+		# _act already refreshed geometry for an immediate step.
 	return res
 
 func _on_fold_prev() -> void:
@@ -1917,6 +2042,19 @@ func _on_fold_reset() -> void:
 
 func _on_fold_motion() -> void:
 	_reduce_motion = not _reduce_motion
+	_motion_button.text = "动效：关" if _reduce_motion else "动效：开"
+	if _current_screen == "paper":
+		_update_paper()
+	_motion.reduced = _reduce_motion
+	_hangar.reduced = _reduce_motion
+	_hangar.sync_motion()
+	_motion.stop()
+	_island.show_stage(_island.caption, true)
+	for fx in _root.find_children("InkFeedback", "", true, false):
+		fx.reduced = _reduce_motion
+		fx.reset()
+	if _current_screen != "fold":
+		return
 	if _reduce_motion and _is_fold_animating():
 		_cancel_fold_anim()
 		_refresh_fold_geometry()
@@ -1926,7 +2064,7 @@ func _on_fold_drag_started(_norm: Vector2) -> void:
 	_fold_dragging = true
 	_stop_auto()
 	_cancel_fold_anim()
-	_fold_target_hint.text = "拖拽中：松手由 Go EvaluateDrag 判定；不够 68% 或未落入吸附范围将回退"
+	_fold_target_hint.text = "向金色落点拖动，指示线变绿时松手"
 
 func _on_fold_drag_cancelled() -> void:
 	_fold_dragging = false
@@ -2089,6 +2227,7 @@ func _on_speed_pressed() -> void:
 	_play_speed = float(PLAY_SPEEDS[idx])
 	var sp_text := "%d" % int(_play_speed) if is_equal_approx(_play_speed, round(_play_speed)) else "%.1f" % _play_speed
 	_speed_button.text = "倍速 %s×" % sp_text
+	_refresh_flight_pose()
 
 func _on_playback_slider_changed(value: float) -> void:
 	if _updating_slider or _current_screen != "flight" or not _play_active:
@@ -2238,6 +2377,7 @@ func _enter_flight_playback(_screen_changed: bool) -> void:
 		_refuse_flight_display("真实网格构建失败：" + str(mesh_res.get("error", "无效返回") if typeof(mesh_res) == TYPE_DICTIONARY else "无效返回"))
 		return
 	_play_rows = rows
+	_chart.display(rows, width)
 	_play_revision = rev
 	_play_duration = maxf(0.01, duration)
 	_flight_view.set_flight(_play_rows, width, rev, _play_duration)
@@ -2263,6 +2403,7 @@ func _refresh_flight_pose() -> void:
 	var pose: Dictionary = _flight_view.set_time(_play_time)
 	if pose.is_empty():
 		return
+	_island.show_stage(("试飞  %d×" % int(_play_speed)) if _playing else "已暂停", _reduce_motion)
 	_flight_time.text = "t %.2f s" % _play_time
 	_flight_distance.text = "距离 %.1f m" % float(pose["pos"].x)
 	_flight_height.text = "高度 %.1f m" % float(pose["pos"].y)
@@ -2396,21 +2537,6 @@ func get_debug_snapshot() -> Dictionary:
 # =========================================================================
 # Paper background (作业本方格纸)
 # =========================================================================
-class PaperBackground extends Control:
-	const TokensInner = preload("res://scripts/theme_tokens.gd")
-	func _draw() -> void:
-		draw_rect(Rect2(Vector2.ZERO, size), TokensInner.PAPER, true)
-		var step := 28.0
-		var col := Color(TokensInner.GRID_LINE, 0.42)
-		var x := 0.0
-		while x <= size.x:
-			draw_line(Vector2(x, 0), Vector2(x, size.y), col, 1.0)
-			x += step
-		var y := 0.0
-		while y <= size.y:
-			draw_line(Vector2(0, y), Vector2(size.x, y), col, 1.0)
-			y += step
-
 # =========================================================================
 # Legacy W1 boot probe (also exercised by exported bundle smoke tests)
 # =========================================================================
@@ -2494,11 +2620,17 @@ func _build_daily_panel() -> Control:
 	_daily_corrupt_label = _mk_lbl("DailyCorruptLabel", "", 13, Tokens.mark_red_text(), false, true)
 	_daily_corrupt_label.visible = false
 	cv.add_child(_daily_corrupt_label)
-	_daily_locked_note = _mk_lbl("DailyLockedNote", "开始挑战时冻结 UTC 日期、规则版本、事件、seed、风场、目标线与评分单位；完成时即使已过 UTC 午夜，仍计入开始日期。风场在发射台锁定，不可修改。", 13, Tokens.PENCIL)
+	_daily_locked_note = _mk_lbl("DailyLockedNote", "挑战开始后，日期、风场和评分规则锁定。跨过 UTC 午夜完成，成绩仍计入开始当天。", 13, Tokens.PENCIL)
 	cv.add_child(_daily_locked_note)
-	card.add_child(cv)
+	var row := _hbox("DailyConditions")
+	cv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(cv)
+	_wind_dial = Instruments.Wind.new()
+	_wind_dial.custom_minimum_size = Vector2(190, 184)
+	row.add_child(_wind_dial)
+	card.add_child(row)
 	body.add_child(card)
-	body.add_child(_mk_lbl("DailyPlaneHint", "选择机型开始挑战（纸张与材质在下一步自选；每日挑战与自由飞行分开，不写入自由飞行最佳）", 14, Tokens.INK))
+	body.add_child(_mk_lbl("DailyPlaneHint", "选择挑战机型，下一步挑选纸张。挑战成绩与自由飞行分开记录。", 14, Tokens.INK))
 	var grid := GridContainer.new()
 	grid.name = "DailyPlaneGrid"
 	grid.columns = 3
@@ -2508,7 +2640,8 @@ func _build_daily_panel() -> Control:
 	_daily_plane_buttons = []
 	for id in order:
 		var info: Dictionary = _planes_by_id.get(id, {})
-		var btn := _mk_btn("DailyPlaneButton_" + id, "用「" + str(info.get("name", id)) + "」挑战")
+		var btn := _mk_btn("DailyPlaneButton_" + id, str(info.get("name", id)))
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		if info.is_empty():
 			# U16: empty catalog -> button disabled, never dispatch an action.
 			btn.text = "无可用机型"
@@ -2523,6 +2656,9 @@ func _build_daily_panel() -> Control:
 func _update_daily() -> void:
 	var raw_offer = state.get("dailyOffer", null)
 	var offer: Dictionary = raw_offer if typeof(raw_offer) == TYPE_DICTIONARY else {}
+	_wind_dial.visible = not offer.is_empty()
+	_wind_dial.vector = Vector2(offer.get("windCross", 0), -float(offer.get("windHead", 0)))
+	_wind_dial.queue_redraw()
 	for btn in _daily_plane_buttons:
 		if btn != null:
 			btn.disabled = offer.is_empty() or (btn.disabled and btn.text == "无可用机型")
