@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -97,6 +96,23 @@ func TestHelperProcess(t *testing.T) {
 		writeResult(info)
 		s.Close()
 		os.Exit(0)
+	case "recover_try":
+		// Read-only contender: load, attempt Recover, report everything; must
+		// not mutate the directory when another process holds the lock.
+		l := s.Load()
+		info["load_ok"] = l.OK
+		info["load_frozen"] = l.Frozen
+		info["load_needs_recovery"] = l.NeedsRecovery
+		rec := s.Recover()
+		info["recover_ok"] = rec.OK
+		info["recover_recovered"] = rec.Recovered
+		info["recover_frozen"] = rec.Frozen
+		info["recover_needs_recovery"] = rec.NeedsRecovery
+		info["recover_read_only"] = rec.ReadOnly
+		info["recover_error"] = rec.Error
+		writeResult(info)
+		s.Close()
+		os.Exit(0)
 	case "race":
 		// Wait at the barrier after opening? No: race to Open+Save as fast as
 		// possible once the start file appears (barrier released below).
@@ -165,19 +181,6 @@ func waitReady(t *testing.T, path string, timeout time.Duration) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for ready file %s", path)
-}
-
-func inodeOf(t *testing.T, path string) uint64 {
-	t.Helper()
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		t.Fatal("no stat_t")
-	}
-	return st.Ino
 }
 
 func TestCrossProcessLockHoldContendKill(t *testing.T) {

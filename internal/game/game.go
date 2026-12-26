@@ -1,11 +1,5 @@
-// Package game holds language-neutral game-rule models shared by the
-// internal/game subpackages. It is pure logic: no DOM, no rendering, no i18n
-// runtime and no aero engine import.
-//
-// Version tags in this package are *data describing old/new storage
-// generations*. The authoritative runtime constants stay at foldfly's G10
-// values (fold engine 5, flight model 6); this package never flips them and
-// never rewrites an archived record to a newer tag.
+// Package game holds pure game rules. Version tags describe stored records
+// and never authorize rewriting an archived record to a newer generation.
 package game
 
 import (
@@ -50,19 +44,17 @@ func Int(v int) string { return strconv.Itoa(v) }
 // Notice keys below are existing zh source keys of data/i18n/*.json. They are
 // emitted as metadata; the UI translates them with i18n.TMeta/TWith.
 const (
-	NoticeLegacyShare        = "这是旧版分享链接，折序是否一致无法验证。"
-	NoticeShareInvalid       = "分享链接无效或来自旧版折序，请重新选择配置。"
-	NoticeOtherFoldEngine    = "链接使用其他折叠引擎版本，几何可能不同。"
-	NoticeOtherFlightModel   = "链接使用其他飞行模型版本，结果可能不同。"
-	NoticeNoFoldEngine       = "链接未记录折叠引擎版本，几何可能不同。"
-	NoticeNoFlightModel      = "链接未记录飞行模型版本，结果可能不同。"
+	NoticeLegacyDraft     = "这是旧版草稿，无法验证折序是否一致。"
+	NoticeInvalidRecord   = "记录无效或使用旧版折序，请重新选择配置。"
+	NoticeOtherFoldEngine = "草稿使用其他折叠引擎版本，几何可能不同。"
+
 	NoticeOtherVersionResult = "当前模型结果不同，可能来自其他版本。"
-	NoticeDesignInvalid      = "设计链接无效或来自不兼容版本。"
-	NoticeLegacyCareer       = "检测到不兼容的旧版生涯存档,已完成进度不可读;请重置后重新开始。"
-	NoticeFormatVersion      = "格式版本不兼容(需要 v{version})"
-	NoticeHangarCorrupt      = "整档机库存档已损坏，原文已隔离；保存新机型不会覆盖它。"
-	NoticeQuarantined        = "{count} 条隔离存档未参与飞行"
-	NoticeTimeLimit          = "模拟达到时限，未计入纪录。"
+
+	NoticeLegacyCareer  = "检测到不兼容的旧版生涯存档,已完成进度不可读;请重置后重新开始。"
+	NoticeFormatVersion = "格式版本不兼容(需要 v{version})"
+	NoticeHangarCorrupt = "整档机库存档已损坏，原文已隔离；保存新机型不会覆盖它。"
+	NoticeQuarantined   = "{count} 条隔离存档未参与飞行"
+	NoticeTimeLimit     = "模拟达到时限，未计入纪录。"
 )
 
 // Invalid-reason keys mirror the TS competition module.
@@ -291,22 +283,6 @@ func SignatureOf(v any) (string, error) {
 		return "", err
 	}
 	return jsjson.FNV1aString(string(b)), nil
-}
-
-// EncodeURIComponent mirrors JavaScript's encodeURIComponent: the eight
-// unreserved marks are kept, everything else is UTF-8 percent-encoded.
-func EncodeURIComponent(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-			c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')' {
-			b.WriteByte(c)
-			continue
-		}
-		fmt.Fprintf(&b, "%%%02X", c)
-	}
-	return b.String()
 }
 
 // Finite reports whether v is a finite float (JS Number.isFinite equivalent).

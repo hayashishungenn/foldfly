@@ -18,10 +18,9 @@ import (
 )
 
 var skipDirs = map[string]bool{
-	".git":         true,
-	"node_modules": true,
-	"dist":         true,
-	".claude":      true,
+	".git":    true,
+	"build":   true,
+	".claude": true,
 }
 
 func main() {

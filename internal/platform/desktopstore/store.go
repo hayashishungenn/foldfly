@@ -85,6 +85,10 @@ type OpenResult struct {
 	Frozen        bool              `json:"frozen,omitempty"`
 	PendingDigest string            `json:"pending_digest,omitempty"`
 	PendingState  string            `json:"pending_state,omitempty"`
+	// FutureSchema is the newer save schema version detected in main (valid
+	// JSON with integer schema > Schema). It latches the store read-only so a
+	// downgrade never archives/overwrites a newer save.
+	FutureSchema int `json:"future_schema,omitempty"`
 }
 
 // Save status values (structured persistence result, stage 4 P0).
@@ -94,6 +98,17 @@ const (
 	SaveStatusUnconfirmed = "unconfirmed" // published (main_may_have_changed) but final read-back failed: writes frozen until Recover
 	SaveStatusFrozen      = "frozen"      // a previous unconfirmed publish is still pending; this Save was refused untouched
 	SaveStatusReadOnly    = "read_only"   // OS lock not held: nothing was written
+)
+
+// Recover status values (structured persistence result contract, v0.7.3).
+// Recover/AcceptCurrent/RestoreBackup always fill Status so the bridge,
+// session and UI can branch on structure instead of parsing Error text.
+const (
+	RecoverStatusFailed      = "failed"      // refused/failed without a pending freeze (nothing mutated)
+	RecoverStatusRecovered   = "recovered"   // verified reload / accept / restore succeeded and lifted the freeze
+	RecoverStatusReadOnly    = "read_only"   // OS lock not held: a pending marker is never touched; plain reload is read-only
+	RecoverStatusFrozen      = "frozen"      // refused or failed while a pending publish stays frozen with evidence
+	RecoverStatusUnconfirmed = "unconfirmed" // main was replaced by this recovery but the post-write check failed
 )
 
 // SaveResult is the JSON shape returned by store_save and carried (mapped)
@@ -123,6 +138,7 @@ type SaveResult struct {
 // compares its entries digest with the unconfirmed publish. Only an exact
 // match lifts the write freeze.
 type RecoverResult struct {
+	Status                string            `json:"status,omitempty"`
 	OK                    bool              `json:"ok"`
 	Recovered             bool              `json:"recovered"`
 	Accepted              bool              `json:"accepted,omitempty"`
@@ -165,17 +181,18 @@ type pendingPublish struct {
 
 // Store owns one directory's save file, backup, OS lock and corrupt archive.
 type Store struct {
-	dir        string
-	lock       *FileLock
-	dirInfo    os.FileInfo
-	locked     bool
-	readOnly   bool
-	lockErr    string
-	backend    string
-	legacyLock bool
-	closeOnce  bool
-	pending    *pendingPublish
-	mu         sync.Mutex
+	dir          string
+	lock         *FileLock
+	dirInfo      os.FileInfo
+	locked       bool
+	readOnly     bool
+	lockErr      string
+	backend      string
+	legacyLock   bool
+	closeOnce    bool
+	pending      *pendingPublish
+	futureSchema int
+	mu           sync.Mutex
 
 	// Hook is test-only fault injection; nil in production.
 	Hook FaultHook
@@ -210,6 +227,7 @@ func Open(dir string) *Store {
 	if info, err := os.Lstat(legacyPath); err == nil {
 		s.legacyLock = true
 		s.readOnly = true
+		s.recordDirIdentityLocked()
 		if info.Mode().IsRegular() && info.Size() == 0 {
 			s.lockErr = "检测到旧版锁文件 foldfly_save.lock，为安全起见以只读方式打开；请确认没有其他 FoldFly 实例后手动移除"
 		} else {
@@ -218,6 +236,7 @@ func Open(dir string) *Store {
 		return s
 	} else if !os.IsNotExist(err) {
 		s.readOnly = true
+		s.recordDirIdentityLocked()
 		s.lockErr = "无法检查旧版锁路径: " + err.Error()
 		return s
 	}
@@ -225,6 +244,7 @@ func Open(dir string) *Store {
 	fl, err := openLockFile(lockPath)
 	if err != nil {
 		s.readOnly = true
+		s.recordDirIdentityLocked()
 		s.lockErr = "无法打开存档锁: " + err.Error()
 		return s
 	}
@@ -232,6 +252,7 @@ func Open(dir string) *Store {
 	if err != nil {
 		_ = fl.Close()
 		s.readOnly = true
+		s.recordDirIdentityLocked()
 		s.lockErr = "无法获取存档锁: " + err.Error()
 		return s
 	}
@@ -242,24 +263,51 @@ func Open(dir string) *Store {
 		// (if present) is still surfaced read-only for conservative display.
 		_ = fl.Close()
 		s.readOnly = true
+		s.recordDirIdentityLocked()
 		s.lockErr = "另一个 FoldFly 实例正在使用该存档（OS 文件锁活跃），本实例为只读"
 		s.loadPendingMarkerLocked()
 		return s
 	}
 	s.lock = fl
 	s.locked = true
-	if di, diErr := os.Stat(dir); diErr == nil {
-		s.dirInfo = di
+	// S16: record the directory identity AFTER locking and verify it is stable
+	// across the open. If Stat fails, or the directory changes identity while
+	// we open, fail closed (read-only): an identity that was never recorded is
+	// never treated as proven.
+	if !s.recordDirIdentityLocked() {
+		s.readOnly = true
+		s.lockErr = "无法确认存档目录身份，已按只读方式打开（拒绝写入）"
 	}
 	s.loadPendingMarkerLocked()
 	return s
 }
 
+// statDir is os.Stat, replaceable only by same-package tests to inject Stat
+// failures deterministically (nil hook equivalent in production). Package tests
+// run sequentially, so a test restores it via t.Cleanup.
+var statDir = func(path string) (os.FileInfo, error) { return os.Stat(path) }
+
+// recordDirIdentityLocked stats dir twice and records the identity only when
+// both stats agree; otherwise dirInfo stays nil and dirIdentityOKLocked fails
+// closed (S16).
+func (s *Store) recordDirIdentityLocked() bool {
+	di, err := statDir(s.dir)
+	if err != nil {
+		return false
+	}
+	cur, err := statDir(s.dir)
+	if err != nil || !os.SameFile(di, cur) {
+		return false
+	}
+	s.dirInfo = di
+	return true
+}
+
 func (s *Store) dirIdentityOKLocked() bool {
 	if s.dirInfo == nil {
-		return true
+		return false // fail-closed: no recorded identity means identity is never proven (S16)
 	}
-	cur, err := os.Stat(s.dir)
+	cur, err := statDir(s.dir)
 	if err != nil {
 		return false
 	}
@@ -391,6 +439,33 @@ type parsedSave struct {
 	Entries map[string]string
 }
 
+// futureSchemaOf returns the schema version when raw is a JSON object whose
+// integer "schema" field is newer than this build supports. It is a downgrade
+// guard only: it never accepts a document for loading.
+func futureSchemaOf(raw []byte) int {
+	var doc struct {
+		Schema json.RawMessage `json:"schema"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Schema) == 0 {
+		return 0
+	}
+	var v int
+	if err := json.Unmarshal(doc.Schema, &v); err != nil {
+		return 0
+	}
+	if v > Schema {
+		return v
+	}
+	return 0
+}
+
+// futureSchemaNotice is the user-facing prompt shown when a newer save format
+// must not be downgraded by this release.
+func futureSchemaNotice(found int) string {
+	return fmt.Sprintf("存档由更新版本写入（schema %d），当前版本仅支持 schema %d；为避免降级覆盖，已以只读方式打开（原文件保留），不会写入或归档原存档",
+		found, Schema)
+}
+
 // parseSave validates a save document strictly via internal/strictjson:
 // one JSON object, schema 1, optional savedAt string, entries object whose
 // values are all strings. Unknown/aliased fields, duplicate keys (which Go
@@ -478,26 +553,34 @@ func (s *Store) markUnconfirmed(res *SaveResult, entries map[string]string, raw 
 	return *res
 }
 
-func (s *Store) corruptArchiveName() string {
+// uniqueArchivePathLocked returns an unused sibling file name for prefix in
+// the store directory. It probes bounded timestamp/counter candidates first and
+// falls back to a pid/nanosecond suffix; callers must still publish through a
+// non-overwriting primitive (O_EXCL or hard link) so evidence is never lost.
+func (s *Store) uniqueArchivePathLocked(prefix string) string {
 	stamp := s.now().Unix()
-	base := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.corrupt-%d.json", stamp))
+	base := filepath.Join(s.dir, fmt.Sprintf("%s-%d.json", prefix, stamp))
 	if _, err := os.Lstat(base); os.IsNotExist(err) {
 		return base
 	}
 	for n := 1; n < 1000; n++ {
-		cand := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.corrupt-%d-%d.json", stamp, n))
+		cand := filepath.Join(s.dir, fmt.Sprintf("%s-%d-%d.json", prefix, stamp, n))
 		if _, err := os.Lstat(cand); os.IsNotExist(err) {
 			return cand
 		}
 	}
 	for attempt := 0; attempt < 1000; attempt++ {
 		s.seq++
-		cand := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.corrupt-%d-u%d.json", stamp, s.seq))
+		cand := filepath.Join(s.dir, fmt.Sprintf("%s-%d-u%d.json", prefix, stamp, s.seq))
 		if _, err := os.Lstat(cand); os.IsNotExist(err) {
 			return cand
 		}
 	}
-	return filepath.Join(s.dir, fmt.Sprintf("foldfly_save.corrupt-%d-u%d-%d.json", stamp, os.Getpid(), s.now().UnixNano()))
+	return filepath.Join(s.dir, fmt.Sprintf("%s-%d-u%d-%d.json", prefix, stamp, os.Getpid(), s.now().UnixNano()))
+}
+
+func (s *Store) corruptArchiveName() string {
+	return s.uniqueArchivePathLocked("foldfly_save.corrupt")
 }
 
 // Load reads the current save (or one-generation backup fallback) without
@@ -567,10 +650,35 @@ func (s *Store) loadLocked() OpenResult {
 		return res
 	}
 	mainProblem := ""
+	if mainUnsafe == "" && mainErr != nil && !mainExists {
+		// F03 fail-closed: a non-ENOENT Lstat/read error means main's existence
+		// is unknown. Never treat it as "missing" (which would look like an
+		// empty first run and allow a write over unknown state).
+		res.OK = false
+		res.ReadOnly = true
+		res.Notice = "无法确认主存档状态（读取失败: " + mainErr.Error() + "），已按空存档只读启动（原文件保留）"
+		res.NoticeTone = "warn"
+		return res
+	}
 	if mainExists && mainErr != nil {
 		mainProblem = "读取失败: " + mainErr.Error()
 	}
 	if mainExists && mainErr == nil {
+		// M10.4 downgrade guard: a structurally valid save written by a newer
+		// release (schema > Schema) is not corrupt evidence to archive — it is
+		// an incompatible future format. Latch read-only and refuse every write
+		// so an older build can never downgrade-overwrite it.
+		if future := futureSchemaOf(mainRaw); future > 0 {
+			s.futureSchema = future
+			s.readOnly = true
+			res.OK = false
+			res.ReadOnly = true
+			res.Entries = map[string]string{}
+			res.FutureSchema = future
+			res.Notice = futureSchemaNotice(future)
+			res.NoticeTone = "warn"
+			return res
+		}
 		parsed, err := parseSave(mainRaw)
 		if err == nil {
 			res.OK = true
@@ -582,6 +690,15 @@ func (s *Store) loadLocked() OpenResult {
 	// Main missing/corrupt: try one-generation backup read-only.
 	backupPath := s.backupPath()
 	bakExists, bakRaw, bakUnsafe, bakErr := safeRead(backupPath, MaxLoadBytes)
+	if bakUnsafe == "" && bakErr != nil && !bakExists {
+		// F03 fail-closed: backup state is unknown, never assume "no backup".
+		res.OK = false
+		res.ReadOnly = true
+		res.CorruptMain = mainExists
+		res.Notice = "无法确认备份存档状态（读取失败: " + bakErr.Error() + "），已按空存档只读启动（原文件保留）"
+		res.NoticeTone = "warn"
+		return res
+	}
 	if bakExists {
 		if bakUnsafe == "" && bakErr == nil {
 			parsed, err := parseSave(bakRaw)
@@ -598,6 +715,13 @@ func (s *Store) loadLocked() OpenResult {
 				res.Entries = parsed.Entries
 				res.Recovered = true
 				res.CorruptMain = mainExists
+				// S18 contract note: backup fallback stays writable (ReadOnly is
+				// NOT set). The next Save archives the corrupt/empty main as
+				// evidence (never silently overwritten) and rotates the backed-up
+				// generation to backup; storage_test.gd pins this writable
+				// fallback explicitly, so tightening it requires supervisor
+				// sign-off. A corrupt/unsafe main path itself still fails closed
+				// above (UnsafePath), and any corrupt backup fails closed below.
 				res.Notice = detail + "，已从备份恢复（原文件保留，不会自动覆盖）"
 				res.NoticeTone = "warn"
 				return res
@@ -643,6 +767,12 @@ func (s *Store) loadLocked() OpenResult {
 		}
 		res.OK = false
 		res.CorruptMain = true
+		// S18 contract note: corrupt/empty main with no backup stays writable
+		// (OK=false, ReadOnly is NOT set) on purpose: the next Save archives
+		// the original bytes as evidence before publishing (write failure
+		// leaves the archive in place and freezes), pinned by storage_test.gd.
+		// Do not tighten to ReadOnly without supervisor sign-off; unsafe
+		// paths (symlink/FIFO) still fail closed above.
 		res.Notice = "存档" + reason + "且无可用备份，已按空存档启动（原文件保留）"
 		res.NoticeTone = "warn"
 		return res
@@ -716,11 +846,27 @@ func (s *Store) writeTempFile(prefix string, raw []byte, entries map[string]stri
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("关闭临时存档失败: %w", err)
 	}
+	// Test-only seam after the handle is closed and before the path read-back
+	// (lets tests swap the temp path for a symlink/FIFO without racing).
+	if herr := s.hook("tmp_verify"); herr != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("回读临时存档失败: %w", herr)
+	}
 	// Verify the temp file round-trips exactly before touching main/backup.
-	verified, rerr := os.ReadFile(tmp)
+	// S17: read back through safeRead (Lstat no-symlink + regular-file check +
+	// size bound + O_NOFOLLOW open + fstat identity compare) instead of
+	// os.ReadFile by path, so a swapped symlink/FIFO/oversized file is rejected.
+	texists, verified, tunsafe, rerr := safeRead(tmp, MaxLoadBytes)
+	if tunsafe != "" {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("回读临时存档失败（路径异常: %s）", tunsafe)
+	}
 	if rerr != nil {
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("回读临时存档失败: %w", rerr)
+	}
+	if !texists {
+		return "", errors.New("回读临时存档失败: 临时文件不存在")
 	}
 	if len(verified) != len(raw) || string(verified) != string(raw) {
 		_ = os.Remove(tmp)
@@ -742,44 +888,6 @@ func (s *Store) writeTempFile(prefix string, raw []byte, entries map[string]stri
 		}
 	}
 	return tmp, nil
-}
-
-// writeDirectAtomic writes raw into target via an exclusive same-directory temp
-// file, fsyncs it and atomically replaces target. Used only to roll back a
-// backup rotation after a later publish failure.
-func writeDirectAtomic(target string, raw []byte) error {
-	dir := filepath.Dir(target)
-	var rnd [6]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return err
-	}
-	tmp := filepath.Join(dir, fmt.Sprintf(".rollback-%d-%s", os.Getpid(), hex.EncodeToString(rnd[:])))
-	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := replaceFile(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("同步回滚目标目录失败: %w", err)
-	}
-	return nil
 }
 
 // Save commits entries atomically under the held OS lock. Truthfulness rules
@@ -811,17 +919,27 @@ func (s *Store) Save(entries map[string]string) SaveResult {
 		s.fillHashes(&res, s.savePath(), s.backupPath())
 		return res
 	}
+	if s.futureSchema > 0 {
+		res.Status = SaveStatusReadOnly
+		res.ReadOnly = true
+		res.Error = fmt.Sprintf("检测到更新版本的存档（schema %d，当前仅支持 schema %d），已阻止降级写回，原文件未改动：%s",
+			s.futureSchema, Schema, futureSchemaNotice(s.futureSchema))
+		s.fillHashes(&res, s.savePath(), s.backupPath())
+		return res
+	}
 	if !s.dirIdentityOKLocked() {
 		res.Status = SaveStatusFailed
 		res.Error = "存档目录身份发生变化（可能被重命名或替换），拒绝写入"
 		return res
 	}
-	if !s.locked {
+	if s.readOnly || !s.locked {
 		res.Status = SaveStatusReadOnly
 		if s.lockErr != "" {
 			res.Error = "只读模式，未保存: " + s.lockErr
-		} else {
+		} else if !s.locked {
 			res.Error = "只读模式：未持有独占存档锁，未保存"
+		} else {
+			res.Error = "只读模式：存储以只读方式打开，未保存"
 		}
 		return res
 	}
@@ -877,8 +995,10 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		res.Error = "主存档路径异常（" + mainUnsafe + "），拒绝写入，原文件未改动"
 		return res
 	}
-	if mainExists && mainReadErr != nil {
-		res.Error = "读取原主存档失败，未写入: " + mainReadErr.Error()
+	if mainReadErr != nil {
+		// F03 fail-closed: a non-ENOENT Lstat/read error (exists=false) means
+		// main's state is unknown; refuse to write instead of assuming absent.
+		res.Error = "读取原主存档失败（状态未知），未写入: " + mainReadErr.Error()
 		return res
 	}
 	bakExists, bakRaw, bakUnsafe, bakReadErr := safeRead(backupPath, MaxLoadBytes)
@@ -886,8 +1006,8 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		res.Error = "备份存档路径异常（" + bakUnsafe + "），拒绝写入，主存档未改动"
 		return res
 	}
-	if bakExists && bakReadErr != nil {
-		res.Error = "读取原备份失败，未写入: " + bakReadErr.Error()
+	if bakReadErr != nil {
+		res.Error = "读取原备份失败（状态未知），未写入: " + bakReadErr.Error()
 		return res
 	}
 	if err := s.hook("read_main"); err != nil {
@@ -960,7 +1080,7 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 				if mainDisplaced {
 					reason = "原损坏主存档已移位且未能回滚（见 Archived），保留待确认标记"
 				} else if backupDisplaced {
-					reason = "原备份已改动且未能回滚，保留待确认标记"
+					reason = "原备份在轮换后被外部改写，未覆盖外部备份，保留待确认标记"
 				}
 				msg += "；预发布失败且回滚未证实（写入冻结）: " + reason
 			}
@@ -1080,23 +1200,47 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 	rollbackPrePublish := func() string {
 		notes := []string{}
 		if archivedPath != "" {
-			if rerr := os.Rename(archivedPath, mainPath); rerr != nil {
+			// S19: restore the archived corrupt main with link+remove, never
+			// os.Rename — on Unix rename silently replaces an external file
+			// that appeared at mainPath. Link fails with EEXIST instead, so a
+			// new external main survives alongside the archived evidence.
+			if lerr := os.Link(archivedPath, mainPath); lerr != nil {
 				mainDisplaced = true
 				notes = append(notes, "原损坏主存档回滚失败（保留于 "+filepath.Base(archivedPath)+"）")
+				res.Archived = filepath.Base(archivedPath)
+			} else if rerr := os.Remove(archivedPath); rerr != nil {
+				// mainPath is restored; the extra archive link is harmless
+				// evidence but record it rather than claiming full rollback.
+				mainDisplaced = true
+				notes = append(notes, "原损坏主存档已回链但清理归档名失败（保留于 "+filepath.Base(archivedPath)+"）")
 				res.Archived = filepath.Base(archivedPath)
 			} else {
 				archivedPath = ""
 			}
 		}
 		if rotatedBackup {
-			if bakExists {
-				if rerr := writeDirectAtomic(backupPath, bakRaw); rerr != nil {
+			// F03: only undo the rotation when the backup still holds the exact
+			// bytes this transaction wrote (previous main). If an external
+			// program rewrote backup, never overwrite it: keep the external
+			// bytes and freeze with the evidence preserved.
+			if sameFileBytes(backupPath, true, mainRaw) {
+				if bakExists {
+					expect := snapshotOfExisting(true, mainRaw)
+					if rerr := writeDirectAtomicChecked(backupPath, expect, bakRaw); rerr != nil {
+						backupDisplaced = true
+						if errors.Is(rerr, errPathChanged) {
+							notes = append(notes, "备份在回滚前发生外部变化，未覆盖外部备份")
+						} else {
+							notes = append(notes, "原备份回滚失败: "+rerr.Error())
+						}
+					}
+				} else if rerr := removeIfUnchanged(backupPath, mainRaw); rerr != nil {
 					backupDisplaced = true
-					notes = append(notes, "原备份回滚失败: "+rerr.Error())
+					notes = append(notes, "移除刚生成的备份失败: "+rerr.Error())
 				}
-			} else if rerr := os.Remove(backupPath); rerr != nil && !os.IsNotExist(rerr) {
+			} else {
 				backupDisplaced = true
-				notes = append(notes, "移除刚生成的备份失败: "+rerr.Error())
+				notes = append(notes, "备份在轮换后发生外部变化，未覆盖外部备份（保留外部备份）")
 			}
 		}
 		if len(notes) == 0 {
@@ -1116,6 +1260,12 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 			cleanupTmp()
 			return preFail("备份轮换失败，主存档未修改: " + err.Error())
 		}
+		// F03: never overwrite a backup that changed externally during rotation.
+		if !sameFileBytes(backupPath, bakExists, bakRaw) {
+			_ = os.Remove(btmp)
+			cleanupTmp()
+			return preFail("备份在轮换前发生外部变化，拒绝覆盖外部备份: ")
+		}
 		if rerr := replaceFile(btmp, backupPath); rerr != nil {
 			_ = os.Remove(btmp)
 			cleanupTmp()
@@ -1128,10 +1278,38 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 			cleanupTmp()
 			return preFail("损坏主存档归档失败，未覆盖主存档: " + err.Error())
 		}
+		// F03: the corrupt main must still be the exact bytes read at preflight
+		// before it is linked/removed; an external swap is never archived away.
+		if !sameFileBytes(mainPath, true, mainRaw) {
+			cleanupTmp()
+			return preFail("损坏主存档在归档前发生外部变化，拒绝归档与发布: ")
+		}
 		archivePath := s.corruptArchiveName()
 		if err := os.Link(mainPath, archivePath); err != nil {
 			cleanupTmp()
 			return preFail("损坏主存档归档失败（不覆盖已有证据），未覆盖主存档: " + err.Error())
+		}
+		if herr := s.hook("archive_after_link"); herr != nil {
+			_ = os.Remove(archivePath)
+			cleanupTmp()
+			return preFail("损坏主存档归档失败，未覆盖主存档: " + herr.Error())
+		}
+		if !sameInode(mainPath, archivePath) {
+			// mainPath was replaced by a different file after the link: keep the
+			// archive as evidence of the original corrupt main, never remove the
+			// external main.
+			archivedPath = ""
+			mainDisplaced = true
+			res.Archived = filepath.Base(archivePath)
+			cleanupTmp()
+			return preFail("损坏主存档在归档链接后被外部替换，未移除当前主档（原损坏主存档保留于 " + filepath.Base(archivePath) + "）: ")
+		}
+		if !sameFileBytes(mainPath, true, mainRaw) {
+			// Same inode but rewritten/truncated in place: the archive link
+			// shares that inode, so drop our link and keep the external main.
+			_ = os.Remove(archivePath)
+			cleanupTmp()
+			return preFail("损坏主存档在归档链接后被外部改写，未移除当前主档: ")
 		}
 		if err := os.Remove(mainPath); err != nil {
 			_ = os.Remove(archivePath)
@@ -1152,11 +1330,41 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		}
 	}
 
+	// S19: re-verify the on-disk state matches what this transaction expects
+	// immediately before publish (main untouched and backup rotated, or corrupt
+	// main archived with backup untouched) so an external rewrite during
+	// rotation/archiving is never overwritten by the temp file; abort with
+	// normal rollback and keep the new external bytes.
+	publishStateIntact := func() bool {
+		mainExpectedExists := mainExists
+		if archivedPath != "" {
+			mainExpectedExists = false
+		}
+		if !sameFileBytes(mainPath, mainExpectedExists, mainRaw) {
+			return false
+		}
+		if rotatedBackup {
+			return sameFileBytes(backupPath, true, mainRaw)
+		}
+		return sameFileBytes(backupPath, bakExists, bakRaw)
+	}
+	if !publishStateIntact() {
+		cleanupTmp()
+		note := rollbackPrePublish()
+		return preFail("发布前主存档或备份字节发生外部变化，拒绝发布: " + note)
+	}
 	// 4) Publish: atomic replace of main with the verified temp file.
 	if err := s.hook("publish_rename"); err != nil {
 		cleanupTmp()
 		note := rollbackPrePublish()
 		return preFail("原子替换主存档失败，主存档与备份保持原样: " + err.Error() + note)
+	}
+	// Re-check immediately before the atomic replace so an external rewrite
+	// (including one injected at the publish_rename hook) is never overwritten.
+	if !publishStateIntact() {
+		cleanupTmp()
+		note := rollbackPrePublish()
+		return preFail("发布前主存档或备份字节发生外部变化，拒绝发布: " + note)
 	}
 	if rerr := replaceFile(tmp, mainPath); rerr != nil {
 		cleanupTmp()
@@ -1222,6 +1430,35 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 		}
 		return s.markUnconfirmed(&res, entries, raw, "主存档已写入并核对一致，但待确认标记清理失败（写入冻结，故障证据保留）: "+detail)
 	}
+	// F02 confirmation barrier: the marker is now gone, so re-verify that the
+	// published main still holds the exact confirmed bytes AND the backup still
+	// holds the expected generation. An external rewrite in the confirmation
+	// window must never be reported as saved/confirmed: reinstall the exact
+	// transaction marker and freeze with the external bytes preserved.
+	bakExpected := snapshotOfExisting(bakExists, bakRaw)
+	if rotatedBackup {
+		bakExpected = snapshotOfExisting(true, mainRaw)
+	}
+	mainExpected := snapshotOfExisting(true, raw)
+	if !mainExpected.stillMatches(mainPath, MaxLoadBytes) || !bakExpected.stillMatches(backupPath, MaxLoadBytes) {
+		restored := s.reinstallPendingMarkerLocked(markerRaw)
+		note := "磁盘待确认标记证据已重新安装"
+		if !restored {
+			note = "无法重新安装待确认标记（仅内存冻结）"
+		}
+		res.OK = false
+		res.Status = SaveStatusUnconfirmed
+		res.Published = true
+		res.MainChanged = true
+		res.Confirmed = false
+		res.NeedsRecovery = true
+		res.Frozen = true
+		res.Error = "待确认标记清理后主存档或备份发生外部变化，未确认保存（写入冻结；" + note + "）"
+		res.EntriesDigest = entriesDigest(entries)
+		s.pending = &pendingPublish{entries: cloneEntries(entries), entriesDigest: res.EntriesDigest, rawSHA256: sha256Hex(raw), fromMarker: true}
+		s.fillHashes(&res, mainPath, backupPath)
+		return res
+	}
 	res.OK = true
 	res.Status = SaveStatusSaved
 	res.Confirmed = true
@@ -1240,7 +1477,12 @@ func (s *Store) saveWithPaths(raw []byte, entries map[string]string, mainPath, b
 func (s *Store) Recover() RecoverResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	initialStatus := RecoverStatusFailed
+	if s.pending != nil {
+		initialStatus = RecoverStatusFrozen
+	}
 	res := RecoverResult{
+		Status:        initialStatus,
 		Locked:        s.locked,
 		ReadOnly:      s.readOnlyLocked(),
 		Backend:       s.backend,
@@ -1257,12 +1499,42 @@ func (s *Store) Recover() RecoverResult {
 	}
 	mainPath := s.savePath()
 	backupPath := s.backupPath()
-	if bExists, braw, bUnsafe, bErr := safeRead(backupPath, MaxLoadBytes); bExists && bUnsafe == "" && bErr == nil {
-		res.BackupSHA256 = sha256Hex(braw)
+	mainSnap := capturePath(mainPath, MaxLoadBytes)
+	bakSnap := capturePath(backupPath, MaxLoadBytes)
+	if mainSnap.state == pathPresent {
+		res.MainSHA256 = mainSnap.sha
 	}
-	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
-	if mainExists && mainRaw != nil {
-		res.MainSHA256 = sha256Hex(mainRaw)
+	if bakSnap.state == pathPresent {
+		res.BackupSHA256 = bakSnap.sha
+	}
+	// F01: Recover mutates the store (it removes or reinstalls the durable
+	// pending marker). A read-only contender that does not hold the OS lock
+	// must never delete, reinstall or archive anything. With a pending
+	// transaction it is refused (stays frozen); without one it only reloads.
+	if s.readOnlyLocked() {
+		res.Status = RecoverStatusReadOnly
+		if s.pending != nil {
+			res.Error = "只读模式：未持有独占存档锁，无法核对或解除待确认保存；主存档、备份与待确认标记均未修改"
+			return res
+		}
+		if mainSnap.state == pathUnknown {
+			res.Error = "重新加载主存档失败: " + mainSnap.reason
+			return res
+		}
+		if mainSnap.state == pathAbsent {
+			res.Error = "主存档不存在，无法重新加载核对"
+			return res
+		}
+		parsed, perr := parseSave(mainSnap.raw)
+		if perr != nil {
+			res.Error = "主存档无法解析，重新加载核对失败: " + perr.Error()
+			return res
+		}
+		res.OK = true
+		res.Entries = parsed.Entries
+		res.EntriesDigest = entriesDigest(parsed.Entries)
+		res.Notice = "已以只读方式重新加载主存档"
+		return res
 	}
 	if s.pending != nil {
 		if s.pending.markerCorrupt {
@@ -1274,19 +1546,15 @@ func (s *Store) Recover() RecoverResult {
 			return res
 		}
 	}
-	if mainExists && mainUnsafe != "" {
-		res.Error = "主存档路径异常（" + mainUnsafe + "），无法重新加载核对"
+	if mainSnap.state == pathUnknown {
+		res.Error = "主存档路径异常或无法读取（" + mainSnap.reason + "），无法重新加载核对"
 		return res
 	}
-	if !mainExists {
+	if mainSnap.state == pathAbsent {
 		res.Error = "主存档不存在，无法重新加载核对"
 		return res
 	}
-	if mainErr != nil {
-		res.Error = "重新加载主存档失败: " + mainErr.Error()
-		return res
-	}
-	res.MainSHA256 = sha256Hex(mainRaw)
+	mainRaw := mainSnap.raw
 	parsed, perr := parseSave(mainRaw)
 	if perr != nil {
 		res.Error = "主存档无法解析，重新加载核对失败: " + perr.Error()
@@ -1296,6 +1564,7 @@ func (s *Store) Recover() RecoverResult {
 	res.EntriesDigest = entriesDigest(parsed.Entries)
 	if s.pending == nil {
 		res.OK = true
+		res.Status = RecoverStatusRecovered
 		res.Notice = "已重新加载主存档"
 		return res
 	}
@@ -1310,11 +1579,17 @@ func (s *Store) Recover() RecoverResult {
 		res.Error = fmt.Sprintf("主存档字节与待确认写入不一致（期望 %s，实际 %s）；业务内容可能相同但元数据/尾随字节不同，继续保持写入冻结，原备份保留", s.pending.rawSHA256, res.MainSHA256)
 		return res
 	}
-	// Re-verify exact main bytes immediately before lifting the freeze so an
-	// external change between initial read and marker removal cannot unlock (S08).
-	if !sameFileBytes(mainPath, true, mainRaw) {
+	// Unified barrier: backup state must be provable (absent or regular bytes)
+	// before the marker is touched; unknown backup state keeps the freeze.
+	if bakSnap.state == pathUnknown {
+		res.Error = "备份存档状态无法确认（" + bakSnap.reason + "），继续保持写入冻结，原备份保留"
+		return res
+	}
+	// Re-verify exact main and backup bytes immediately before lifting the
+	// freeze so an external change between read and marker removal cannot unlock (S08).
+	if !mainSnap.stillMatches(mainPath, MaxLoadBytes) || !bakSnap.stillMatches(backupPath, MaxLoadBytes) {
 		res.MatchesPending = false
-		res.Error = "核对期间主存档发生外部变化，继续保持写入冻结"
+		res.Error = "核对期间主存档或备份发生外部变化，继续保持写入冻结"
 		return res
 	}
 	mRaw := s.pendingMarkerRawLocked()
@@ -1327,8 +1602,39 @@ func (s *Store) Recover() RecoverResult {
 		res.Error = "主档摘要已一致，但清理待确认标记失败，继续保持写入冻结: " + detail
 		return res
 	}
+	// S13 + F02: marker removal and clearing s.pending are not one atomic step.
+	// Re-verify main AND backup bytes AFTER the marker is confirmed gone and
+	// BEFORE lifting the freeze; if an external writer rewrote either in that
+	// window, stay frozen and reinstall the exact marker bytes so the next
+	// restart stays frozen too. Lock scope: the OS flock only coordinates
+	// cooperating FoldFly stores; a non-cooperating writer outside the lock is
+	// outside that guarantee and is caught here plus by the next Load/read-back.
+	mainChanged := !mainSnap.stillMatches(mainPath, MaxLoadBytes)
+	bakChanged := !bakSnap.stillMatches(backupPath, MaxLoadBytes)
+	if mainChanged || bakChanged {
+		restored := s.reinstallPendingMarkerLocked(mRaw)
+		note := "磁盘待确认标记证据已重新安装"
+		if !restored {
+			note = "无法重新安装待确认标记（仅内存冻结）"
+		}
+		res.Status = RecoverStatusUnconfirmed
+		res.OK = false
+		res.Recovered = false
+		res.MatchesPending = false
+		res.NeedsRecovery = true
+		res.Frozen = true
+		what := "主存档发生外部变化"
+		if mainChanged && bakChanged {
+			what = "主存档发生外部变化且备份发生外部变化"
+		} else if bakChanged {
+			what = "备份发生外部变化"
+		}
+		res.Error = "清理待确认标记后" + what + "，继续保持写入冻结（" + note + "）"
+		return res
+	}
 	s.pending = nil
 	res.OK = true
+	res.Status = RecoverStatusRecovered
 	res.Recovered = true
 	res.MatchesPending = true
 	res.NeedsRecovery = false

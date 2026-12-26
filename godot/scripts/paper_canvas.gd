@@ -46,15 +46,18 @@ func _notification(what: int) -> void:
 func set_fold_data(p_layers: Array, p_groups: Array, w: float, h: float, p_crease: Dictionary, p_step_label: String) -> void:
 	layers = p_layers
 	layer_groups = p_groups
-	sheet_w = w if w > 0.0 else 0.21
-	sheet_h = h if h > 0.0 else 0.297
-	crease = p_crease
+	# 010-2 minor: reject NaN/INF dimensions (w > 0.0 alone accepts +INF).
+	sheet_w = w if (not is_nan(w) and not is_inf(w) and w > 0.0) else 0.21
+	sheet_h = h if (not is_nan(h) and not is_inf(h) and h > 0.0) else 0.297
+	crease = p_crease if typeof(p_crease) == TYPE_DICTIONARY else {}
 	step_label = p_step_label
 	queue_redraw()
 
 func set_target(t: Dictionary) -> void:
+	# 010-1 #2: replacing the target interrupts an active drag through the
+	# same cancel path as visibility loss, so listeners get drag_cancelled.
+	cancel_drag()
 	target = t if typeof(t) == TYPE_DICTIONARY else {}
-	drag_active = false
 	queue_redraw()
 
 func cancel_drag() -> void:
@@ -64,6 +67,7 @@ func cancel_drag() -> void:
 		queue_redraw()
 
 func clear_data() -> void:
+	cancel_drag()
 	layers = []
 	layer_groups = []
 	crease = {}
@@ -71,12 +75,16 @@ func clear_data() -> void:
 	step_label = ""
 	anim_frames = []
 	anim_progress = -1.0
-	drag_active = false
 	queue_redraw()
 
 func set_anim_frames(frames: Array) -> void:
+	# U17: starting an animation cancels any active drag so drag state cannot
+	# leak into the animated frames.
+	cancel_drag()
 	anim_frames = frames
-	anim_progress = 0.0
+	# 010-1 #4: an empty frame list is "not animating"; keep anim_progress at
+	# -1 so set_anim_progress() stays inert instead of reviving a ghost bar.
+	anim_progress = 0.0 if not frames.is_empty() else -1.0
 	queue_redraw()
 
 func set_anim_progress(p: float) -> void:
@@ -149,19 +157,46 @@ func _point_in_moving(norm: Vector2) -> bool:
 			continue
 		var pts := PackedVector2Array()
 		for v in poly:
-			if typeof(v) == TYPE_DICTIONARY:
-				pts.append(Vector2(float(v.get("x", 0.0)), float(v.get("y", 0.0))))
+			if typeof(v) == TYPE_DICTIONARY and _is_finite_number(v.get("x")) and _is_finite_number(v.get("y")):
+				pts.append(Vector2(float(v.get("x")), float(v.get("y"))))
 		if pts.size() >= 3 and Geometry2D.is_point_in_polygon(pt, pts):
 			return true
 	return false
 
+func _is_finite_number(v) -> bool:
+	if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:
+		return false
+	var f := float(v)
+	return not is_nan(f) and not is_inf(f)
+
+## _safe_pair accepts a 2+ element Array of finite numbers only (no string
+## coercion, no NaN/INF); returns [] when malformed.
+func _safe_pair(arr) -> Array:
+	if typeof(arr) != TYPE_ARRAY or arr.size() < 2:
+		return []
+	if not _is_finite_number(arr[0]) or not _is_finite_number(arr[1]):
+		return []
+	return [float(arr[0]), float(arr[1])]
+
+func _safe_metric(key: String, fallback: float) -> float:
+	var v = target.get(key, fallback)
+	return float(v) if _is_finite_number(v) else fallback
+
+func _target_point(key: String) -> Vector2:
+	# U17 / 010-2 #5: coordinate arrays need at least 2 finite numeric entries;
+	# malformed target data falls back to the origin instead of indexing out
+	# of range or coercing strings to 0.
+	var pair := _safe_pair(target.get(key, null))
+	if pair.is_empty():
+		return Vector2.ZERO
+	return Vector2(float(pair[0]), float(pair[1]))
+
 func _hits_target(norm: Vector2) -> bool:
 	if target.is_empty():
 		return false
-	var grab: Array = target.get("grabPoint", [0.0, 0.0])
 	var pt := Vector2(norm.x * sheet_w, norm.y * sheet_h)
-	var g := Vector2(float(grab[0]), float(grab[1]))
-	if pt.distance_to(g) <= float(target.get("grabRadius", 0.0)):
+	var g := _target_point("grabPoint")
+	if pt.distance_to(g) <= _safe_metric("grabRadius", 0.0):
 		return true
 	return _point_in_moving(norm)
 
@@ -237,9 +272,9 @@ func _draw() -> void:
 	_draw_target_overlay(r)
 
 	# Next-step crease guide (international origami notation).
-	if not crease.is_empty() and bool(crease.get("hasLine", false)):
-		var la: Array = crease.get("lineA", [0.5, 0.0])
-		var lb: Array = crease.get("lineB", [0.5, 1.0])
+	var la: Array = _safe_pair(crease.get("lineA"))
+	var lb: Array = _safe_pair(crease.get("lineB"))
+	if not crease.is_empty() and bool(crease.get("hasLine", false)) and not la.is_empty() and not lb.is_empty():
 		var a := _frac_to_px(r, float(la[0]), float(la[1]))
 		var b := _frac_to_px(r, float(lb[0]), float(lb[1]))
 		var kind: String = str(crease.get("kind", "valley"))
@@ -262,9 +297,9 @@ func _draw_layers(r: Rect2) -> void:
 		for p in raw:
 			if typeof(p) != TYPE_DICTIONARY:
 				continue
-			var nx := float(p.get("x", 0.0)) / sheet_w
-			var ny := float(p.get("y", 0.0)) / sheet_h
-			pts.append(_frac_to_px(r, nx, ny))
+			if not _is_finite_number(p.get("x")) or not _is_finite_number(p.get("y")):
+				continue
+			pts.append(_frac_to_px(r, float(p.get("x")) / sheet_w, float(p.get("y")) / sheet_h))
 		if pts.size() < 3:
 			continue
 		var base: Color = Tokens.PAPER if (i % 2 == 0) else Tokens.PAPER_BACK
@@ -275,10 +310,10 @@ func _draw_layers(r: Rect2) -> void:
 		for p in pts:
 			shifted.append(p + offset)
 		var tri: PackedInt32Array = Geometry2D.triangulate_polygon(shifted)
+		# 010-1 #3: a degenerate (collinear/self-intersecting) polygon is not
+		# filled; draw_colored_polygon would raise the same invalid-polygon error.
 		if tri.size() >= 3:
 			draw_polygon(shifted, PackedColorArray([fill]))
-		else:
-			draw_colored_polygon(shifted, fill)
 		var outline := shifted.duplicate()
 		outline.append(shifted[0])
 		draw_polyline(outline, Color(Tokens.INK, 0.62), 1.6, true)
@@ -299,25 +334,23 @@ func _draw_animation_frames(r: Rect2) -> void:
 			continue
 		var pts := PackedVector2Array()
 		for p in raw_pts:
-			if typeof(p) == TYPE_ARRAY and p.size() >= 2:
+			if typeof(p) == TYPE_ARRAY and p.size() >= 2 and _is_finite_number(p[0]) and _is_finite_number(p[1]):
 				pts.append(_metres_to_px(r, float(p[0]), float(p[1])))
 		if pts.size() < 3:
 			continue
 		var base: Color = Tokens.PAPER_BACK if bool(f.get("back", false)) else Tokens.PAPER
-		var alpha := clampf(float(f.get("opacity", 1.0)), 0.0, 1.0)
+		var alpha := clampf(float(f.get("opacity", 1.0)), 0.0, 1.0) if _is_finite_number(f.get("opacity", 1.0)) else 1.0
 		var fill := Color(base.r, base.g, base.b, alpha * 0.96)
 		var tri: PackedInt32Array = Geometry2D.triangulate_polygon(pts)
 		if tri.size() >= 3:
 			draw_polygon(pts, PackedColorArray([fill]))
-		else:
-			draw_colored_polygon(pts, fill)
 		var outline := pts.duplicate()
 		outline.append(pts[0])
 		draw_polyline(outline, Color(Tokens.INK, 0.5 * alpha), 1.4, true)
 	# progress bar
 	var bar := Rect2(r.position.x, r.end.y + 8, r.size.x, 5)
 	draw_rect(bar, Color(Tokens.LINE, 0.7), true)
-	draw_rect(Rect2(bar.position, Vector2(bar.size.x * anim_progress, bar.size.y)), Tokens.INK, true)
+	draw_rect(Rect2(bar.position, Vector2(bar.size.x * clampf(anim_progress, 0.0, 1.0), bar.size.y)), Tokens.INK, true)
 
 func _draw_target_overlay(r: Rect2) -> void:
 	if target.is_empty() or drag_active:
@@ -331,20 +364,21 @@ func _draw_target_overlay(r: Rect2) -> void:
 				continue
 			var pts := PackedVector2Array()
 			for v in poly:
-				if typeof(v) == TYPE_DICTIONARY:
-					pts.append(_metres_to_px(r, float(v.get("x", 0.0)), float(v.get("y", 0.0))))
+				if typeof(v) == TYPE_DICTIONARY and _is_finite_number(v.get("x")) and _is_finite_number(v.get("y")):
+					pts.append(_metres_to_px(r, float(v.get("x")), float(v.get("y"))))
 			if pts.size() < 3:
 				continue
-			draw_colored_polygon(pts, Color(Tokens.GOLD, 0.20))
+			if Geometry2D.triangulate_polygon(pts).size() >= 3:
+				draw_colored_polygon(pts, Color(Tokens.GOLD, 0.20))
 			var outline := pts.duplicate()
 			outline.append(pts[0])
 			draw_polyline(outline, Color(Tokens.GOLD, 0.95), 2.0, true)
-	var grab: Array = target.get("grabPoint", [0.0, 0.0])
-	var targ: Array = target.get("targetPoint", [0.0, 0.0])
-	var g := _metres_to_px(r, float(grab[0]), float(grab[1]))
-	var tg := _metres_to_px(r, float(targ[0]), float(targ[1]))
-	var grad := maxf(4.0, float(target.get("grabRadius", 0.03)) / sheet_w * r.size.x)
-	var snap := maxf(4.0, float(target.get("snapDistance", 0.02)) / sheet_w * r.size.x)
+	var grab := _target_point("grabPoint")
+	var targ := _target_point("targetPoint")
+	var g := _metres_to_px(r, grab.x, grab.y)
+	var tg := _metres_to_px(r, targ.x, targ.y)
+	var grad := _grab_radius_px(r)
+	var snap := _snap_radius_px(r)
 	# Grab handle (ink ring) and landing target (gold ring + cross).
 	draw_arc(g, grad, 0.0, TAU, 28, Color(Tokens.INK, 0.85), 2.0, true)
 	draw_circle(g, 4.0, Tokens.INK)
@@ -359,24 +393,85 @@ func _draw_target_overlay(r: Rect2) -> void:
 		var ts := _font.get_string_size(hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 13)
 		var org := Vector2(r.position.x + 6, r.position.y - 8)
 		draw_string(_font, org, hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Tokens.INK)
-		draw_line(org + Vector2(0, 4), org + Vector2(minf(ts.x, r.size.x - 12), 4), Color(Tokens.GOLD, 0.8), 2.0)
+		var underline := maxf(0.0, minf(ts.x, r.size.x - 12.0))
+		if underline > 0.0:
+			draw_line(org + Vector2(0, 4), org + Vector2(underline, 4), Color(Tokens.GOLD, 0.8), 2.0)
+
+## _grab_radius_px / _snap_radius_px are the single source for the drawn ring
+## radii AND the green-hit predicate (010-2 #2: the ring floored at 4 px while
+## the predicate did not). The 4 px floor only keeps the rings visible on tiny
+## canvases; Go's authoritative snap radius is snapDistance in metres.
+func _grab_radius_px(r: Rect2) -> float:
+	return maxf(4.0, _safe_metric("grabRadius", 0.03) / sheet_w * r.size.x)
+
+func _snap_radius_px(r: Rect2) -> float:
+	return maxf(4.0, _safe_metric("snapDistance", 0.02) / sheet_w * r.size.x)
+
+## _drag_eval mirrors fold.EvaluateDrag (internal/fold/interact.go) exactly,
+## in sheet metres (fractions × sheet_w/sheet_h): travel = max(0.02, |target -
+## grab|), raw progress along grab→target, direct progress 1 - dist/travel,
+## wrong-direction veto, progress = clamp(max(raw, direct*0.92), 0, 1) and
+## shouldCommit = progress >= 0.68 or dist <= snapDistance. The Go kernel stays
+## authoritative on release; this only drives the drag ghost/bar feedback.
+func _drag_eval() -> Dictionary:
+	if target.is_empty() or not _is_finite_number(sheet_w) or not _is_finite_number(sheet_h) or sheet_w <= 0.0 or sheet_h <= 0.0:
+		return {"progress": 0.0, "should": false, "wrong": false, "dist": INF}
+	var grab := _target_point("grabPoint")
+	var targ := _target_point("targetPoint")
+	var start := Vector2(drag_start_norm.x * sheet_w, drag_start_norm.y * sheet_h)
+	var cur := Vector2(drag_norm.x * sheet_w, drag_norm.y * sheet_h)
+	if is_nan(start.x) or is_inf(start.x) or is_nan(start.y) or is_inf(start.y) or is_nan(cur.x) or is_inf(cur.x) or is_nan(cur.y) or is_inf(cur.y):
+		return {"progress": 0.0, "should": false, "wrong": false, "dist": INF}
+	var dx := targ.x - grab.x
+	var dy := targ.y - grab.y
+	var travel := maxf(0.02, sqrt(dx * dx + dy * dy))
+	var ux := dx / travel
+	var uy := dy / travel
+	var mvx := cur.x - start.x
+	var mvy := cur.y - start.y
+	var along := mvx * ux + mvy * uy
+	var perp := absf(-mvx * uy + mvy * ux)
+	var raw := along / travel
+	var dist := sqrt((cur.x - targ.x) * (cur.x - targ.x) + (cur.y - targ.y) * (cur.y - targ.y))
+	var direct := 1.0 - dist / travel
+	var snap_m := _safe_metric("snapDistance", 0.02)
+	if raw < -0.14 or (along > 0.008 and perp > travel * 0.72 and dist > snap_m * 1.6):
+		return {"progress": 0.0, "should": false, "wrong": true, "dist": dist}
+	var progress := clampf(maxf(raw, direct * 0.92), 0.0, 1.0)
+	return {"progress": progress, "should": progress >= 0.68 or dist <= snap_m, "wrong": false, "dist": dist}
+
+## Direction-aware drag progress for display only (Go EvaluateDrag is
+## authoritative). U17: mirrors the kernel formula; a perpendicular/reverse
+## drag must not light up green via a distance fallback.
+func drag_progress() -> float:
+	return float(_drag_eval()["progress"])
+
+func drag_wrong_direction() -> bool:
+	return bool(_drag_eval()["wrong"])
+
+func drag_should_snap() -> bool:
+	var ev := _drag_eval()
+	if bool(ev["wrong"]):
+		return false
+	var progress := float(ev["progress"])
+	var r := _sheet_rect()
+	var targ := _target_point("targetPoint")
+	var tg := _metres_to_px(r, targ.x, targ.y)
+	var cur_px := _frac_to_px(r, drag_norm.x, drag_norm.y)
+	return progress >= 0.68 or cur_px.distance_to(tg) <= _snap_radius_px(r)
 
 func _draw_drag_ghost(r: Rect2) -> void:
-	var grab: Array = target.get("grabPoint", [0.0, 0.0])
-	var targ: Array = target.get("targetPoint", [0.0, 0.0])
-	var g := _metres_to_px(r, float(grab[0]), float(grab[1]))
-	var tg := _metres_to_px(r, float(targ[0]), float(targ[1]))
+	var grab := _target_point("grabPoint")
+	var targ := _target_point("targetPoint")
+	var g := _metres_to_px(r, grab.x, grab.y)
+	var tg := _metres_to_px(r, targ.x, targ.y)
 	var start_px := _frac_to_px(r, drag_start_norm.x, drag_start_norm.y)
 	var cur_px := _frac_to_px(r, drag_norm.x, drag_norm.y)
-	var travel := maxf(0.02, g.distance_to(tg))
-	var raw := cur_px.distance_to(start_px) / travel
-	# Direction-aware progress for display only (Go EvaluateDrag is authoritative).
-	var along := (cur_px - start_px).dot((tg - g) / travel) / travel
-	var progress := clampf(maxf(along, raw * 0.9), 0.0, 1.0)
-	var should := progress >= 0.68 or cur_px.distance_to(tg) <= float(target.get("snapDistance", 0.02)) / sheet_w * r.size.x
+	var progress := drag_progress()
+	var should := drag_should_snap()
 	var col: Color = Tokens.GRASS.darkened(0.2) if should else Tokens.GOLD
-	draw_arc(g, maxf(4.0, float(target.get("grabRadius", 0.03)) / sheet_w * r.size.x), 0.0, TAU, 24, Color(Tokens.INK, 0.4), 1.6, true)
-	draw_arc(tg, maxf(4.0, float(target.get("snapDistance", 0.02)) / sheet_w * r.size.x), 0.0, TAU, 24, col, 2.6, true)
+	draw_arc(g, _grab_radius_px(r), 0.0, TAU, 24, Color(Tokens.INK, 0.4), 1.6, true)
+	draw_arc(tg, _snap_radius_px(r), 0.0, TAU, 24, col, 2.6, true)
 	draw_line(start_px, cur_px, col, 3.0, true)
 	draw_circle(cur_px, 7.0, col)
 	# Moving polygons ghost translated by pointer drag vector.
@@ -388,18 +483,19 @@ func _draw_drag_ghost(r: Rect2) -> void:
 				continue
 			var pts := PackedVector2Array()
 			for v in poly:
-				if typeof(v) == TYPE_DICTIONARY:
-					pts.append(_metres_to_px(r, float(v.get("x", 0.0)), float(v.get("y", 0.0))) + delta)
+				if typeof(v) == TYPE_DICTIONARY and _is_finite_number(v.get("x")) and _is_finite_number(v.get("y")):
+					pts.append(_metres_to_px(r, float(v.get("x")), float(v.get("y"))) + delta)
 			if pts.size() < 3:
 				continue
-			draw_colored_polygon(pts, Color(col, 0.20))
+			if Geometry2D.triangulate_polygon(pts).size() >= 3:
+				draw_colored_polygon(pts, Color(col, 0.20))
 			var outline := pts.duplicate()
 			outline.append(pts[0])
 			draw_polyline(outline, Color(col, 0.9), 2.0, true)
 	var bar := Rect2(r.position.x, r.end.y + 8, r.size.x, 6)
 	draw_rect(bar, Color(Tokens.LINE, 0.7), true)
 	draw_rect(Rect2(bar.position, Vector2(bar.size.x * progress, bar.size.y)), col, true)
-	var label := "拉动进度 %d%%" % int(progress * 100)
+	var label := "拉动进度 %d%%" % roundi(progress * 100.0)
 	draw_string(_font, Vector2(r.position.x, r.position.y - 8), label, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, col)
 
 func _draw_step_chip() -> void:

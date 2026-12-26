@@ -1201,10 +1201,6 @@ func (s *Session) applyUndoHistory(h draft.History) {
 	s.adjustments = draft.SnapshotAdjustments(h.Cursor)
 }
 
-func (s *Session) cursorSnapshot() draft.Snapshot {
-	return s.snapshotForCursor(s.cursorNow())
-}
-
 // adjustedProgram returns the embedded fold program with committed crease
 // offsets applied (same program the web workshop uses for target resolution).
 func (s *Session) adjustedProgram() ([]fold.FoldStep, error) {
@@ -2106,7 +2102,9 @@ func (s *Session) recoverByChoice(kind string) (Outcome, error) {
 	if res.Error == "" {
 		res.Error = label + "失败，继续保持写入冻结"
 	}
-	res.Status = "unconfirmed"
+	if res.Status != "read_only" {
+		res.Status = "unconfirmed"
+	}
 	res.OK = false
 	res.Confirmed = false
 	res.Recovered = false
@@ -2165,11 +2163,14 @@ func (s *Session) reloadStore() (Outcome, error) {
 		return Outcome{State: s.view(), ActiveFlightID: s.activeFlightID(), Persist: res, PersistFrozen: false}, nil
 	}
 	// Recovery failed or digest mismatched: keep the write freeze and report
-	// the structured state; never trust a bare boolean.
+	// the structured state; never trust a bare boolean. A read-only refusal
+	// keeps its read_only status (still frozen/needs_recovery).
 	if mismatchReason == "" {
 		mismatchReason = "重新加载核对失败，继续保持写入冻结"
 	}
-	res.Status = "unconfirmed"
+	if res.Status != "read_only" {
+		res.Status = "unconfirmed"
+	}
 	res.OK = false
 	res.Confirmed = false
 	res.Recovered = false
@@ -2948,19 +2949,6 @@ func (s *Session) advanceFold(target int) {
 		hist.Cursor.Edits = map[string]draft.Edit{}
 	}
 	s.draftHist = hist
-}
-
-// GeometryForScene returns the fold request fields the scene needs to call
-// the bridge's fold_state/fold_mesh: plane, paper, completed step and current
-// adjustments. It is a helper for adapters and tests.
-func (s *Session) geometryDigestHex() string {
-	state, _, err := s.resolveState()
-	if err != nil {
-		return ""
-	}
-	raw, _ := json.Marshal(state)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
 }
 
 // --- transaction snapshot helpers -----------------------------------------

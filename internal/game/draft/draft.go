@@ -103,42 +103,42 @@ func ParseKey(key string) (game.VersionTags, bool, bool) {
 // Decode validates a draft without rewriting its engine version or signature.
 func Decode(raw string) (*WorkshopDraft, *DecodeInfo) {
 	if raw == "" || len(raw) > MaxRawBytes {
-		return nil, invalid(game.NewMeta(game.NoticeShareInvalid, nil))
+		return nil, invalid(game.NewMeta(game.NoticeInvalidRecord, nil))
 	}
 	var d WorkshopDraft
 	if err := json.Unmarshal([]byte(raw), &d); err != nil {
-		return nil, invalid(game.NewMeta(game.NoticeShareInvalid, nil))
+		return nil, invalid(game.NewMeta(game.NoticeInvalidRecord, nil))
 	}
 	cat, err := game.LoadCatalog()
 	if err != nil {
-		return nil, invalid(game.NewMeta(game.NoticeShareInvalid, nil))
+		return nil, invalid(game.NewMeta(game.NoticeInvalidRecord, nil))
 	}
 	plane, ok := cat.Plane(d.Plane)
 	if d.Version != DraftVersion || !ok || !game.ValidPaper(d.Paper) || !game.ValidGSM(d.Gsm) ||
 		!game.ValidGrade(d.Grade) || (d.Challenge != "distance" && d.Challenge != "duration") ||
 		!game.FiniteFields(d.Angle, d.Speed) || d.Angle < 0 || d.Angle > 75 || d.Speed < 6 || d.Speed > 28 {
-		return nil, invalid(game.NewMeta(game.NoticeShareInvalid, nil))
+		return nil, invalid(game.NewMeta(game.NoticeInvalidRecord, nil))
 	}
 	steps, err := fold.LoadPlaneSteps(d.Plane)
 	if err != nil {
-		return nil, invalid(game.NewMeta(game.NoticeShareInvalid, nil))
+		return nil, invalid(game.NewMeta(game.NoticeInvalidRecord, nil))
 	}
 	if d.Signature != "" && d.Signature != plane.Signature {
 		// Old geometry cannot be validated against today's program; keep it
 		// readable but never treat it as comparable.
 		return &d, &DecodeInfo{
 			Archive: game.ArchiveInfo{Readable: true, Legacy: true, Comparable: false,
-				Notices: []*game.Meta{game.NewMeta(game.NoticeLegacyShare, nil)}},
+				Notices: []*game.Meta{game.NewMeta(game.NoticeLegacyDraft, nil)}},
 		}
 	}
 	if !validHistory(d.History, steps) {
-		return nil, invalid(game.NewMeta(game.NoticeShareInvalid, nil))
+		return nil, invalid(game.NewMeta(game.NoticeInvalidRecord, nil))
 	}
 	info := &DecodeInfo{Archive: game.ArchiveInfo{Readable: true, Comparable: true}}
 	if d.EngineVersion == 0 || d.Signature == "" {
 		info.Archive.Comparable = false
 		info.Archive.Legacy = true
-		info.Archive.AddNotice(game.NewMeta(game.NoticeLegacyShare, nil))
+		info.Archive.AddNotice(game.NewMeta(game.NoticeLegacyDraft, nil))
 	} else {
 		info.Archive.HasTags = true
 		info.Archive.Tags = game.VersionTags{FoldEngine: d.EngineVersion, FlightModel: game.CurrentFlightModelVersion}

@@ -30,6 +30,44 @@ if [ ! -f "$PATCHED" ]; then
   echo "patched godot-go file missing: $PATCHED" >&2
   exit 1
 fi
+# F05: validate the upstream source path, every path component we will read or
+# copy, and the whole source tree (links / non-regular files) BEFORE any copy,
+# chmod or patch. The source must stay owned by this uid and untouched.
+UID_NUM="$(/usr/bin/id -u)"
+validate_source() {
+  if [ -L "$SRC_DIR" ]; then
+    echo "unsafe godot-go source (symlink directory): $SRC_DIR" >&2
+    return 1
+  fi
+  for comp in pkg pkg/core; do
+    if [ -L "$SRC_DIR/$comp" ] || [ ! -d "$SRC_DIR/$comp" ]; then
+      echo "unsafe godot-go source component: $SRC_DIR/$comp" >&2
+      return 1
+    fi
+  done
+  if [ -L "$SRC" ] || [ ! -f "$SRC" ]; then
+    echo "unsafe godot-go source file (symlink or not regular): $SRC" >&2
+    return 1
+  fi
+  if [ "$(/usr/bin/stat -f '%u' "$SRC_DIR")" != "$UID_NUM" ]; then
+    echo "godot-go source directory not owned by current uid: $SRC_DIR" >&2
+    return 1
+  fi
+  links="$(find "$SRC_DIR" -type l -print)" || { echo "godot-go source symlink scan failed" >&2; return 1; }
+  if [ -n "$links" ]; then
+    echo "godot-go source tree contains symlink; refusing to copy:" >&2
+    printf '%s\n' "$links" >&2
+    return 1
+  fi
+  irregular="$(find "$SRC_DIR" ! -type f ! -type d ! -type l -print)" || { echo "godot-go source irregular-file scan failed" >&2; return 1; }
+  if [ -n "$irregular" ]; then
+    echo "godot-go source tree contains non-regular files; refusing to copy:" >&2
+    printf '%s\n' "$irregular" >&2
+    return 1
+  fi
+  return 0
+}
+validate_source || exit 1
 ACTUAL_UPSTREAM_SHA="$(shasum -a 256 "$SRC" | awk '{print $1}')"
 if [ "$ACTUAL_UPSTREAM_SHA" != "$EXPECTED_UPSTREAM_SHA" ]; then
   echo "godot-go v0.3.75 method_bind_callback.go checksum mismatch: got $ACTUAL_UPSTREAM_SHA want $EXPECTED_UPSTREAM_SHA" >&2
@@ -42,7 +80,6 @@ if [ -z "$GO_VERSION" ]; then
   echo "cannot read go version from $ROOT/go.mod" >&2
   exit 1
 fi
-UID_NUM="$(/usr/bin/id -u)"
 if [ -z "$HOME" ] || [ "${HOME#/}" = "$HOME" ] || [ "$HOME" = "/" ]; then
   echo "HOME is unset or not an absolute non-root path; refusing to use a shared cache" >&2
   exit 1
@@ -146,11 +183,46 @@ case "$CACHE_MODE" in
 esac
 tree_manifest_sha() {
   dir="$1"
-  if [ -n "$(find "$dir" -type l -print -quit)" ]; then
+  links="$(find "$dir" -type l -print)" || { echo "cache tree symlink scan failed: $dir" >&2; return 1; }
+  if [ -n "$links" ]; then
     echo "unsafe cache tree contains symlink: $dir" >&2
     return 1
   fi
-  (cd "$dir" && find . -type f ! -name '.foldfly-patched' -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | awk '{print $1}')
+  irregular="$(find "$dir" ! -type f ! -type d ! -type l -print)" || { echo "cache tree irregular-file scan failed: $dir" >&2; return 1; }
+  if [ -n "$irregular" ]; then
+    echo "unsafe cache tree contains non-regular files: $dir" >&2
+    return 1
+  fi
+  # Test-only fault injection: forces the manifest stage to fail so callers can
+  # prove a failure never publishes a cache entry (B15).
+  if [ "${FOLDFLY_TEST_FAULT_TREE_MANIFEST:-0}" = "1" ]; then
+    echo "injected tree manifest failure" >&2
+    return 1
+  fi
+  # B15: no pipelines whose early-stage failures could be masked (sh has no
+  # pipefail). Each stage writes a file whose exit status is checked explicitly;
+  # the result is validated as non-empty 64 lowercase hex.
+  (
+    cd "$dir" || exit 1
+    raw="$(mktemp "${TMPDIR:-/tmp}/foldfly-manifest-raw.XXXXXX")" || exit 1
+    sorted="$(mktemp "${TMPDIR:-/tmp}/foldfly-manifest-sort.XXXXXX")" || { rm -f "$raw"; exit 1; }
+    trap 'rm -f "$raw" "$sorted"' EXIT
+    find . -type f ! -name '.foldfly-patched' -print0 > "$raw" || exit 1
+    [ -s "$raw" ] || exit 1
+    LC_ALL=C sort -z "$raw" > "$sorted" || exit 1
+    [ -s "$sorted" ] || exit 1
+    sums="$(xargs -0 shasum -a 256 < "$sorted")" || exit 1
+    [ -n "$sums" ] || exit 1
+    # Every file must yield exactly one checksum line.
+    [ "$(printf '%s\n' "$sums" | wc -l | tr -d ' ')" -eq "$(tr -cd '\0' < "$sorted" | wc -c | tr -d ' ')" ] || exit 1
+    digest_line="$(printf '%s\n' "$sums" | shasum -a 256)" || exit 1
+    hex="$(printf '%s\n' "$digest_line" | awk '{print $1}')"
+    case "$hex" in
+      *[!0-9a-f]*) exit 1 ;;
+    esac
+    [ "${#hex}" -eq 64 ] || exit 1
+    printf '%s\n' "$hex"
+  )
 }
 
 # Exact key: upstream SHA + full patch SHA + go version.
@@ -168,14 +240,21 @@ cache_valid() {
   cmp -s "$PATCHED" "$DST/pkg/core/method_bind_callback.go" || return 1
   [ "$(shasum -a 256 "$DST/pkg/core/method_bind_callback.go" | awk '{print $1}')" = "$PATCH_SHA" ] || return 1
   grep -q 'FOLDFLY_GODOTGO_PINNER_PATCH' "$DST/pkg/core/method_bind_callback.go" || return 1
-  cur_tree="$(tree_manifest_sha "$DST")"
-  [ -n "$cur_tree" ] || return 1
+  cur_tree="$(tree_manifest_sha "$DST")" || return 1
+  case "$cur_tree" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#cur_tree}" -eq 64 ] || return 1
   want_marker="${EXPECTED_MARKER_PREFIX}${cur_tree}"
   [ "$(cat "$READY_MARK" 2>/dev/null || true)" = "$want_marker" ] || return 1
   return 0
 }
 
-LOCK_TOKEN="$$-$(date +%s)-$RANDOM"
+LOCK_TOKEN="$$-$(date +%s)-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+if [ -z "${LOCK_TOKEN##*-}" ]; then
+  echo "failed to generate random lock token" >&2
+  exit 1
+fi
 STALE_GUARD="$REAL_CACHE/$KEY.stale-guard"
 LOCK_HELD=0
 
@@ -189,7 +268,23 @@ acquire_lock() {
   tries=0
   while [ "$tries" -lt 240 ]; do
     if mkdir "$LOCK" 2>/dev/null; then
-      printf '%s %s\n' "$LOCK_TOKEN" "$KEY" > "$LOCK/owner"
+      # B16: explicit failure handling + readback verification of the owner
+      # record. A failed write must release the lock directory and report
+      # failure (set -e is suppressed by the `acquire_lock || exit 1` caller
+      # context, so this cannot rely on errexit).
+      owner_ok=0
+      if [ "${FOLDFLY_TEST_FAULT_LOCK_OWNER_WRITE:-0}" != "1" ] && printf '%s %s\n' "$LOCK_TOKEN" "$KEY" > "$LOCK/owner" 2>/dev/null; then
+        owner_rb="$(cat "$LOCK/owner" 2>/dev/null || true)"
+        if [ "$owner_rb" = "$LOCK_TOKEN $KEY" ]; then
+          owner_ok=1
+        fi
+      fi
+      if [ "$owner_ok" -ne 1 ]; then
+        rm -f "$LOCK/owner" 2>/dev/null || true
+        rmdir "$LOCK" 2>/dev/null || true
+        echo "failed to record/verify lock owner; lock released, refusing critical section" >&2
+        return 1
+      fi
       LOCK_HELD=1
       return 0
     fi
@@ -287,30 +382,64 @@ if ! cache_valid; then
   trap 'release_lock; exit 130' INT
   trap 'release_lock; exit 143' TERM
   if ! cache_valid; then
-    STAGE="$(mktemp -d "$REAL_CACHE/.stage-$KEY.XXXXXX")"
-    /bin/chmod 700 "$STAGE"
-    cp -R "$SRC_DIR"/. "$STAGE"/
-    /bin/chmod -R u+w "$STAGE"
-    cp "$PATCHED" "$STAGE/pkg/core/method_bind_callback.go"
+    # F05: record the upstream tree manifest before copying so the publish
+    # step can prove GOMODCACHE was not modified.
+    SRC_TREE_BEFORE="$(tree_manifest_sha "$SRC_DIR")" || { echo "upstream source tree manifest failed" >&2; exit 1; }
+    STAGE="$(mktemp -d "$REAL_CACHE/.stage-$KEY.XXXXXX")" || { echo "staging directory creation failed" >&2; exit 1; }
+    /bin/chmod 700 "$STAGE" || { echo "staging chmod 700 failed" >&2; exit 1; }
+    cp -R "$SRC_DIR"/. "$STAGE"/ || { echo "staging copy failed" >&2; exit 1; }
+    # B14/F05: reject ANY symlink or non-regular file in the copied upstream
+    # tree immediately after cp -R and BEFORE chmod/patch. Otherwise a symlink
+    # could redirect chmod/cp into an external file.
+    staged_links="$(find "$STAGE" -type l -print)" || { echo "staged symlink scan failed" >&2; exit 1; }
+    if [ -n "$staged_links" ]; then
+      echo "staged upstream tree contains symlink; refusing to apply patch:" >&2
+      printf '%s\n' "$staged_links" >&2
+      exit 1
+    fi
+    staged_irregular="$(find "$STAGE" ! -type f ! -type d ! -type l -print)" || { echo "staged irregular-file scan failed" >&2; exit 1; }
+    if [ -n "$staged_irregular" ]; then
+      echo "staged upstream tree contains non-regular files; refusing to apply patch:" >&2
+      printf '%s\n' "$staged_irregular" >&2
+      exit 1
+    fi
+    /bin/chmod -R u+w "$STAGE" || { echo "staged chmod u+w failed" >&2; exit 1; }
+    if [ -L "$STAGE/pkg/core" ] || [ ! -d "$STAGE/pkg/core" ]; then
+      echo "staged patch directory is missing/not a real directory" >&2
+      exit 1
+    fi
+    if [ -L "$STAGE/pkg/core/method_bind_callback.go" ] || [ ! -f "$STAGE/pkg/core/method_bind_callback.go" ]; then
+      echo "staged patch target is missing/not a regular file; refusing to apply patch" >&2
+      exit 1
+    fi
+    cp "$PATCHED" "$STAGE/pkg/core/method_bind_callback.go" || { echo "staged patch copy failed" >&2; exit 1; }
     cmp -s "$PATCHED" "$STAGE/pkg/core/method_bind_callback.go" || { echo "staged patch byte compare failed" >&2; exit 1; }
     grep -q 'FOLDFLY_GODOTGO_PINNER_PATCH' "$STAGE/pkg/core/method_bind_callback.go" || { echo "staged patch marker missing" >&2; exit 1; }
     [ "$(shasum -a 256 "$STAGE/pkg/core/method_bind_callback.go" | awk '{print $1}')" = "$PATCH_SHA" ] || { echo "staged patch hash mismatch" >&2; exit 1; }
-    STAGE_TREE_SHA="$(tree_manifest_sha "$STAGE")"
-    [ -n "$STAGE_TREE_SHA" ] || { echo "staged tree manifest empty" >&2; exit 1; }
+    STAGE_TREE_SHA="$(tree_manifest_sha "$STAGE")" || { echo "staged tree manifest failed" >&2; exit 1; }
+    case "$STAGE_TREE_SHA" in
+      ''|*[!0-9a-f]*) echo "staged tree manifest not hex: $STAGE_TREE_SHA" >&2; exit 1 ;;
+    esac
+    [ "${#STAGE_TREE_SHA}" -eq 64 ] || { echo "staged tree manifest length invalid: ${#STAGE_TREE_SHA}" >&2; exit 1; }
     EXPECTED_MARKER="${EXPECTED_MARKER_PREFIX}${STAGE_TREE_SHA}"
     printf '%s' "$EXPECTED_MARKER" > "$STAGE/.foldfly-patched"
     [ "$(cat "$STAGE/.foldfly-patched")" = "$EXPECTED_MARKER" ] || { echo "staged marker read-back failed" >&2; exit 1; }
     if [ -e "$DST" ] || [ -L "$DST" ]; then
-      mv "$DST" "$REAL_CACHE/$KEY.invalid.$$"
+      mv "$DST" "$REAL_CACHE/$KEY.invalid.$$" || { echo "failed to move invalid cache aside" >&2; exit 1; }
     fi
-    mv "$STAGE" "$DST"
+    mv "$STAGE" "$DST" || { echo "failed to publish staged cache" >&2; exit 1; }
     cache_valid || { echo "cache validation failed after staging: $DST" >&2; exit 1; }
+    SRC_TREE_AFTER="$(tree_manifest_sha "$SRC_DIR")" || { echo "post-build upstream source manifest failed" >&2; exit 1; }
+    if [ "$SRC_TREE_AFTER" != "$SRC_TREE_BEFORE" ]; then
+      echo "GOMODCACHE source tree changed during preparation; refusing to continue" >&2
+      exit 1
+    fi
   fi
   release_lock
   trap - EXIT INT TERM
 fi
 
-mkdir -p "$ROOT/build"
+mkdir -p "$ROOT/build" || { echo "failed to create build directory" >&2; exit 1; }
 # Go's go.work syntax supports double-quoted paths when spaces or special
 # characters are present. Always quote safely using backslash/double-quote escape.
 DST_QUOTED="$(printf '%s' "$DST" | sed 's/\\/\\\\/g; s/"/\\"/g')"
@@ -322,5 +451,5 @@ use ..
 
 replace github.com/godot-go/godot-go v0.3.75 => "$DST_QUOTED"
 WORK
-mv -f "$WORK_TMP" "$ROOT/build/go.work"
+mv -f "$WORK_TMP" "$ROOT/build/go.work" || { echo "failed to publish build/go.work" >&2; exit 1; }
 printf 'godot-go patched workspace: %s\n' "$DST"

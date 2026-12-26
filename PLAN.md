@@ -1,10 +1,8 @@
-# 纸飞机工坊(Paper Plane Workshop)— 调研与开发计划 v2
+# FoldFly 桌面架构与物理依据
 
-> 产品定义:**模拟折纸飞机**——选用各种规格的真实纸张 → 跟着步骤折出**历史上纸飞机比赛中的经典机型** → 放飞,由**空气动力学运算**决定飞行成绩。
-> 市场空白:GitHub 上折纸模拟和飞行实验各自存在,但「真实纸张 × 历史机型 × 物理飞行」的完整闭环没有先例。
-> **2026-11 起**:持续开发总指令的 Phase 01–12 阶段定义、规范冲突修订与交付记录见 [docs/PHASES.md](docs/PHASES.md);本文档的 M1–M3 已交付,M4 的真 3D 与自由折由 Phase 03–05 承接。
+Godot 主场景通过 `cmd/foldflygodot` 的 GDExtension 调用 Go。数据契约在 `internal/platform/godot`，会话在 `internal/desktop`，本地事务存储在 `internal/platform/desktopstore`。场景只收集输入、展示几何和播放轨迹。折纸引擎 v6 生成几何，`internal/flight` 统一调用 v7 气动模型计算成绩。
 
----
+下文保留早期设计依据。实际实现与验证见 [公式](docs/AERO-FORMULAS.md)、[坐标](docs/COORDINATES.md)、[三维验证](docs/FLIGHT3D-VALIDATION.md) 和 [验收要求](BRIEF.md)。
 
 ## 一、调研结论
 
@@ -73,74 +71,9 @@
 | P1 | Ken Blackburn 机型 | 13 年滞空王朝,大翼面路线 |
 | P2 | White Wings 系列滑翔机 | 日本竞赛纸飞机,精细调校流 |
 
-机型库是**数据不是代码**:每架飞机就是一个折序数据文件(TS 基线为 `src/fold/planes/*.ts`,Go 目标态为 `data/planes/*.json`;折痕序列 + 文案 + 气动修正项),社区可贡献新机型。
+机型库是**数据不是代码**:每架飞机就是一个折序数据文件(`data/planes/*.json`;折痕序列 + 文案 + 气动修正项),社区可贡献新机型。
 
 ### 支柱 3:真实气动飞行
 - 投掷台:角度(0–75°)、力度(≤ 28 m/s,参考职业投手)、风向风速;
 - 输出:飞行距离、滞空时间、最高高度、弹道曲线;完整运动方程见上节;
 - 「挑战赛模式」对标 Red Bull Paper Wings 三个项目:**距离赛 / 滞空赛**(花式赛远期),内置历史纪录线(69.14 m、88 m、29.2 s 历史里程碑)当挑战目标——把"破纪录"变成游戏目标。
-
----
-
-## 三、技术选型与架构
-
-**选型**(2026-11-30 修订):目标栈为 Go 1.27.4 + `GOOS=js GOARCH=wasm` + `syscall/js`,目标态应用逻辑全 Go、运行时 stdlib-only;Canvas 2D 为默认渲染,Three.js 通过极薄 ESM 桥提供可选视图并在 WebGL 失败时回退 2D;物理自研(无现成引擎支持纸模型);阶段状态由 Go `internal/app` 管理;静态部署、无后端不变。迁移期 G0–`go-cutover` 内 TS/v6 基线、导出脚本与 Playwright e2e 属明示豁免,不判返工;路线见 `docs/GO-REWRITE-PLAN.md`。
-
-```
-foldfly/
-├── go.mod / Makefile
-├── cmd/
-│   ├── foldfly/                 # js/wasm 入口
-│   ├── devserver/               # 静态服务,application/wasm
-│   └── tools/                   # calibrate / aero-report / convergence / perf-bench 等
-│   └── foldfly/web/             # index.html / style.css / bridge.js / vendor
-├── data/
-│   ├── planes/*.json            # 机型折序数据(唯一权威,go:embed)
-│   ├── papers.json / materials.json
-│   └── i18n/{zh,en}.json
-├── internal/
-│   ├── model/ paperdata/ theme/ compat/ check/ testutil/
-│   ├── fold/                    # geometry / engine / animate / snap / topology / freestyle …
-│   ├── geomunion/               # 纯 Go 多边形并集(Martinez 扫描线)
-│   ├── aero/                    # extract / model / solver / integrator / flight3d / calibrate …
-│   ├── paper/ game/ i18n/ ui/ render2d/ audio/ app/
-│   └── platform/js/             # 唯一允许 syscall/js 的封装层
-└── tests/golden/{v6,v7}/        # 只读黄金夹具与 v7 新基线
-```
-
-**核心原则不变:引擎与渲染分离;折叠结果是一个纯几何对象,气动参数全部由 `internal/aero/extract.go` 从该对象 + 纸张规格推导。** 纯逻辑包禁止 import `syscall/js` 或渲染包;迁移期保留 TS 基线至 `go-cutover`,六锚点与校准 target 不得因重写重新拟合。
-
----
-
-## 四、里程碑（TS 基线历史里程碑，不再作为新门禁）
-
-| 阶段 | 内容 | 验收标准 |
-|---|---|---|
-| **M0 技术验证**(已有半成品原型) | 单文件 Canvas:尖头机折叠动画 + 2D 飞行 | 动画不出错;飞行手感自然 |
-| **M1 工程化 + 首个完整闭环** | Vite/TS 重构;纸张库(A4/Letter/正方形 × 3 克重);经典尖头机;几何驱动的纵向飞行(m/CG/S/AR 全部由引擎计算);投掷台 | 换 80→100 gsm 纸,同一投掷成绩可感知变化;换纸张尺寸弹道改变 |
-| **M2 经典机型库 + 折飞联动** | Suzanne / Mach 5 / Sky King 折序 + 历史卡片;折叠原语扩展(部分折/塞入);风场;纪录幽灵 | 三机型弹道特征分明:Mach 5 大力距离最远、Sky King 轻抛滞空最长;与锚点数量级吻合 |
-| **M3 挑战赛 + 打磨** | 距离赛/滞空赛模式;历史纪录线(88 m / 29.2 s)挑战;成绩分享(URL 编码折序+投掷参数);音效纸感 | 可分享挑战链接;破纪录有仪式感 |
-| **M4(远期)真 3D 与自由折** | Three.js 渲染;3DOF 飞行(横滚/偏航/上反角效应);用户画折痕自由折叠 | 自由折出能飞的机型 |
-
-## 五、主要风险与对策
-
-1. **历史机型折法超出 2D 引擎表达力**(Suzanne 的锁定机头等)→ 扩展原语 + 允许"简化步骤/跳转中间形态",保体验不保严格几何。
-2. **气动校准**容易变成玄学 → TS 基线 `calibrate.ts` / Go 目标态 `internal/aero/calibrate.go` 固定锚点(三个世界纪录 + 尖头机常识区间)做回归;先单变量对照再调参。
-3. **设计师署名与授权**:Collins/Toda 的折法均为其公开分享内容,机型库卡片必须注明设计者与出处,致敬不冒充。
-4. 层序问题(自由折叠)严格隔离在 M4。
-
-## 六、参考资料
-
-**纪录与机型(已核实)**
-- [CNN:Mach 5 — Boeing 工程师 88 m 世界纪录(2022.12)](https://www.cnn.com/2023/04/14/world/paper-airplane-boeing-engineers-world-record-scn)(含"40° 最佳投掷角""A4 最佳""滞空机设计哲学"等第一手设计细节)
-- [AIAA:Boeing 工程师破纪录公告](https://aiaa.org/2023/04/17/boeing-engineers-break-world-record-for-longest-paper-airplane-flight)
-- [Suzanne:Collins 设计,Ayoob 69.14 m(2012)](https://paperace.com/john-collins-and-joe-ayoob-paper-airplane-pioneers)、[Make: 折法教程](https://makezine.com/projects/worlds-best-paper-airplane)
-- [Sky King:Toda 27.9 s 及 29.2 s 纪录沿革](https://paperace.com/takuo-toda)、[折法教程](https://www.instructables.com/Fold-Your-Own-Sky-King-Paper-Airplane-World-record)
-
-**折叠与气动理论**
-- Ghassaei [Origami Simulator](https://origamisimulator.org)([源码](https://github.com/amandaghassaei/OrigamiSimulator))
-- Demaine [厚纸折叠与层序](https://erikdemaine.org/papers/ThickFolding_JMR/paper.pdf);[平折 origami 图灵完备](https://arxiv.org/html/2309.07932v4)
-- [NYU 纸飞机空气动力学研究(JFM)报道](https://generalaviationnews.com/2022/10/03/for-latest-research-on-aerodynamics-scientists-turn-to-paper-airplanes)
-- 同类项目:[paperfold-lab](https://github.com/TaoweNlin/paperfold-lab)、[suzanne-paper-plane-lab](https://github.com/Sonville/suzanne-paper-plane-lab)、[paper-folding 话题](https://github.com/topics/paper-folding)
-
-**M0 半成品原型**(路线验证参考,未完整测试):`~/.zcode/v2/visualizations/0421763e…/paper-plane-workshop.html`

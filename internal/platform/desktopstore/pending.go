@@ -160,8 +160,10 @@ func (s *Store) writePendingMarkerLocked(m pendingMarker) (installed bool, raw [
 		cleanup()
 		return false, raw, fmt.Errorf("关闭待确认标记失败: %w", cerr)
 	}
-	verified, rerr := os.ReadFile(tmp)
-	if rerr != nil || !bytes.Equal(verified, raw) {
+	// F03: read the temp back through safeRead (regular file, no symlink, same
+	// inode, bounded) instead of os.ReadFile by path.
+	vexists, verified, vunsafe, rerr := safeRead(tmp, MaxMarkerBytes)
+	if vunsafe != "" || rerr != nil || !vexists || !bytes.Equal(verified, raw) {
 		cleanup()
 		return false, raw, fmt.Errorf("待确认标记回读校验失败")
 	}
@@ -173,9 +175,17 @@ func (s *Store) writePendingMarkerLocked(m pendingMarker) (installed bool, raw [
 		cleanup()
 		return false, raw, fmt.Errorf("发布待确认标记失败: %w", rerr)
 	}
-	if rerr := replaceFile(tmp, s.pendingPath()); rerr != nil {
+	// F03: publish the marker without ever replacing an existing path. A hard
+	// link fails with EEXIST when a marker appeared concurrently, so an
+	// external/unknown marker file is never overwritten; the temp is removed.
+	if lerr := os.Link(tmp, s.pendingPath()); lerr != nil {
 		cleanup()
-		return false, raw, fmt.Errorf("发布待确认标记失败: %w", rerr)
+		return false, raw, fmt.Errorf("发布待确认标记失败（不覆盖既有路径）: %w", lerr)
+	}
+	if rerr := os.Remove(tmp); rerr != nil {
+		// The marker link is installed; leave the temp for the caller's failure
+		// handling (cleanup path removes only the marker this attempt installed).
+		return true, raw, fmt.Errorf("清理待确认标记临时文件失败: %w", rerr)
 	}
 	// From here on the durable marker IS installed on disk; callers MUST treat
 	// any error as marker-present (freeze or attempt confirmed cleanup).
@@ -188,38 +198,70 @@ func (s *Store) writePendingMarkerLocked(m pendingMarker) (installed bool, raw [
 	return true, raw, nil
 }
 
-// markerAbsentLocked reports whether no durable pending marker path exists
-// (regular file, symlink or anything else).
-func (s *Store) markerAbsentLocked() bool {
+// markerPathState classifies the durable pending marker path (S12).
+type markerPathState int
+
+const (
+	markerStateUnknown markerPathState = iota // Lstat failed with a non-ENOENT error
+	markerStateAbsent
+	markerStatePresent
+)
+
+// markerPathStateLocked classifies the durable pending marker path with Lstat,
+// distinguishing provably absent, present and unknown (any non-ENOENT error).
+func (s *Store) markerPathStateLocked() (markerPathState, error) {
+	if herr := s.hook("marker_state_check"); herr != nil {
+		return markerStateUnknown, herr
+	}
 	_, err := os.Lstat(s.pendingPath())
-	return os.IsNotExist(err)
+	if err == nil {
+		return markerStatePresent, nil
+	}
+	if os.IsNotExist(err) {
+		return markerStateAbsent, nil
+	}
+	return markerStateUnknown, err
+}
+
+// markerAbsentLocked reports whether the marker path is provably absent. A
+// non-ENOENT Lstat error is "unknown" and is never reported absent (fail-closed,
+// S12): callers must attempt to reinstall evidence or keep an explicit frozen
+// error instead of assuming the path is still present.
+func (s *Store) markerAbsentLocked() bool {
+	st, _ := s.markerPathStateLocked()
+	return st == markerStateAbsent
 }
 
 // reinstallPendingMarkerLocked best-effort restores exact marker bytes after a
 // failed cleanup so the on-disk marker and the frozen in-memory state agree
-// across a restart. It bypasses fault hooks and intentionally does not follow
-// symlinks (O_EXCL create only succeeds when the path is absent).
+// across a restart. Evidence only counts when the path is a regular file whose
+// bytes equal raw (S14): different bytes, a symlink, a FIFO or an unreadable
+// path are rejected. It bypasses fault hooks on purpose and never overwrites
+// or follows an existing path (O_EXCL create only succeeds when the path is
+// absent; if something else is there the create fails and is not accepted).
 func (s *Store) reinstallPendingMarkerLocked(raw []byte) bool {
 	path := s.pendingPath()
 	if len(raw) == 0 {
 		return false
 	}
-	if _, err := os.Lstat(path); err == nil {
-		return true // already present; evidence retained
-	} else if !os.IsNotExist(err) {
-		return false
+	match := func() bool {
+		exists, existing, unsafe, err := safeRead(path, MaxMarkerBytes)
+		return err == nil && unsafe == "" && exists && bytes.Equal(existing, raw)
 	}
-	if err := writeExclusiveFile(path, raw); err != nil {
-		return false
+	if match() {
+		return true
 	}
-	if herr := s.hook("marker_reinstall_dir_sync"); herr != nil {
-		return false
+	if werr := writeExclusiveSynced(path, raw); werr == nil {
+		if herr := s.hook("marker_reinstall_dir_sync"); herr != nil {
+			return false
+		}
+		if serr := syncDir(s.dir); serr != nil {
+			return false
+		}
 	}
-	if serr := syncDir(s.dir); serr != nil {
-		return false
-	}
-	_, lerr := os.Lstat(path)
-	return lerr == nil
+	// Confirm the path now holds exactly the expected regular-file bytes. This
+	// also covers unknown-state paths and a concurrent writer that won the race.
+	return match()
 }
 
 // removePendingMarkerConfirmedLocked removes the marker and confirms absence
@@ -230,10 +272,31 @@ func (s *Store) removePendingMarkerConfirmedLocked(markerRaw []byte) (cleaned bo
 	if herr := s.hook("marker_clear"); herr != nil {
 		return false, "清理待确认标记失败: " + herr.Error()
 	}
+	// F02/F03: never remove a marker path that is not provably the exact
+	// regular-file bytes this transaction installed. Missing, rewritten,
+	// symlinked, FIFO or directory paths are unknown evidence and are preserved.
+	if len(markerRaw) > 0 {
+		snap := capturePath(s.pendingPath(), MaxMarkerBytes)
+		if snap.state != pathPresent {
+			return false, "待确认标记在清理前状态异常（" + snap.describe() + "），拒绝删除，保留现场证据"
+		}
+		if !bytes.Equal(snap.raw, markerRaw) {
+			return false, "待确认标记内容与本次事务不一致（可能被外部改写），拒绝删除，保留现场证据"
+		}
+	}
 	if err := os.Remove(s.pendingPath()); err != nil && !os.IsNotExist(err) {
 		return false, "删除待确认标记失败: " + err.Error()
 	}
-	if !s.markerAbsentLocked() {
+	if st, lerr := s.markerPathStateLocked(); st != markerStateAbsent {
+		if st == markerStateUnknown {
+			// Transient Lstat error after a successful remove: absence is not
+			// proven. Reinstall exact evidence so the durable freeze cannot be
+			// lost on restart; otherwise keep an explicit frozen error (S12).
+			if s.reinstallPendingMarkerLocked(markerRaw) {
+				return false, "删除待确认标记后无法确认路径状态（" + lerr.Error() + "），磁盘待确认标记证据已恢复"
+			}
+			return false, "删除待确认标记后无法确认路径状态（" + lerr.Error() + "）且无法恢复磁盘证据（仅内存冻结）"
+		}
 		return false, "删除待确认标记后路径仍存在"
 	}
 	syncErr := s.hook("marker_clear_dir_sync")
@@ -278,11 +341,25 @@ func (s *Store) clearPendingMarkerLocked() error {
 // stay consistent and frozen.
 func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 	path := s.pendingPath()
-	if _, err := os.Lstat(path); err != nil {
+	info, err := os.Lstat(path)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
 		}
 		return "", err
+	}
+	// F03: only a regular file holding the exact marker bytes already loaded
+	// into this store may be archived. A symlink, FIFO, directory or rewritten
+	// marker is unknown evidence: refuse without linking or removing it.
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("待确认标记路径异常（不是普通文件），拒绝归档并保留现场证据")
+	}
+	markerSnap := capturePath(path, MaxMarkerBytes)
+	if markerSnap.state != pathPresent {
+		return "", fmt.Errorf("待确认标记无法读取（%s），拒绝归档并保留现场证据", markerSnap.describe())
+	}
+	if s.pending != nil && len(s.pending.rawMarker) > 0 && !bytes.Equal(markerSnap.raw, s.pending.rawMarker) {
+		return "", fmt.Errorf("待确认标记内容与已加载事务不一致，拒绝归档并保留现场证据")
 	}
 	stamp := s.now().Unix()
 	nameFor := func(n int) string {
@@ -344,6 +421,17 @@ func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 	if err := os.Link(path, cand); err != nil {
 		return "", fmt.Errorf("归档待确认标记失败（不覆盖已有证据）: %w", err)
 	}
+	// F03: re-verify the active marker path is still the same inode and exact
+	// bytes after the link, before anything is removed or synced.
+	if !sameInode(path, cand) {
+		// path was replaced by a different file after our link: keep the
+		// archive as evidence of the original marker, never remove the new path.
+		return filepath.Base(cand), fmt.Errorf("待确认标记在归档链接后被外部替换，未移除当前标记路径（原标记证据保留于 %s）", filepath.Base(cand))
+	}
+	if !markerSnap.stillMatches(path, MaxMarkerBytes) {
+		_ = os.Remove(cand)
+		return "", fmt.Errorf("待确认标记在归档链接后被外部改写，拒绝归档并保留现场证据")
+	}
 	// Make the archive link durable before removing the active marker path.
 	if err := syncDir(s.dir); err != nil {
 		_ = os.Remove(cand)
@@ -371,6 +459,11 @@ func (s *Store) archivePendingMarkerLocked(prefix string) (string, error) {
 			return filepath.Base(cand), fmt.Errorf("同步标记归档失败，恢复待确认标记后目录同步仍失败: %v (%v)", err, serr)
 		}
 		return "", fmt.Errorf("同步标记归档失败，已恢复待确认标记: %w", err)
+	}
+	// The active marker path must be provably gone before callers may unfreeze;
+	// a marker that reappeared externally keeps the store frozen.
+	if st, lerr := s.markerPathStateLocked(); st != markerStateAbsent {
+		return filepath.Base(cand), fmt.Errorf("归档后待确认标记路径仍存在或状态未知（%v），写入保持冻结", lerr)
 	}
 	return filepath.Base(cand), nil
 }
@@ -414,15 +507,17 @@ func (s *Store) pendingStateLocked() string {
 func (s *Store) AcceptCurrent() RecoverResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res := RecoverResult{Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend}
+	res := RecoverResult{Status: RecoverStatusFrozen, Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend}
 	if s.pending == nil {
+		res.Status = RecoverStatusFailed
 		res.Error = "当前没有待确认的存档发布事务"
 		return res
 	}
 	res.NeedsRecovery, res.Frozen = true, true
 	res.ExpectedEntriesDigest, res.ExpectedMainSHA256 = s.pending.entriesDigest, s.pending.rawSHA256
 	if !s.locked || s.readOnlyLocked() {
-		res.Error = "只读模式，无法接受当前主档"
+		res.Status = RecoverStatusReadOnly
+		res.Error = "只读模式，无法接受当前主档（主存档、备份与待确认标记均未修改）"
 		return res
 	}
 	if !s.dirIdentityOKLocked() {
@@ -430,22 +525,27 @@ func (s *Store) AcceptCurrent() RecoverResult {
 		return res
 	}
 	mainPath, backupPath := s.savePath(), s.backupPath()
-	if bExists, braw, bUnsafe, bErr := safeRead(backupPath, MaxLoadBytes); bExists && bUnsafe == "" && bErr == nil {
-		res.BackupSHA256 = sha256Hex(braw)
+	bakSnap := capturePath(backupPath, MaxLoadBytes)
+	if bakSnap.state == pathPresent {
+		res.BackupSHA256 = bakSnap.sha
 	}
-	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
-	if mainExists && mainUnsafe != "" {
-		res.Error = "主存档路径异常（" + mainUnsafe + "），无法接受"
+	if bakSnap.state == pathUnknown {
+		res.Error = "备份存档状态无法确认（" + bakSnap.reason + "），拒绝接受当前主档"
 		return res
 	}
-	if !mainExists {
+	mainSnap := capturePath(mainPath, MaxLoadBytes)
+	if mainSnap.state == pathPresent {
+		res.MainSHA256 = mainSnap.sha
+	}
+	if mainSnap.state == pathUnknown {
+		res.Error = "主存档路径异常或无法读取（" + mainSnap.reason + "），无法接受"
+		return res
+	}
+	if mainSnap.state == pathAbsent {
 		res.Error = "主存档不存在，无法接受当前主档"
 		return res
 	}
-	if mainErr != nil {
-		res.Error = "读取主存档失败，无法接受: " + mainErr.Error()
-		return res
-	}
+	mainRaw := mainSnap.raw
 	parsed, perr := parseSave(mainRaw)
 	if perr != nil {
 		res.Error = "当前主档无法解析，拒绝接受；请选择恢复已验证备份: " + perr.Error()
@@ -456,7 +556,30 @@ func (s *Store) AcceptCurrent() RecoverResult {
 		res.Error = "保留待确认标记证据失败，未接受当前主档: " + aerr.Error()
 		return res
 	}
+	// F02 barrier: after the marker evidence was archived, re-verify that main
+	// and backup still hold the exact bytes that were just validated. An
+	// external rewrite in the archive window must never be reported as
+	// accepted: reinstall the exact marker bytes and stay frozen.
+	if !mainSnap.stillMatches(mainPath, MaxLoadBytes) || !bakSnap.stillMatches(backupPath, MaxLoadBytes) {
+		mRaw := s.pendingMarkerRawLocked()
+		restored := s.reinstallPendingMarkerLocked(mRaw)
+		note := "磁盘待确认标记证据已重新安装"
+		if !restored {
+			note = "无法重新安装待确认标记（仅内存冻结）"
+		}
+		res.OK = false
+		res.Recovered = false
+		res.Accepted = false
+		res.NeedsRecovery, res.Frozen = true, true
+		res.Status = RecoverStatusFrozen
+		res.Error = "归档待确认标记后主存档或备份发生外部变化，未接受当前主档（写入保持冻结；" + note + "）"
+		if archive != "" {
+			res.Notice = "旧事务标记已归档为 " + archive
+		}
+		return res
+	}
 	res.OK = true
+	res.Status = RecoverStatusRecovered
 	res.Recovered = true
 	res.Accepted = true
 	res.Entries = parsed.Entries
@@ -476,30 +599,15 @@ func (s *Store) AcceptCurrent() RecoverResult {
 // conflictArchiveName picks a free side file name for preserving the conflicting
 // main bytes before restoring a verified backup.
 func (s *Store) conflictArchiveName() string {
-	stamp := s.now().Unix()
-	base := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.conflict-%d.json", stamp))
-	if _, err := os.Lstat(base); os.IsNotExist(err) {
-		return base
-	}
-	for n := 1; n < 1000; n++ {
-		cand := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.conflict-%d-%d.json", stamp, n))
-		if _, err := os.Lstat(cand); os.IsNotExist(err) {
-			return cand
-		}
-	}
-	for attempt := 0; attempt < 1000; attempt++ {
-		s.seq++
-		cand := filepath.Join(s.dir, fmt.Sprintf("foldfly_save.conflict-%d-u%d.json", stamp, s.seq))
-		if _, err := os.Lstat(cand); os.IsNotExist(err) {
-			return cand
-		}
-	}
-	// Last resort: a unique name under the private store dir; writeExclusiveFile
-	// still uses O_EXCL so it can never overwrite existing evidence.
-	return filepath.Join(s.dir, fmt.Sprintf("foldfly_save.conflict-%d-u%d-%d.json", stamp, os.Getpid(), s.now().UnixNano()))
+	// Last resort names are still published via writeExclusiveSynced (O_EXCL)
+	// so existing evidence can never be overwritten.
+	return s.uniqueArchivePathLocked("foldfly_save.conflict")
 }
 
-func writeExclusiveFile(path string, raw []byte) error {
+// writeExclusiveSynced creates path exclusively (O_EXCL), writes raw, fsyncs
+// and closes it. On failure it removes only the file this call created. Shared
+// by backup-restore conflict evidence and rollback temp writes.
+func writeExclusiveSynced(path string, raw []byte) error {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -527,15 +635,17 @@ func writeExclusiveFile(path string, raw []byte) error {
 func (s *Store) RestoreBackup() RecoverResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res := RecoverResult{Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend}
+	res := RecoverResult{Status: RecoverStatusFrozen, Locked: s.locked, ReadOnly: s.readOnlyLocked(), Backend: s.backend}
 	if s.pending == nil {
+		res.Status = RecoverStatusFailed
 		res.Error = "当前没有待确认的存档发布事务"
 		return res
 	}
 	res.NeedsRecovery, res.Frozen = true, true
 	res.ExpectedEntriesDigest, res.ExpectedMainSHA256 = s.pending.entriesDigest, s.pending.rawSHA256
 	if !s.locked || s.readOnlyLocked() {
-		res.Error = "只读模式，无法恢复备份"
+		res.Status = RecoverStatusReadOnly
+		res.Error = "只读模式，无法恢复备份（主存档、备份与待确认标记均未修改）"
 		return res
 	}
 	if !s.dirIdentityOKLocked() {
@@ -543,19 +653,16 @@ func (s *Store) RestoreBackup() RecoverResult {
 		return res
 	}
 	mainPath, backupPath := s.savePath(), s.backupPath()
-	bakExists, bakRaw, bakUnsafe, bakErr := safeRead(backupPath, MaxLoadBytes)
-	if !bakExists {
+	bakSnap := capturePath(backupPath, MaxLoadBytes)
+	if bakSnap.state == pathUnknown {
+		res.Error = "读取备份存档失败: " + bakSnap.reason
+		return res
+	}
+	if bakSnap.state == pathAbsent {
 		res.Error = "没有可恢复的备份存档"
 		return res
 	}
-	if bakUnsafe != "" {
-		res.Error = "备份存档路径异常（" + bakUnsafe + "），拒绝恢复"
-		return res
-	}
-	if bakErr != nil {
-		res.Error = "读取备份存档失败: " + bakErr.Error()
-		return res
-	}
+	bakRaw := bakSnap.raw
 	bakParsed, bperr := parseSave(bakRaw)
 	if bperr != nil {
 		res.Error = "备份存档损坏，无法恢复: " + bperr.Error()
@@ -564,15 +671,13 @@ func (s *Store) RestoreBackup() RecoverResult {
 	bakHash := sha256Hex(bakRaw)
 	res.BackupSHA256 = bakHash
 	// Preserve the current main (conflict/corrupt evidence) before replacing it.
-	mainExists, mainRaw, mainUnsafe, mainErr := safeRead(mainPath, MaxLoadBytes)
-	if mainUnsafe != "" {
-		res.Error = "主存档路径异常（" + mainUnsafe + "），拒绝覆盖"
+	mainSnap := capturePath(mainPath, MaxLoadBytes)
+	if mainSnap.state == pathUnknown {
+		res.Error = "主存档路径异常或无法读取（" + mainSnap.reason + "），拒绝覆盖"
 		return res
 	}
-	if mainErr != nil {
-		res.Error = "读取当前主存档失败，无法保留证据，拒绝恢复: " + mainErr.Error()
-		return res
-	}
+	mainExists := mainSnap.state == pathPresent
+	mainRaw := mainSnap.raw
 	conflictName := ""
 	conflictPath := ""
 	dropConflict := func() {
@@ -586,7 +691,7 @@ func (s *Store) RestoreBackup() RecoverResult {
 	// interrupted restore), do not create a redundant conflict copy.
 	if mainExists && !bytes.Equal(mainRaw, bakRaw) {
 		conflictPath = s.conflictArchiveName()
-		if werr := writeExclusiveFile(conflictPath, mainRaw); werr != nil {
+		if werr := writeExclusiveSynced(conflictPath, mainRaw); werr != nil {
 			res.Error = "保留当前主档冲突证据失败，拒绝恢复: " + werr.Error()
 			return res
 		}
@@ -605,23 +710,53 @@ func (s *Store) RestoreBackup() RecoverResult {
 		res.Error = "创建恢复临时文件失败: " + terr.Error()
 		return res
 	}
-	if werr := writeExclusiveFile(tmp, bakRaw); werr != nil {
+	if werr := writeExclusiveSynced(tmp, bakRaw); werr != nil {
 		dropConflict()
 		res.Error = "写入恢复临时文件失败: " + werr.Error()
 		return res
 	}
 	// Verify temporary file bytes BEFORE displacing the existing main save.
-	if tEx, tRaw, tUnsafe, tErr := safeRead(tmp, MaxLoadBytes); !tEx || tUnsafe != "" || tErr != nil || !bytes.Equal(tRaw, bakRaw) {
+	if tSnap := capturePath(tmp, MaxLoadBytes); tSnap.state != pathPresent || !bytes.Equal(tSnap.raw, bakRaw) {
 		_ = os.Remove(tmp)
 		dropConflict()
 		res.Error = "恢复临时文件回读校验失败，未替换主存档"
 		return res
+	}
+	// S15 + F03: re-verify BOTH main and backup bytes were not changed while
+	// the restore temp was prepared. Never let the atomic replace clobber a
+	// main rewritten after we read it, and never restore from a backup that was
+	// rewritten after we verified it: abort and keep external bytes + marker.
+	abortChanged := func(msg string) RecoverResult {
+		_ = os.Remove(tmp)
+		dropConflict()
+		res.OK = false
+		res.Restored = false
+		res.Recovered = false
+		res.Frozen = true
+		res.NeedsRecovery = true
+		res.Status = RecoverStatusFrozen
+		res.Error = msg
+		return res
+	}
+	if !mainSnap.stillMatches(mainPath, MaxLoadBytes) {
+		return abortChanged("恢复准备期间主存档发生外部变化，拒绝替换（新主存档、备份与待确认标记均保留）")
+	}
+	if !bakSnap.stillMatches(backupPath, MaxLoadBytes) {
+		return abortChanged("恢复准备期间备份存档发生外部变化，拒绝替换（主存档、外部备份与待确认标记均保留）")
 	}
 	if verr := s.hook("restore_rename"); verr != nil {
 		_ = os.Remove(tmp)
 		dropConflict()
 		res.Error = "恢复替换主存档失败: " + verr.Error()
 		return res
+	}
+	// Re-check once more immediately before the replace so an external rewrite
+	// (including one injected at the restore_rename hook) is not overwritten.
+	if !mainSnap.stillMatches(mainPath, MaxLoadBytes) {
+		return abortChanged("恢复准备期间主存档发生外部变化，拒绝替换（新主存档、备份与待确认标记均保留）")
+	}
+	if !bakSnap.stillMatches(backupPath, MaxLoadBytes) {
+		return abortChanged("恢复准备期间备份存档发生外部变化，拒绝替换（主存档、外部备份与待确认标记均保留）")
 	}
 	if rerr := replaceFile(tmp, mainPath); rerr != nil {
 		_ = os.Remove(tmp)
@@ -641,19 +776,34 @@ func (s *Store) RestoreBackup() RecoverResult {
 		res.Recovered = false
 		res.Frozen = true
 		res.NeedsRecovery = true
+		res.Status = RecoverStatusUnconfirmed
 		res.Warning = ""
 		res.Error = "备份已恢复到主档，但目录同步失败（断电持久性未保证），写入仍保持冻结: " + serr.Error()
 		return res
 	}
-	chkExists, chkRaw, chkUnsafe, chkErr := safeRead(mainPath, MaxLoadBytes)
-	if !chkExists || chkUnsafe != "" || chkErr != nil || !bytes.Equal(chkRaw, bakRaw) {
+	chkSnap := capturePath(mainPath, MaxLoadBytes)
+	if chkSnap.state != pathPresent || !bytes.Equal(chkSnap.raw, bakRaw) {
 		res.OK = false
 		res.Restored = false
 		res.Recovered = false
 		res.Frozen = true
 		res.NeedsRecovery = true
+		res.Status = RecoverStatusUnconfirmed
 		res.Warning = ""
 		res.Error = "恢复后主档字节校验失败（备份未改动，冲突证据已保留）"
+		return res
+	}
+	// F02 barrier before archiving the marker: backup must still hold the
+	// verified bytes; otherwise keep the active marker and stay frozen.
+	if !bakSnap.stillMatches(backupPath, MaxLoadBytes) {
+		res.OK = false
+		res.Restored = false
+		res.Recovered = false
+		res.Frozen = true
+		res.NeedsRecovery = true
+		res.Status = RecoverStatusFrozen
+		res.Warning = ""
+		res.Error = "恢复后备份存档发生外部变化，未归档待确认标记，写入保持冻结（冲突证据已保留）"
 		return res
 	}
 	archive, aerr := s.archivePendingMarkerLocked("foldfly_save.pending-restored")
@@ -663,11 +813,36 @@ func (s *Store) RestoreBackup() RecoverResult {
 		res.Recovered = false
 		res.Frozen = true
 		res.NeedsRecovery = true
+		res.Status = RecoverStatusFrozen
 		res.Warning = ""
 		res.Error = "主档已恢复，但归档待确认标记失败，写入仍保持冻结: " + aerr.Error()
 		return res
 	}
+	// F02 post-archive barrier: main and backup must still hold the restored
+	// bytes after the marker evidence was archived. An external rewrite in
+	// that window must not be reported as restored: reinstall the marker.
+	if !snapshotOfExisting(true, bakRaw).stillMatches(mainPath, MaxLoadBytes) || !bakSnap.stillMatches(backupPath, MaxLoadBytes) {
+		mRaw := s.pendingMarkerRawLocked()
+		restored := s.reinstallPendingMarkerLocked(mRaw)
+		note := "磁盘待确认标记证据已重新安装"
+		if !restored {
+			note = "无法重新安装待确认标记（仅内存冻结）"
+		}
+		res.OK = false
+		res.Restored = false
+		res.Recovered = false
+		res.Frozen = true
+		res.NeedsRecovery = true
+		res.Status = RecoverStatusFrozen
+		res.Warning = ""
+		res.Error = "归档待确认标记后主存档或备份发生外部变化，恢复未确认（写入保持冻结；" + note + "）"
+		if archive != "" {
+			res.Notice = "旧事务标记已归档为 " + archive
+		}
+		return res
+	}
 	res.OK = true
+	res.Status = RecoverStatusRecovered
 	res.Recovered = true
 	res.Restored = true
 	res.Entries = bakParsed.Entries

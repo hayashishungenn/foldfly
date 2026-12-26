@@ -243,25 +243,25 @@ type PbDecodeInfo struct {
 // notice; it is never re-labelled to the current model.
 func DecodePb(raw string, event Event) (*PersonalBest, *PbDecodeInfo) {
 	if raw == "" || len(raw) > 100000 {
-		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeShareInvalid)}
+		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeInvalidRecord)}
 	}
 	var pb PersonalBest
 	if err := json.Unmarshal([]byte(raw), &pb); err != nil {
-		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeShareInvalid)}
+		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeInvalidRecord)}
 	}
 	if pb.Event != event || !game.Finite(pb.Score) || pb.ModelVersion < 1 ||
 		pb.Plane == "" || pb.PlayerName == "" {
-		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeShareInvalid)}
+		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeInvalidRecord)}
 	}
 	if event == EventAccuracy {
 		if pb.Score < 0 {
-			return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeShareInvalid)}
+			return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeInvalidRecord)}
 		}
 	} else if pb.Score <= 0 {
-		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeShareInvalid)}
+		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeInvalidRecord)}
 	}
 	if pb.Grade != nil && !game.ValidGrade(*pb.Grade) {
-		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeShareInvalid)}
+		return nil, &PbDecodeInfo{Invalid: true, Reason: reason(game.NoticeInvalidRecord)}
 	}
 	info := &PbDecodeInfo{Archive: game.ArchiveInfo{Readable: true, Comparable: pb.ModelVersion == game.CurrentFlightModelVersion}}
 	tags := game.VersionTags{FoldEngine: game.CurrentFoldEngineVersion, FlightModel: pb.ModelVersion}

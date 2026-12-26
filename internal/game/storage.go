@@ -1,6 +1,3 @@
-// Package game storage contracts are deliberately DOM-free. Callers (the
-// wasm bridge in a later layer) inject a Storage implementation; no game
-// rule package may import syscall/js, localStorage or a rendering package.
 package game
 
 import (
@@ -9,7 +6,7 @@ import (
 )
 
 // Storage is the minimal key/value contract required by game write paths.
-// An empty Get result means "absent", matching localStorage.getItem(null).
+// An empty Get result means "absent".
 type Storage interface {
 	Get(key string) string
 	Set(key string, value string) error

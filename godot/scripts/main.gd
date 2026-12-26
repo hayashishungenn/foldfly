@@ -16,6 +16,8 @@ const Tokens = preload("res://scripts/theme_tokens.gd")
 const PaperCanvas = preload("res://scripts/paper_canvas.gd")
 const FlightView3D = preload("res://scripts/flight_view_3d.gd")
 const ChargePad = preload("res://scripts/charge_pad.gd")
+const StorePolicy = preload("res://scripts/store_policy.gd")
+const UiRules = preload("res://scripts/ui_rules.gd")
 
 const BRIDGE_VERSION := "foldfly-bridge/v7"
 const PLAY_SPEEDS := [1.0, 2.0, 4.0]
@@ -87,6 +89,8 @@ var _lock_warning := ""
 var _save_count := 0
 var _persist_frozen := false
 var _persistence := {}
+var _frozen_meta_key := ""
+var _daily_plane_buttons: Array = []
 
 # named node references
 var _notice_label: Label
@@ -217,6 +221,9 @@ func _ready() -> void:
 		err_lbl.text = "FoldFly 内核桥契约不完整或实例化失败，已拒绝启动。"
 		err_lbl.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 		err_layer.add_child(err_lbl)
+		# 009-1 #1: never leak the instantiated bridge on a rejected startup.
+		if bridge != null and is_instance_valid(bridge):
+			bridge.free()
 		bridge = null
 		return
 	var got_ver := str(bridge.ping())
@@ -229,6 +236,8 @@ func _ready() -> void:
 		ver_lbl.text = "FoldFly 内核桥版本不匹配（得到 %s，需要 %s），已拒绝加载存档。" % [got_ver, BRIDGE_VERSION]
 		ver_lbl.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 		ver_layer.add_child(ver_lbl)
+		if bridge != null and is_instance_valid(bridge):
+			bridge.free()
 		bridge = null
 		return
 	bridge.name = "Bridge"
@@ -269,7 +278,9 @@ func _exit_tree() -> void:
 func _load_catalog() -> void:
 	catalog = _json(str(bridge.catalog()))
 	if catalog.is_empty() or not catalog.has("planes") or typeof(catalog.get("planes", null)) != TYPE_ARRAY:
-		_error = str(catalog.get("error", "目录加载失败（格式无效或为空）"))
+		# 009-1 #4: never blank _error when the catalog payload carries "" / null.
+		var cat_err = catalog.get("error", null)
+		_error = str(cat_err) if (typeof(cat_err) == TYPE_STRING and str(cat_err) != "") else "目录加载失败（格式无效或为空）"
 	for key in ["planes", "papers", "grades"]:
 		var arr = catalog.get(key, [])
 		if typeof(arr) != TYPE_ARRAY:
@@ -287,7 +298,9 @@ func _load_catalog() -> void:
 			else:
 				_grades_by_id[id] = item
 	var i18n_res := _json(str(bridge.i18n_catalog("zh")))
-	if bool(i18n_res.get("ok", false)) and typeof(i18n_res.get("dictionary", null)) == TYPE_DICTIONARY:
+	# 009-1 #3: require a real JSON boolean, never bool("false") == true.
+	var i18n_ok = i18n_res.get("ok", null)
+	if typeof(i18n_ok) == TYPE_BOOL and i18n_ok == true and typeof(i18n_res.get("dictionary", null)) == TYPE_DICTIONARY:
 		i18n = i18n_res.get("dictionary", {})
 
 func _save_dir() -> String:
@@ -300,6 +313,7 @@ func _init_session() -> void:
 	_persist_frozen = false
 	_persistence = {}
 	_store_choice_armed = ""
+	_frozen_meta_key = ""
 	var opened := _json(str(bridge.store_open(_save_dir())))
 	var raw_ok = opened.get("ok", null)
 	var raw_locked = opened.get("locked", null)
@@ -309,10 +323,16 @@ func _init_session() -> void:
 	var locked: bool = opened_bool_ok and raw_locked == true
 	var opened_ro: bool = (typeof(raw_ro) != TYPE_BOOL) or (raw_ro == true)
 	_read_only = (not locked) or opened_ro or (not opened_ok)
-	_lock_warning = str(opened.get("lock_error", ""))
+	var open_lock_raw = opened.get("lock_error", null)
+	_lock_warning = str(open_lock_raw) if typeof(open_lock_raw) == TYPE_STRING else ""
 	if not opened_bool_ok:
 		var type_why := "store_open 返回字段类型无效，已强制只读保护"
 		_lock_warning = type_why if _lock_warning == "" else _lock_warning + "；" + type_why
+	if not opened.has("read_only"):
+		# 009-1 #2: a missing read_only key forces read-only; say so instead of
+		# silently latching the fail-closed state with no warning entry.
+		var ro_why := "store_open 未返回 read_only 字段，已按只读保护"
+		_lock_warning = ro_why if _lock_warning == "" else _lock_warning + "；" + ro_why
 	if not opened_ok:
 		var why := "存档读取无效或路径异常，当前仅只读查看，禁止写入"
 		var notice := str(opened.get("notice", ""))
@@ -330,22 +350,42 @@ func _init_session() -> void:
 		_lock_warning = bad_why if _lock_warning == "" else _lock_warning + "；" + bad_why
 	var entries: Dictionary = raw_entries if (opened_ok and typeof(raw_entries) == TYPE_DICTIONARY) else {}
 	var res := _json(str(bridge.session_new(JSON.stringify(entries))))
-	if not bool(res.get("ok", false)) or typeof(res.get("state", null)) != TYPE_DICTIONARY:
-		_error = str(res.get("error", "会话初始化失败"))
+	# U11: session_new ok/readOnly must be real JSON booleans; a string "false"
+	# or numeric 0 must never bypass read-only/frozen protection (fail-closed).
+	var raw_sn_ok = res.get("ok", null)
+	var raw_sn_ro = res.get("readOnly", null)
+	var sn_types_ok: bool = typeof(raw_sn_ok) == TYPE_BOOL and (not res.has("readOnly") or typeof(raw_sn_ro) == TYPE_BOOL)
+	if not sn_types_ok:
+		_error = "session_new 返回字段类型无效，已强制只读保护"
 		_read_only = true
 		_persist_frozen = true
+		_frozen_meta_key = "invalid-session-new"
+		_render_notice()
+		return
+	if not bool(raw_sn_ok) or typeof(res.get("state", null)) != TYPE_DICTIONARY:
+		# 009-2 #3: the freeze path records the frozen meta key like the type
+		# failure path; a blank/null error still yields a readable message.
+		var sn_err = res.get("error", null)
+		_error = str(sn_err) if (typeof(sn_err) == TYPE_STRING and str(sn_err) != "") else "会话初始化失败"
+		_read_only = true
+		_persist_frozen = true
+		_frozen_meta_key = "session-new-failed"
 		_render_notice()
 		return
 	state = res.get("state", {})
 	_session_meta = res
 	if res.has("readOnly"):
 		# Combine fail-closed: never allow session_new to clear a store_open
-		# read-only latch or overwrite a non-empty lock warning with "".
-		_read_only = _read_only or bool(res.get("readOnly", false))
-		var res_lock_warn := str(res.get("lockError", ""))
-		if res_lock_warn != "":
-			_lock_warning = res_lock_warn if _lock_warning == "" else _lock_warning
-		_store_backend = str(res.get("storeBackend", _store_backend))
+		# read-only latch.
+		_read_only = _read_only or bool(raw_sn_ro)
+	# 009-2 #1/#2: lockError/storeBackend are consumed whenever present, even if
+	# readOnly is omitted, and only as real strings (never str(null) -> "<null>").
+	var res_lock_raw = res.get("lockError", null)
+	if typeof(res_lock_raw) == TYPE_STRING and str(res_lock_raw) != "":
+		_lock_warning = res_lock_raw if _lock_warning == "" else _lock_warning + "；" + str(res_lock_raw)
+	var res_backend_raw = res.get("storeBackend", null)
+	if typeof(res_backend_raw) == TYPE_STRING and str(res_backend_raw) != "":
+		_store_backend = str(res_backend_raw)
 	_apply_persistence(res)
 	_apply_state(false)
 	_render_notice()
@@ -547,6 +587,9 @@ func _build_home_panel() -> Control:
 		cv.add_child(story)
 		cv.add_child(_mk_lbl("PlaneSteps_" + id, "折序 " + str(int(info.get("stepCount", 0))) + " 步 · 由 Go 内核重放", 12, Tokens.PENCIL, true, false))
 		var btn := _mk_btn("PlaneButton_" + id, "选这架 · 选纸 →", "PrimaryButton")
+		if info.is_empty():
+			btn.text = "无可用机型"
+			btn.disabled = true
 		btn.pressed.connect(_on_plane_pressed.bind(id))
 		cv.add_child(btn)
 		card.add_child(cv)
@@ -590,6 +633,10 @@ func _build_paper_panel() -> Control:
 		var btn := _mk_btn("PaperButton_" + id, str(p.get("name", id)) + "  " + mm)
 		btn.theme_type_variation = "ChipButton"
 		btn.toggle_mode = true
+		if p.is_empty():
+			# 009-2 #4: a partial catalog never offers a selectable 0 × 0 cm paper.
+			btn.text = "无可用纸张"
+			btn.disabled = true
 		btn.pressed.connect(_on_paper_pressed.bind(id))
 		_paper_buttons[id] = btn
 		pgrid.add_child(btn)
@@ -619,6 +666,9 @@ func _build_paper_panel() -> Control:
 		var btn := _mk_btn("GradeButton_" + gid, str(g.get("name", gid)))
 		btn.theme_type_variation = "ChipButton"
 		btn.toggle_mode = true
+		if g.is_empty():
+			btn.text = "无可用材质"
+			btn.disabled = true
 		btn.pressed.connect(_on_grade_pressed.bind(gid))
 		_grade_buttons[gid] = btn
 		ggrid.add_child(btn)
@@ -680,6 +730,10 @@ func _build_fold_panel() -> Control:
 	_fold_canvas.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_fold_mesh_view = FlightView3D.new()
 	_fold_mesh_view.name = "FoldMeshPreview"
+	# 009-3 #2: hidden until the fold completes, so it never covers or eats
+	# pointer input meant for the 2D canvas before the first frame.
+	_fold_mesh_view.visible = false
+	_fold_mesh_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	stack.add_child(_fold_mesh_view)
 	_fold_mesh_view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_fold_canvas.drag_started.connect(_on_fold_drag_started)
@@ -728,10 +782,14 @@ func _build_launch_panel() -> Control:
 	head.add_child(_back_to_fold)
 	_launch_title = _mk_lbl("LaunchTitle", "", 22, Tokens.INK, false, false)
 	_launch_title.clip_text = true
+	# 009-3 #1: clip_text labels report 0 min width; the title takes the free
+	# width and the meta label keeps a real minimum so neither collapses.
+	_launch_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(_launch_title)
-	head.add_child(_spacer())
 	_launch_meta = _mk_lbl("LaunchMeta", "", 13, Tokens.PENCIL, true, false)
 	_launch_meta.clip_text = true
+	_launch_meta.custom_minimum_size = Vector2(140, 0)
+	_launch_meta.size_flags_horizontal = Control.SIZE_SHRINK_END
 	head.add_child(_launch_meta)
 	v.add_child(head)
 	var body := _hbox("LaunchBody", 14)
@@ -765,10 +823,10 @@ func _build_launch_panel() -> Control:
 	side_scroll.add_child(side)
 	side.add_child(_mk_lbl("ThrowParamsTitle", "投掷参数", 18, Tokens.INK))
 	var specs := [
-		{"id": "Angle", "label": "投掷角度", "min": 0.0, "max": 75.0, "step": 1.0, "unit": "°"},
-		{"id": "Speed", "label": "投掷力度", "min": 6.0, "max": 28.0, "step": 1.0, "unit": " m/s"},
-		{"id": "Wind", "label": "风（顺风为正）", "min": -4.0, "max": 4.0, "step": 1.0, "unit": " m/s"},
-		{"id": "Crosswind", "label": "侧风（右为正）", "min": -4.0, "max": 4.0, "step": 1.0, "unit": " m/s"},
+		{"id": "Angle", "label": "投掷角度", "min": 0.0, "max": 75.0, "step": 1.0, "unit": "°", "default": 20.0},
+		{"id": "Speed", "label": "投掷力度", "min": 6.0, "max": 28.0, "step": 1.0, "unit": " m/s", "default": 12.0},
+		{"id": "Wind", "label": "风（顺风为正）", "min": -4.0, "max": 4.0, "step": 1.0, "unit": " m/s", "default": 0.0},
+		{"id": "Crosswind", "label": "侧风（右为正）", "min": -4.0, "max": 4.0, "step": 1.0, "unit": " m/s", "default": 0.0},
 	]
 	for spec in specs:
 		var row := _hbox("Row_" + str(spec["id"]), 8)
@@ -790,6 +848,10 @@ func _build_launch_panel() -> Control:
 		row.add_child(val)
 		_sliders[str(spec["id"])] = slider
 		_slider_values[str(spec["id"])] = {"label": val, "unit": str(spec["unit"])}
+		# U18: initialise the value label with the default and unit right away
+		# so the slider never shows an empty readout before the first update.
+		slider.set_value_no_signal(float(spec.get("default", spec["min"])))
+		_update_slider_label(str(spec["id"]), float(spec.get("default", spec["min"])))
 		side.add_child(row)
 	side.add_child(_mk_lbl("ThrowRangeHint", "边界：角度 0–75° · 力度 6–28 m/s · 风与侧风 ±4 m/s。越界值由内核拒绝。", 12, Tokens.PENCIL))
 	_launch_daily_hint = _mk_lbl("LaunchDailyHint", "", 13, Tokens.mark_red_text(), false, true)
@@ -823,6 +885,8 @@ func _build_launch_panel() -> Control:
 		row.add_child(val)
 		_trim_sliders[sid] = slider
 		_trim_values[sid] = val
+		slider.set_value_no_signal(0.0)
+		_update_trim_label(sid, 0.0)
 		side.add_child(row)
 	_throw_button = _mk_btn("ThrowButton", "投掷纸飞机 →", "PrimaryButton")
 	_throw_button.custom_minimum_size = Vector2(0, 52)
@@ -997,13 +1061,7 @@ func _json(raw: String) -> Dictionary:
 	return parsed
 
 func _is_hex64(s: String) -> bool:
-	if s.length() != 64:
-		return false
-	for i in range(64):
-		var c := s.unicode_at(i)
-		if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
-			return false
-	return true
+	return StorePolicy.is_hex64(s)
 
 func _apply_persistence(res: Dictionary) -> void:
 	var raw_p = res.get("persistence", null)
@@ -1020,33 +1078,14 @@ func _apply_persistence(res: Dictionary) -> void:
 		if not _persist_frozen:
 			_reset_store_choice()
 		return
-	var status := str(p.get("status", ""))
-	var ok := bool(p.get("ok", false))
-	var confirmed := bool(p.get("confirmed", false))
-	var recovered := bool(p.get("recovered", false))
-	var perr := str(p.get("error", ""))
-	var frozen_flag: bool = bool(p.get("frozen", false)) or bool(p.get("needs_recovery", false)) or res_frozen
-	var raw_digest = p.get("entries_digest", null)
-	var valid_digest: bool = typeof(raw_digest) == TYPE_STRING and _is_hex64(str(raw_digest))
-	var recovered_confirmed: bool = status == "recovered" and ok and recovered and confirmed and perr == "" and not frozen_flag and valid_digest
-	if recovered_confirmed:
-		_persist_frozen = false
-	elif status == "saved":
-		if ok and confirmed and not frozen_flag and perr == "":
-			_persist_frozen = false
-		else:
-			_persist_frozen = true
-	elif status == "recovered":
-		_persist_frozen = true
-	elif status == "unconfirmed" or status == "frozen" or frozen_flag:
-		_persist_frozen = true
-	elif status == "failed" or status == "read_only" or status == "no_recovery":
-		pass
-	else:
-		if _persist_frozen or frozen_flag:
-			_persist_frozen = true
-	if not _persist_frozen:
+	var ev := StorePolicy.evaluate_persistence(res, p, res_frozen, _persist_frozen, _frozen_meta_key)
+	var status := str(ev.get("status", ""))
+	var perr := str(ev.get("perr", ""))
+	var recovered_confirmed: bool = bool(ev.get("recovered_confirmed", false))
+	_persist_frozen = bool(ev.get("persist_frozen", false))
+	if bool(ev.get("reset_choice", false)):
 		_reset_store_choice()
+	_frozen_meta_key = str(ev.get("frozen_key", ""))
 	_persistence = p.duplicate(true)
 	match status:
 		"saved":
@@ -1200,28 +1239,9 @@ func _set_status(text: String, tone: String) -> void:
 func _render_notice() -> void:
 	if _notice_label == null:
 		return
-	var text := ""
-	var tone := "info"
-	if _error != "":
-		text = _error
-		tone = "bad"
-	elif _save_warning != "":
-		text = _save_warning
-		tone = "warn"
-	elif _persist_frozen:
-		text = "存档写入已冻结：上次保存结果尚未确认；可核对摘要解除冻结，或明确选择接受当前主档 / 恢复已验证备份"
-		tone = "bad"
-	elif _state_notice != "":
-		text = _state_notice
-		tone = _state_notice_tone
-	elif _read_only:
-		text = (_lock_warning if _lock_warning != "" else "只读模式") + "；只读状态下不会写入存档"
-		tone = "warn"
-	elif _store_notice != "":
-		text = _store_notice
-		tone = _store_notice_tone
-	if _persist_frozen and tone == "info":
-		tone = "warn"
+	var decision := StorePolicy.notice_for(_error, _save_warning, _persist_frozen, _read_only, _lock_warning, _state_notice, _state_notice_tone, _store_notice, _store_notice_tone)
+	var text := str(decision.get("text", ""))
+	var tone := str(decision.get("tone", "info"))
 	_status_text = text
 	_status_tone = tone
 	_notice_label.text = text
@@ -1322,6 +1342,11 @@ func _update_home() -> void:
 		]
 		if bool(offer.get("bestCorrupt", false)):
 			_daily_entry_label.text += " · 原纪录损坏（保留）"
+	else:
+		# U13: clear stale date/target/best text when the offer is missing/empty.
+		_daily_entry_label.text = ""
+	if _daily_entry_button != null:
+		_daily_entry_button.disabled = offer.is_empty()
 	var draft: Dictionary = state.get("draft", {})
 	var has_draft: bool = bool(draft.get("exists", false))
 	_draft_banner.visible = has_draft
@@ -1379,7 +1404,9 @@ func _update_fold() -> void:
 	var cs = state.get("currentStep", null)
 	var animating := _is_fold_animating()
 	_fold_canvas.visible = animating or not complete
-	_fold_mesh_view.visible = complete and not animating
+	var show_fold_mesh: bool = complete and not animating
+	_fold_mesh_view.visible = show_fold_mesh
+	_fold_mesh_view.mouse_filter = Control.MOUSE_FILTER_STOP if show_fold_mesh else Control.MOUSE_FILTER_IGNORE
 	var hint := ""
 	if complete and not animating:
 		_fold_title.text = "折叠完成 · 已生成真实 3D 网格"
@@ -1447,7 +1474,7 @@ func _refresh_fold_geometry() -> void:
 				crease = {"hasLine": true, "lineA": cs.get("lineA", [0.5, 0.0]), "lineB": cs.get("lineB", [0.5, 1.0]), "kind": str(cs.get("kind", "valley"))}
 			var caption := "第 %d/%d 步 · 已折 %d 步" % [step + 1, int(state.get("totalSteps", 0)), step]
 			if sub > 0:
-				caption += " · 子操作 %d" % sub
+				caption += " · 子操作 %d" % (sub + 1)
 			caption += " · 2D 图层来自 Go StateAtCursor"
 			_fold_canvas.set_fold_data(res.get("layers", []), res.get("groups", []), float(state.get("paperWidth", 0.21)), float(state.get("paperHeight", 0.297)), crease, caption)
 			_fold_canvas.set_target(tgt if typeof(tgt) == TYPE_DICTIONARY else {})
@@ -1483,7 +1510,7 @@ func _refresh_preview() -> void:
 	if bridge == null or state.is_empty() or _launch_view == null:
 		return
 	var prev := _json(str(bridge.preview(JSON.stringify(_fly_request_dict()))))
-	if bool(prev.get("ok", false)):
+	if typeof(prev.get("ok", null)) == TYPE_BOOL and prev.get("ok") == true:
 		_launch_view.set_preview_path(prev.get("path", []))
 		_preview_label.text = "预演（Go 样本，不写入历史）：预计 %.1f m · %.1f s · 最高 %.1f m · 摘要 %s" % [
 			float(prev.get("distance", 0.0)), float(prev.get("duration", 0.0)), float(prev.get("height", 0.0)), str(prev.get("requestDigest", "")).substr(0, 12)]
@@ -1500,13 +1527,14 @@ func _refresh_launch_geometry() -> void:
 	_refresh_preview()
 
 func _finite_num(v: float) -> bool:
-	return not is_nan(v) and not is_inf(v)
+	return UiRules.finite_num(v)
 
 # Decode and validate a FoldMeshResult payload from the Go bridge: opaque token,
 # optional geometry digest match, declared byte counts, IEEE alignment,
 # vertex/normal/index counts and index bounds. Any mismatch fails closed.
 func _decode_mesh_payload(meta: Dictionary, expected_digest: String = "") -> Dictionary:
-	if not bool(meta.get("ok", false)):
+	# U16: require a real boolean ok=true before reading any mesh buffers.
+	if typeof(meta.get("ok", null)) != TYPE_BOOL or meta.get("ok") != true:
 		return {"ok": false, "error": "真实网格不可用：" + str(meta.get("error", "几何不匹配"))}
 	var token: String = str(meta.get("token", ""))
 	if token == "":
@@ -1546,29 +1574,7 @@ func _decode_mesh_payload(meta: Dictionary, expected_digest: String = "") -> Dic
 	return {"ok": true, "token": token, "verts": vf, "normals": nf, "indices": idx}
 
 func _validate_sample_rows(rows: PackedFloat64Array, count: int, width: int, duration: float) -> String:
-	if count <= 0 or count > 20000:
-		return "样本数量无效"
-	if width != 14:
-		return "样本行宽不受支持"
-	if rows.size() != count * width:
-		return "样本解码长度不符"
-	if not _finite_num(duration) or duration <= 0.0:
-		return "飞行时长无效"
-	var prev_t := -1.0
-	for i in range(count):
-		var base := i * width
-		for j in range(width):
-			if not _finite_num(rows[base + j]):
-				return "样本 %d 含非有限值" % i
-		var t := rows[base]
-		if i == 0 and absf(t) > 1e-9:
-			return "样本起始时刻不为 0"
-		if i > 0 and t < prev_t:
-			return "样本时间倒序"
-		prev_t = t
-	if absf(prev_t - duration) > maxf(1e-4, absf(duration) * 1e-4):
-		return "样本末时刻与摘要时长不一致"
-	return ""
+	return UiRules.validate_sample_rows(rows, count, width, duration)
 
 func _sync_mesh_view(view, is_fold: bool) -> void:
 	if view == null:
@@ -1735,20 +1741,7 @@ func _update_result() -> void:
 	_replay_last_button.disabled = int(lf.get("sampleCount", 0)) == 0
 
 func _challenge_text(label: String, ch: Dictionary) -> String:
-	if ch.is_empty():
-		return ""
-	var unit := str(ch.get("unit", ""))
-	var value := float(ch.get("value", 0.0))
-	var target := float(ch.get("target", 0.0))
-	var world := float(ch.get("worldRecord", 0.0))
-	var verdict := ""
-	if bool(ch.get("worldRecordBeaten", false)):
-		verdict = "  ★ 超过世界纪录！"
-	elif bool(ch.get("beaten", false)):
-		verdict = "  ★ 超过历史里程碑！"
-	else:
-		verdict = "  距历史里程碑还差 %.1f %s" % [maxf(0.0, target - value), unit]
-	return "%s：本次 %.1f %s · 历史里程碑 %.2f %s · 世界纪录 %.2f %s%s" % [label, value, unit, target, unit, world, unit, verdict]
+	return UiRules.challenge_text(label, ch)
 
 func _update_history() -> void:
 	for child in _history_list.get_children():
@@ -1827,6 +1820,14 @@ func _on_open_daily() -> void:
 	_act({"type": "open_daily"})
 
 func _on_daily_start(plane_id: String) -> void:
+	# U16: pre-response guard: never dispatch start_daily for an empty offer or
+	# an unknown/empty catalog plane.
+	var raw_offer = state.get("dailyOffer", null)
+	var offer: Dictionary = raw_offer if typeof(raw_offer) == TYPE_DICTIONARY else {}
+	if offer.is_empty() or _planes_by_id.get(plane_id, {}).is_empty():
+		_set_status("每日挑战暂不可用：缺少可用机型或挑战信息", "bad")
+		_update_daily()
+		return
 	_stop_auto()
 	_act({"type": "start_daily", "planeId": plane_id})
 
@@ -1838,6 +1839,10 @@ func _on_back_from_paper() -> void:
 		_act({"type": "back_home"})
 
 func _on_plane_pressed(id: String) -> void:
+	# U16: empty catalog entry -> refuse before dispatching.
+	if _planes_by_id.get(id, {}).is_empty():
+		_set_status("机型目录为空，无法选择该机型", "bad")
+		return
 	_stop_auto()
 	_act({"type": "open_plane", "planeId": id})
 
@@ -1939,6 +1944,9 @@ func _on_fold_drag_ended(norm_end: Vector2) -> void:
 	if not _fold_dragging:
 		return
 	_fold_dragging = false
+	# U14: a mouse release after leaving the fold screen must not dispatch fold_drag.
+	if _current_screen != "fold":
+		return
 	var start: Vector2 = _fold_canvas.drag_start_norm
 	start.x = clampf(start.x, 0.0, 1.0)
 	start.y = clampf(start.y, 0.0, 1.0)
@@ -1955,6 +1963,9 @@ func _on_fold_drag_ended(norm_end: Vector2) -> void:
 func _on_fold_auto() -> void:
 	if _auto_running:
 		_stop_auto()
+		return
+	# U14: auto demo must not start or advance while a fold drag is active.
+	if _fold_dragging:
 		return
 	if _current_screen != "fold" or bool(state.get("foldComplete", false)) or _is_fold_animating() or _auto_timer == null:
 		return
@@ -1973,6 +1984,8 @@ func _stop_auto() -> void:
 func _on_auto_tick() -> void:
 	if not _auto_running or _current_screen != "fold":
 		_stop_auto()
+		return
+	if _fold_dragging:
 		return
 	if bool(state.get("foldComplete", false)):
 		_stop_auto()
@@ -2091,13 +2104,40 @@ func _on_playback_slider_changed(value: float) -> void:
 	_pause_button.text = "继续"
 	_refresh_flight_pose()
 
+func _ensure_flight_recovery_controls() -> void:
+	# U15: after a failed settle/cancel while still on the flight screen keep the
+	# recoverable controls available (replay from authoritative session, skip,
+	# cancel) instead of leaving a dead playback panel.
+	if _current_screen != "flight":
+		return
+	_playing = false
+	_play_active = false
+	_settling = false
+	if _pause_button != null:
+		_pause_button.disabled = true
+		_pause_button.text = "继续"
+	if _playback_slider != null:
+		_playback_slider.editable = false
+	if _replay_button != null:
+		_replay_button.disabled = false
+	if _skip_button != null:
+		_skip_button.disabled = false
+	if _cancel_flight_button != null:
+		_cancel_flight_button.disabled = false
+	if _flight_status != null:
+		_flight_status.text = "操作失败 · 可点击“重播”从权威会话恢复，或返回发射台"
+
 func _on_skip_pressed() -> void:
 	_stop_playback()
-	_act({"type": "settle"})
+	var res := _act({"type": "settle"})
+	if not bool(res.get("ok", false)) and _current_screen == "flight":
+		_ensure_flight_recovery_controls()
 
 func _on_cancel_flight() -> void:
 	_stop_playback()
-	_act({"type": "cancel_flight"})
+	var res := _act({"type": "cancel_flight"})
+	if not bool(res.get("ok", false)) and _current_screen == "flight":
+		_ensure_flight_recovery_controls()
 
 func _on_play_again() -> void:
 	_stop_playback()
@@ -2275,6 +2315,8 @@ func _process(delta: float) -> void:
 		else:
 			# Failed auto-settle: keep playback stopped but refresh the status
 			# text (not "飞行中") so the UI matches actual state.
+			if _current_screen == "flight":
+				_ensure_flight_recovery_controls()
 			_refresh_flight_pose()
 
 # =========================================================================
@@ -2478,17 +2520,27 @@ func _build_daily_panel() -> Control:
 	grid.add_theme_constant_override("h_separation", 8)
 	grid.add_theme_constant_override("v_separation", 8)
 	var order := ["dart", "suzanne", "mach5", "skyking", "nakamura", "zerofighter", "blackburn"]
+	_daily_plane_buttons = []
 	for id in order:
 		var info: Dictionary = _planes_by_id.get(id, {})
 		var btn := _mk_btn("DailyPlaneButton_" + id, "用「" + str(info.get("name", id)) + "」挑战")
+		if info.is_empty():
+			# U16: empty catalog -> button disabled, never dispatch an action.
+			btn.text = "无可用机型"
+			btn.disabled = true
 		btn.pressed.connect(_on_daily_start.bind(id))
 		grid.add_child(btn)
+		_daily_plane_buttons.append(btn)
 	body.add_child(grid)
 	v.add_child(scroll)
 	return v
 
 func _update_daily() -> void:
-	var offer: Dictionary = state.get("dailyOffer", {})
+	var raw_offer = state.get("dailyOffer", null)
+	var offer: Dictionary = raw_offer if typeof(raw_offer) == TYPE_DICTIONARY else {}
+	for btn in _daily_plane_buttons:
+		if btn != null:
+			btn.disabled = offer.is_empty() or (btn.disabled and btn.text == "无可用机型")
 	if offer.is_empty():
 		_daily_date_label.text = ""
 		_daily_event_label.text = ""

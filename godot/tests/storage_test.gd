@@ -14,6 +14,7 @@ const SAVE_NAME := "foldfly_save.json"
 const BACKUP_NAME := "foldfly_save.json.bak"
 const LOCK_NAME := "foldfly_save.flock"
 const LEGACY_LOCK := "foldfly_save.lock"
+const EMPTY_SHA := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 var _fails: Array[String] = []
 var _checks := 0
@@ -65,16 +66,75 @@ func _read(path: String) -> String:
 	f.close()
 	return t
 
+func _is_hex64(s: String) -> bool:
+	if s.length() != 64:
+		return false
+	for i in s.length():
+		var c := s.unicode_at(i)
+		if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+			return false
+	return true
+
+# Distinguishes missing / symlink / non-regular / unreadable / present-zero /
+# present-nonzero regular file WITHOUT opening FIFOs (test -f only true for a
+# regular file, so a FIFO fixture can never block the test process).
+func _file_state(path: String) -> Dictionary:
+	var out: Array = []
+	var exists_rc := OS.execute("/bin/test", ["-e", path], out, true)
+	var link_rc := OS.execute("/bin/test", ["-L", path], out, true)
+	var reg_rc := OS.execute("/bin/test", ["-f", path], out, true)
+	# 014-1: a symlink is never "regular" here (test -f follows links), so
+	# _sha_of() never hashes a symlink target and _file_state reports link=true.
+	var st := {"exists": exists_rc == 0, "link": link_rc == 0, "regular": reg_rc == 0 and link_rc != 0, "size": -1, "open_ok": false, "empty": false}
+	if link_rc == 0 or reg_rc != 0:
+		return st
+	var sz := OS.execute("/usr/bin/stat", ["-f", "%z", path], out, true)
+	if sz == 0 and out.size() > 0:
+		st["size"] = int(str(out[out.size() - 1]).strip_edges())
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f != null:
+		var flen := f.get_length()
+		st["open_ok"] = flen >= 0
+		# 014-1: if stat failed, fall back to the opened length so an empty
+		# regular file still hashes to EMPTY_SHA instead of "" (missing).
+		if int(st["size"]) < 0 and flen >= 0:
+			st["size"] = flen
+		f.close()
+	st["empty"] = int(st["size"]) == 0
+	return st
+
+# Full SHA-256 of an existing readable regular file; "" if missing, symlink,
+# FIFO/device or unreadable (never conflates a missing file with an empty one:
+# an empty regular file hashes to EMPTY_SHA).
 func _sha_of(path: String) -> String:
+	var st := _file_state(path)
+	if not bool(st.get("regular", false)) or not bool(st.get("open_ok", false)):
+		return ""
+	if int(st.get("size", -1)) == 0:
+		return EMPTY_SHA
+	var bytes := FileAccess.get_file_as_bytes(path)
+	if bytes.size() == 0:
+		return ""
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
-	ctx.update(FileAccess.get_file_as_bytes(path))
+	ctx.update(bytes)
 	return ctx.finish().hex_encode()
+
+func _mesh_buffers(token: String) -> Array:
+	if token == "":
+		return []
+	return [bridge.mesh_vertices(token), bridge.mesh_normals(token), bridge.mesh_indices(token), bridge.mesh_face_ids(token)]
+
+func _is_regular_nolink(path: String) -> bool:
+	# 014-1: regular file only; never opens symlinks or FIFOs.
+	if not FileAccess.file_exists(path) or _is_link(path):
+		return false
+	return OS.execute("/bin/test", ["-f", path], [], true) == 0
 
 func _poll_file(path: String, timeout_ms: int) -> bool:
 	var deadline := Time.get_ticks_msec() + timeout_ms
 	while Time.get_ticks_msec() < deadline:
-		if FileAccess.file_exists(path):
+		if _is_regular_nolink(path):
 			var text := FileAccess.get_file_as_string(path)
 			if text != "":
 				var parsed = JSON.parse_string(text)
@@ -104,6 +164,15 @@ func _initialize() -> void:
 	_base_token = str(ws.get("token", ""))
 	_test_safe_workspace_gate(_base, _base_real, _base_token)
 	bridge = ClassDB.instantiate("FoldFlyBridge")
+	# 014-1: a null bridge must fail cleanly (and still clean the workspace)
+	# instead of crashing every subsequent call.
+	if bridge == null:
+		_check(false, "FoldFlyBridge instantiate returned null")
+		var c0: Dictionary = SafeWorkspace.remove_tree(_base, _base_real, _base_token)
+		_check(bool(c0.get("ok", false)), "safe workspace cleanup after null bridge: " + str(c0.get("error", "")))
+		print("RESULT failed checks=%d failures=%d storage_tests bridge_null" % [_checks, _fails.size()])
+		quit(1)
+		return
 	# M7 P0 gate: cross-store session/cache identity isolation runs before any
 	# ordinary persistence scenario.
 	_test_cross_store_bridge(_base.path_join("crossstore"))
@@ -184,8 +253,56 @@ func _test_safe_workspace_gate(root: String, root_real: String, token: String) -
 		_check(bool(cr.get("ok", false)), "owned workspace with symlink child cleaned safely: " + str(cr.get("error", "")))
 		_check(not DirAccess.dir_exists_absolute(r2) and not SafeWorkspace._is_link(r2), "owned workspace root removed")
 		_check(_read(outside_target.path_join("keep.txt")) == "outside-keep" and SafeWorkspace._is_dir(outside_target), "symlink target outside workspace untouched by cleanup")
+	var sw_src := FileAccess.get_file_as_string("res://tests/safe_workspace.gd")
+	_check(sw_src != "" and not sw_src.contains("func _remove_contents"), "T13 legacy path-based _remove_contents removed from safe_workspace")
 	_check(_rm_tree(sentinel_dir) == false, "_rm_tree wrapper refuses existing unmarked subdirectory")
 	_check(_read(sentinel_dir.path_join("keep.txt")) == "sentinel-keep", "refused _rm_tree left sentinel intact")
+	# T14: FIFO marker fixture. Reading a FIFO without O_NONBLOCK would hang the
+	# test process; validation must reject it boundedly and never open it.
+	var ws_f: Dictionary = SafeWorkspace.create("fifo-marker")
+	_check(bool(ws_f.get("ok", false)), "fifo-marker workspace created")
+	if bool(ws_f.get("ok", false)):
+		var rf := str(ws_f.get("real", ""))
+		var mf := rf.path_join(SafeWorkspace.MARKER_NAME)
+		var rm_rc := OS.execute("/bin/rm", ["-f", mf], [], true)
+		var mk_rc := OS.execute("/usr/bin/mkfifo", [mf], [], true)
+		var fifo_ok := OS.execute("/bin/test", ["-p", mf], [], true) == 0
+		_check(rm_rc == 0 and mk_rc == 0 and fifo_ok, "synthetic FIFO marker fixture created")
+		var t0 := Time.get_ticks_msec()
+		var fv: Dictionary = SafeWorkspace.validate_for_removal(rf, rf, str(ws_f.get("token", "")))
+		var elapsed := Time.get_ticks_msec() - t0
+		_check(not bool(fv.get("ok", true)) and str(fv.get("error", "")).contains("标记"), "FIFO marker refused by validation: " + str(fv))
+		_check(elapsed < 3000 and DirAccess.dir_exists_absolute(rf) and OS.execute("/bin/test", ["-p", mf], [], true) == 0, "FIFO marker refusal bounded (%d ms), FIFO + root left in place" % elapsed)
+		OS.execute("/bin/rm", ["-f", mf], [], true)
+		_write(mf, JSON.stringify({"version": 1, "tag": "fifo-marker", "pid": OS.get_process_id(), "token": str(ws_f.get("token", "")), "root": rf, "base": str(ws_f.get("base", "")), "uid": int(ws_f.get("uid", -1))}))
+		var fclean: Dictionary = SafeWorkspace.remove_tree(rf, rf, str(ws_f.get("token", "")))
+		_check(bool(fclean.get("ok", false)) and not DirAccess.dir_exists_absolute(rf), "fifo-marker workspace cleaned after fixture removal: " + str(fclean.get("error", "")))
+	# T12: synchronous root replacement at the final lstat->rmdir window
+	# (FOLDFLY_TEST_SAFE_WS_REPLACE_ROOT injects the swap right after lstat).
+	# A non-empty substitute directory fails rmdir(2) with ENOTEMPTY and is
+	# preserved untouched. POSIX documented boundary: rmdir(2) atomically only
+	# rejects non-empty dirs; an EMPTY substitute renamed into leaf in this
+	# window could still be removed by the kernel (no rmdir-by-fd with inode
+	# check exists in POSIX), so the code keeps the check->rmdir window to one
+	# syscall and reports the refusal truthfully.
+	var ws_r: Dictionary = SafeWorkspace.create("replace-root")
+	_check(bool(ws_r.get("ok", false)), "replace-root workspace created")
+	if bool(ws_r.get("ok", false)):
+		var rr := str(ws_r.get("real", ""))
+		var rr_parent := rr.get_base_dir()
+		var rr_leaf := rr.get_file()
+		OS.set_environment("FOLDFLY_TEST_SAFE_WS_REPLACE_ROOT", "1")
+		var race_res: Dictionary = SafeWorkspace.remove_tree(rr, rr, str(ws_r.get("token", "")))
+		OS.set_environment("FOLDFLY_TEST_SAFE_WS_REPLACE_ROOT", "")
+		_check(not bool(race_res.get("ok", true)) and str(race_res.get("error", "")).contains("final rmdir refused"), "T12 substitute non-empty directory refused at rmdir: " + str(race_res.get("error", "")))
+		var sub_keep := rr.path_join("keep.txt")
+		var old_dir := rr_parent.path_join(rr_leaf + ".old")
+		_check(DirAccess.dir_exists_absolute(rr) and _read(sub_keep) == "keep", "T12 substitute directory and its file preserved untouched")
+		_check(DirAccess.dir_exists_absolute(old_dir), "T12 original emptied root moved aside preserved")
+		OS.execute("/bin/rm", ["-f", sub_keep], [], true)
+		OS.execute("/bin/rmdir", [rr], [], true)
+		OS.execute("/bin/rmdir", [old_dir], [], true)
+		_check(not DirAccess.dir_exists_absolute(rr) and not DirAccess.dir_exists_absolute(old_dir), "T12 synthetic substitute fixture cleaned up")
 
 func _test_store_commit_and_backup(dir: String) -> void:
 	var o := _json(str(bridge.store_open(dir)))
@@ -196,14 +313,15 @@ func _test_store_commit_and_backup(dir: String) -> void:
 	var r1 := _json(str(bridge.store_save('{"a":"1","b":"{x}"}')))
 	_check(r1.get("ok", false) and r1.get("published", false) and r1.get("main_changed", false), "first save committed: " + str(r1))
 	_check(r1.get("error", "") == "" and r1.get("warning", "") == "", "first save clean")
-	_check(r1.get("main_sha256", "") == _sha_of(dir.path_join(SAVE_NAME)), "reported main sha matches file")
+	_check(_is_hex64(str(r1.get("main_sha256", ""))) and r1.get("main_sha256", "") == _sha_of(dir.path_join(SAVE_NAME)), "reported main sha is 64-hex and matches file")
 	_check(not FileAccess.file_exists(dir.path_join(BACKUP_NAME)), "no backup after first save")
 	_check(LockNameLeftovers(dir).is_empty(), "no temp leftovers")
 	var doc := _json(_read(dir.path_join(SAVE_NAME)))
 	_check(int(doc.get("schema", 0)) == 1 and doc.get("entries", {}).get("a", "") == "1" and str(doc.get("savedAt", "")) != "", "saved doc schema/entries/savedAt")
 	var r2 := _json(str(bridge.store_save('{"a":"2","c":"3"}')))
 	_check(r2.get("ok", false) and r2.get("published", false), "second save committed")
-	_check(r2.get("backup_sha256", "") == r1.get("main_sha256", ""), "backup sha equals previous main")
+	_check(_is_hex64(str(r2.get("backup_sha256", ""))) and r2.get("backup_sha256", "") == r1.get("main_sha256", ""), "backup sha equals previous main (64-hex)")
+	_check(_sha_of(dir.path_join(BACKUP_NAME)) == str(r2.get("backup_sha256", "")) and _sha_of(dir.path_join(SAVE_NAME)) == str(r2.get("main_sha256", "")), "reported main+backup SHAs match files on disk")
 	_check(_json(_read(dir.path_join(BACKUP_NAME))).get("entries", {}).get("a", "") == "1", "backup keeps previous entries")
 	_check(_json(_read(dir.path_join(SAVE_NAME))).get("entries", {}).get("a", "") == "2", "main has latest entries")
 	# Invalid/oversized inputs rejected without touching files.
@@ -242,22 +360,33 @@ func _test_store_fault_and_corruption(dir: String) -> void:
 	_write(bak_p, '{"schema":1,"savedAt":"t-1","entries":{"v":"0"}}')
 	# Corrupt main with valid backup: load recovers from backup without modifying files.
 	_write(main_p, "{corrupt")
+	var bak_before := _sha_of(bak_p)
 	var o := _json(str(bridge.store_open(dir)))
 	_check(o.get("ok", false) and o.get("recovered", false) and o.get("corrupt_main", false), "corrupt main recovered from backup: " + str(o))
 	_check(o.get("entries", {}).get("v", "") == "0" and str(o.get("notice", "")).contains("备份"), "backup entries + notice shown")
 	_check(_read(main_p) == "{corrupt", "load preserves corrupt main bytes")
 	# Save: corrupt main archived, good backup preserved, new main written.
-	var bak_before := _sha_of(bak_p)
+	_check(_sha_of(main_p) == _sha_text("{corrupt") and _sha_of(bak_p) == bak_before and _is_hex64(bak_before), "backup recovery left main+backup full SHA unchanged")
 	var r := _json(str(bridge.store_save('{"v":"2"}')))
 	_check(r.get("ok", false) and r.get("published", false) and str(r.get("archived", "")) != "", "save after corruption commits + archives: " + str(r))
-	_check(_read(dir.path_join(str(r.get("archived", "")))) == "{corrupt", "archived corrupt evidence preserved")
-	_check(_sha_of(bak_p) == bak_before, "valid backup untouched while archiving corrupt main")
+	_check(_read(dir.path_join(str(r.get("archived", "")))) == "{corrupt" and _sha_of(dir.path_join(str(r.get("archived", "")))) == _sha_text("{corrupt"), "archived corrupt evidence preserved (full SHA)")
+	_check(_sha_of(bak_p) == bak_before and _is_hex64(str(r.get("backup_sha256", ""))) and str(r.get("backup_sha256", "")) == bak_before, "valid backup untouched while archiving corrupt main, reported backup SHA matches disk")
 	_check(_json(_read(main_p)).get("entries", {}).get("v", "") == "2", "new main written")
 	# Empty main with valid backup: recovered with 空文件 notice; save archives empty evidence.
 	bridge.store_close()
 	_write(main_p, "")
 	var o2 := _json(str(bridge.store_open(dir)))
 	_check(o2.get("recovered", false) and str(o2.get("notice", "")).contains("备份"), "empty main recovered from backup")
+	var empty_state := _file_state(main_p)
+	_check(bool(empty_state.get("exists", false)) and bool(empty_state.get("regular", false)) and bool(empty_state.get("open_ok", false)) and int(empty_state.get("size", -1)) == 0 and bool(empty_state.get("empty", false)), "empty main state distinguished (exists/open/zero-length): " + str(empty_state))
+	_check(_sha_of(main_p) == EMPTY_SHA, "empty main full SHA equals SHA-256 of zero bytes")
+	var r_empty := _json(str(bridge.store_save('{"v":"3"}')))
+	var arch_empty := dir.path_join(str(r_empty.get("archived", "")))
+	var arch_state := _file_state(arch_empty)
+	_check(r_empty.get("ok", false) and str(r_empty.get("archived", "")) != "", "save after empty main archives evidence")
+	_check(bool(arch_state.get("regular", false)) and bool(arch_state.get("open_ok", false)) and int(arch_state.get("size", -1)) == 0 and _sha_of(arch_empty) == EMPTY_SHA, "archived empty evidence exists size=0 and SHA equals empty bytes")
+	_check(_sha_of(bak_p) == bak_before, "empty-main recovery save kept valid backup untouched")
+	_check(_json(_read(main_p)).get("entries", {}).get("v", "") == "3" and _sha_of(main_p) == str(r_empty.get("main_sha256", "")), "new main written after empty evidence archive with matching SHA")
 	bridge.store_close()
 	# Empty main without backup: explicit not-ok + warning, raw preserved; next save archives it.
 	var d2 := dir.path_join("nobak")
@@ -265,18 +394,39 @@ func _test_store_fault_and_corruption(dir: String) -> void:
 	_write(d2.path_join(SAVE_NAME), "")
 	var o3 := _json(str(bridge.store_open(d2)))
 	_check(o3.get("ok", true) == false and o3.get("corrupt_main", false) and str(o3.get("notice", "")).contains("空文件") and o3.get("notice_tone", "") == "warn", "empty main without backup reported: " + str(o3))
-	_check(_read(d2.path_join(SAVE_NAME)) == "", "empty main preserved on load")
+	var e2_state := _file_state(d2.path_join(SAVE_NAME))
+	_check(bool(e2_state.get("regular", false)) and bool(e2_state.get("open_ok", false)) and int(e2_state.get("size", -1)) == 0 and bool(e2_state.get("empty", false)) and _sha_of(d2.path_join(SAVE_NAME)) == EMPTY_SHA, "empty main without backup preserved as truly zero-length regular file: " + str(e2_state))
 	var r3 := _json(str(bridge.store_save('{"v":"9"}')))
-	_check(r3.get("ok", false) and r3.get("archived", "") != "", "save after empty-main archives evidence")
+	var arch3 := d2.path_join(str(r3.get("archived", "")))
+	var a3_state := _file_state(arch3)
+	_check(r3.get("ok", false) and str(r3.get("archived", "")) != "" and bool(a3_state.get("regular", false)) and bool(a3_state.get("open_ok", false)) and int(a3_state.get("size", -1)) == 0 and _sha_of(arch3) == EMPTY_SHA, "save after empty-main archives zero-length evidence")
+	_check(_is_hex64(str(r3.get("main_sha256", ""))) and _sha_of(d2.path_join(SAVE_NAME)) == str(r3.get("main_sha256", "")), "empty-main save reported main sha matches disk")
 	bridge.store_close()
 	# Duplicate keys / wrong entry types are rejected by strict save parsing (quarantine as corrupt).
-	for bad in ['{"schema":1,"entries":{"a":"1","a":"2"}}', '{"schema":1,"entries":{"a":1}}', '{"schema":2,"entries":{}}', '{"schema":1,"entries":{}} trailing']:
+	for bad in ['{"schema":1,"entries":{"a":"1","a":"2"}}', '{"schema":1,"entries":{"a":1}}', '{"schema":1,"entries":{}} trailing']:
 		var d := dir.path_join("bad-" + str(_checks))
 		DirAccess.make_dir_recursive_absolute(d)
 		_write(d.path_join(SAVE_NAME), bad)
+		var bad_sha := _sha_text(bad)
 		var ob := _json(str(bridge.store_open(d)))
 		_check(ob.get("ok", true) == false and ob.get("corrupt_main", false), "corrupt schema/duplicate rejected: " + bad.substr(0, 32))
+		_check(_sha_of(d.path_join(SAVE_NAME)) == bad_sha and not FileAccess.file_exists(d.path_join(BACKUP_NAME)), "corrupt load preserved bytes and created no backup")
 		bridge.store_close()
+	# v0.7.3 M10.4: a newer-schema save is valid future data, not corruption. It
+	# must open read-only with an explicit downgrade notice and refuse writes
+	# without archiving or rewriting the original bytes.
+	var df := dir.path_join("future-schema")
+	DirAccess.make_dir_recursive_absolute(df)
+	var future_text := '{"schema":2,"entries":{}}'
+	_write(df.path_join(SAVE_NAME), future_text)
+	var future_sha := _sha_text(future_text)
+	var of := _json(str(bridge.store_open(df)))
+	_check(of.get("ok", false) == false and of.get("read_only", false) == true and int(of.get("future_schema", 0)) == 2, "future schema opens read-only and reports future_schema: " + str(of))
+	_check(str(of.get("notice", "")).contains("schema 2") and str(of.get("notice", "")).contains("只读") and str(of.get("notice", "")).contains("降级") and str(of.get("notice_tone", "")) == "warn", "future schema notice explains downgrade protection: " + str(of.get("notice", "")))
+	var wf := _json(str(bridge.store_save('{"v":"future"}')))
+	_check(wf.get("ok", true) == false and str(wf.get("status", "")) == "read_only" and str(wf.get("error", "")).contains("阻止降级写回"), "future schema write refused with downgrade error: " + str(wf))
+	_check(_sha_of(df.path_join(SAVE_NAME)) == future_sha and not FileAccess.file_exists(df.path_join(BACKUP_NAME)) and not FileAccess.file_exists(df.path_join("foldfly_save.pending.json")), "future schema original bytes preserved, no backup/marker created")
+	bridge.store_close()
 	# Permission denied on real filesystem: save fails truthfully, main untouched.
 	var d4 := dir.path_join("perm")
 	DirAccess.make_dir_recursive_absolute(d4)
@@ -301,16 +451,18 @@ func _test_store_symlink_and_legacy(dir: String) -> void:
 	DirAccess.make_dir_recursive_absolute(d1)
 	var target := dir.path_join("flock-target")
 	_write(target, "keep")
+	var lock_target_sha := _sha_of(target)
 	OS.execute("/bin/ln", ["-s", target, d1.path_join(LOCK_NAME)], [], true)
 	var o := _json(str(bridge.store_open(d1)))
 	_check(o.get("locked", true) == false and o.get("read_only", false) == true and str(o.get("lock_error", "")) != "", "symlink lock refused read-only: " + str(o))
-	_check(_read(target) == "keep" and _is_link(d1.path_join(LOCK_NAME)), "symlink lock target and link preserved")
+	_check(_read(target) == "keep" and _sha_of(target) == lock_target_sha and _is_hex64(lock_target_sha) and _is_link(d1.path_join(LOCK_NAME)), "symlink lock target full SHA and link preserved")
 	bridge.store_close()
 	# 2) Legacy directory lock (even with dead pid) refused conservatively, never removed; entries still viewable.
 	for spec in [["legacy_dir", "dir_dead"], ["legacy_dir_unknown", "dir_unknown"], ["legacy_file", "file"]]:
 		var ld := dir.path_join(str(spec[1]))
 		DirAccess.make_dir_recursive_absolute(ld)
 		_write(ld.path_join(SAVE_NAME), '{"schema":1,"savedAt":"t","entries":{"k":"v"}}')
+		var ld_sha := _sha_of(ld.path_join(SAVE_NAME))
 		var lp := ld.path_join(LEGACY_LOCK)
 		if str(spec[0]) == "legacy_dir":
 			DirAccess.make_dir_recursive_absolute(lp)
@@ -326,7 +478,7 @@ func _test_store_symlink_and_legacy(dir: String) -> void:
 		_check(ol.get("entries", {}).get("k", "") == "v", "legacy-locked entries still viewable read-only")
 		var sr := _json(str(bridge.store_save('{"k":"changed"}')))
 		_check(sr.get("ok", true) == false and sr.get("published", true) == false, "legacy-locked save refused")
-		_check(_json(_read(ld.path_join(SAVE_NAME))).get("entries", {}).get("k", "") == "v", "legacy-locked main unchanged")
+		_check(_json(_read(ld.path_join(SAVE_NAME))).get("entries", {}).get("k", "") == "v" and _sha_of(ld.path_join(SAVE_NAME)) == ld_sha and _is_hex64(ld_sha), "legacy-locked main unchanged (full SHA)")
 		_check(FileAccess.file_exists(lp) or DirAccess.dir_exists_absolute(lp), "legacy lock path not removed")
 		if str(spec[0]) == "legacy_dir_unknown":
 			_check(_read(lp.path_join("note.txt")) == "do-not-touch", "unknown legacy lock contents untouched")
@@ -337,12 +489,14 @@ func _test_store_symlink_and_legacy(dir: String) -> void:
 	DirAccess.make_dir_recursive_absolute(d3)
 	var mtarget := dir.path_join("secret.json")
 	_write(mtarget, '{"schema":1,"savedAt":"t","entries":{"k":"secret"}}')
+	var mt_sha := _sha_of(mtarget)
+	var mt_text := _read(mtarget)
 	OS.execute("/bin/ln", ["-s", mtarget, d3.path_join(SAVE_NAME)], [], true)
 	var om := _json(str(bridge.store_open(d3)))
 	_check(om.get("ok", true) == false and om.get("unsafe_path", false) == true, "symlink main reported unsafe: " + str(om))
 	var sm := _json(str(bridge.store_save('{"k":"new"}')))
 	_check(sm.get("ok", true) == false and str(sm.get("error", "")).contains("符号链接"), "save over symlink main refused")
-	_check(_read(mtarget).contains("secret") and _is_link(d3.path_join(SAVE_NAME)), "symlink main target/link intact")
+	_check(_is_hex64(mt_sha) and _sha_of(mtarget) == mt_sha and _read(mtarget) == mt_text and _is_link(d3.path_join(SAVE_NAME)), "symlink main target full SHA + content and link intact")
 	bridge.store_close()
 
 func _test_real_process_locks(dir: String) -> void:
@@ -367,13 +521,13 @@ func _test_real_process_locks(dir: String) -> void:
 	var ready_ok := _poll_file(ready, 8000)
 	_check(ready_ok, "holder process ready")
 	if not ready_ok:
-		OS.kill(pid)
+		_check(OS.kill(pid) == OK, "granted kill of spawned holder after timeout returned OK")
 		return
 	var ready_info := _json(_read(ready))
 	var holder_pid := int(ready_info.get("pid", -1))
 	_check(holder_pid == pid, "holder pid matches spawned process: spawned=%d ready=%d" % [pid, holder_pid])
 	if holder_pid != pid:
-		OS.kill(pid)
+		_check(OS.kill(pid) == OK, "granted kill of spawned holder on pid mismatch returned OK")
 		return
 	_check(ready_info.get("locked", false) == true and ready_info.get("backend", "") == "flock", "holder acquired OS lock: " + str(ready_info))
 	var lock_path := sdir.path_join(LOCK_NAME)
@@ -388,8 +542,19 @@ func _test_real_process_locks(dir: String) -> void:
 	_check(refused.get("ok", true) == false and refused.get("published", true) == false, "read-only process save refused")
 	_check(_json(_read(sdir.path_join(SAVE_NAME))).get("entries", {}).get("seed", "") == "1", "holder main not modified by contender")
 	_check(FileAccess.file_exists(lock_path), "active lock file not unlinked by contender")
+	# Read-only session while another process holds the OS lock: dirty action
+	# must be refused and rolled back with zero disk/marker changes.
+	var ro_sess := _json(str(bridge.session_new(JSON.stringify(opened.get("entries", {})))))
+	_check(ro_sess.get("ok", false) and bool(ro_sess.get("readOnly", false)), "contending process session is explicitly read-only")
+	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "read-only session navigation allowed")
+	var ro_main_sha := _sha_of(sdir.path_join(SAVE_NAME))
+	var ro_bak_sha := _sha_of(sdir.path_join(BACKUP_NAME))
+	var ro_dirty := _sact({"type": "begin_fold"})
+	_check(ro_dirty.get("ok", true) == false and bool(ro_dirty.get("invalidated", false)) and str(ro_dirty.get("error", "")).contains("只读"), "read-only session dirty action refused with rollback: " + str(ro_dirty.get("error", "")))
+	_check(_sha_of(sdir.path_join(SAVE_NAME)) == ro_main_sha and _sha_of(sdir.path_join(BACKUP_NAME)) == ro_bak_sha and not FileAccess.file_exists(sdir.path_join("foldfly_save.pending.json")), "read-only dirty action rolled back with no disk/marker change")
 	# Kill ONLY our verified spawned child PID (simulated crash): OS releases flock.
-	OS.kill(pid)
+	var kill_rc := OS.kill(pid)
+	_check(kill_rc == OK, "OS.kill(verified spawned holder pid) returned OK: " + str(kill_rc))
 	var waited := 0
 	while waited < 5000 and _pid_alive(pid):
 		OS.delay_msec(20)
@@ -455,7 +620,8 @@ func _test_session_transaction(dir: String) -> void:
 	_check(FileAccess.file_exists(dir.path_join(SAVE_NAME)), "save file created by transaction")
 	var disk_before := _sha_of(dir.path_join(SAVE_NAME))
 	var state_before := JSON.stringify(last.get("state", {}))
-	var rev_before := str(last.get("samplesRevision", ""))
+	var entries_before := JSON.stringify(_json(str(bridge.session_storage())).get("entries", {}))
+	_check(_is_hex64(disk_before) and entries_before != "{}" and state_before.contains("\"step\":1"), "txn baseline snapshot captured")
 	# Real disk failure: make the directory read-only, then try a dirty action.
 	_check(_set_mode(dir, "500"), "txn chmod 500 succeeded")
 	var fail := _json(str(bridge.session_action('{"type":"fold_next"}')))
@@ -465,9 +631,11 @@ func _test_session_transaction(dir: String) -> void:
 	_check(_sha_of(dir.path_join(SAVE_NAME)) == disk_before, "failed transaction left disk unchanged")
 	var cur := _json(str(bridge.session_storage()))
 	_check(cur.get("ok", false) == true, "session still readable after rollback")
+	_check(JSON.stringify(cur.get("entries", {})) == entries_before, "failed transaction rolled back full session storage snapshot")
 	# State restored: next successful action starts from the same step 1 state.
 	var retry := _json(str(bridge.session_action('{"type":"fold_next"}')))
-	_check(retry.get("ok", false) and int(retry.get("state", {}).get("step", -1)) == 2, "retry after rollback applies from restored state (step 2)")
+	var sb := _json(state_before)
+	_check(retry.get("ok", false) and int(retry.get("state", {}).get("step", -1)) == int(sb.get("step", -1)) + 1 and str(retry.get("state", {}).get("planeId", "")) == str(sb.get("planeId", "")) and str(retry.get("state", {}).get("screen", "")) == str(sb.get("screen", "")), "retry after rollback applies from restored pre-failure state (step %d -> %d)" % [int(sb.get("step", -1)), int(retry.get("state", {}).get("step", -1))])
 	_check(bool(retry.get("saved", false)) and _sha_of(dir.path_join(SAVE_NAME)) != disk_before, "retry persisted once")
 	var disk2 := _sha_of(dir.path_join(SAVE_NAME))
 	var completed := false
@@ -486,10 +654,11 @@ func _test_session_transaction(dir: String) -> void:
 	_check(_json(str(bridge.session_action(throw_req))).get("ok", false), "set_throw")
 	var thr := _json(str(bridge.session_action('{"type":"throw"}')))
 	_check(thr.get("ok", false) and str(thr.get("samplesRevision", "")) != "", "throw active with samples revision")
-	var stale_rev := str(thr.get("samplesRevision", ""))
+	var rev_before := str(thr.get("samplesRevision", ""))
+	_check(rev_before != "", "throw revision captured")
 	var settle := _json(str(bridge.session_action('{"type":"settle"}')))
 	_check(settle.get("ok", false) and bool(settle.get("saved", false)) and int(settle.get("state", {}).get("history", []).size()) == 1, "settle saved history in same transaction")
-	_check(settle.get("samplesRevision", "") == stale_rev, "settle keeps same flight token for replay")
+	_check(rev_before != "" and settle.get("samplesRevision", "") == rev_before, "settle keeps same flight token for replay")
 	_check(_sha_of(dir.path_join(SAVE_NAME)) != disk2, "settle persisted new history")
 	# Unrelated read-only action failure must not modify disk.
 	var sha_after_bad_action := _sha_of(dir.path_join(SAVE_NAME))
@@ -542,10 +711,14 @@ func _test_session_invalid_inputs() -> void:
 	var big := _json(str(bridge.session_action(big_act)))
 	_check(big.get("ok", true) == false and big.get("invalidated", false) == true and str(big.get("error", "")).contains("过大"), "oversized action rejected+invalidated")
 	_check(bridge.mesh_vertices(mtok2).size() == 0 and _json(str(bridge.mesh_meta())).get("ok", true) == false, "oversized action invalidated cached mesh")
-	# Alias case fields rejected on session actions.
-	for raw in ['{"type":"open_plane","PlaneID":"dart"}', '{"type":"set_throw","Angle":20}', '{"type":"set_throw","trim":{"DihedralLeft":5}}']:
-		var r := _json(str(bridge.session_action(raw)))
-		_check(r.get("ok", true) == false, "session action rejects alias/unknown field: " + raw)
+	# Alias case fields rejected IN A VALID SESSION CONTEXT with the specific
+	# offending field named in the error (not a missing-session/no-context error).
+	for spec in [['{"type":"open_plane","PlaneID":"dart"}', "PlaneID"], ['{"type":"set_throw","Angle":20}', "Angle"], ['{"type":"set_throw","trim":{"DihedralLeft":5}}', "DihedralLeft"]]:
+		var vs := _json(str(bridge.session_new("{}")))
+		_check(vs.get("ok", false) and vs.get("state", {}).get("screen", "") == "home", "fresh valid session context for alias rejection")
+		var r := _json(str(bridge.session_action(str(spec[0]))))
+		var err_text := str(r.get("error", ""))
+		_check(r.get("ok", true) == false and bool(r.get("invalidated", false)) and err_text.contains("JSON 无效") and err_text.contains(str(spec[1])), "session action rejects alias field naming specific field (" + str(spec[1]) + "): " + err_text)
 	# Valid request still works fully after all rejections.
 	var good := _json(str(bridge.session_action('{"type":"open_plane","planeId":"dart"}')))
 	_check(good.get("ok", false) and good.get("state", {}).get("screen", "") == "paper", "valid action works after invalid inputs")
@@ -581,6 +754,9 @@ func _test_session_flight_error_recovery(dir: String) -> void:
 	_check(old_rev != "" and old_count == 76, "active flight before error")
 	var fm := _json(str(bridge.flight_mesh(old_rev)))
 	_check(fm.get("ok", false) and int(fm.get("vertices", 0)) == 58, "flight_mesh for active flight")
+	var orig_bytes: PackedByteArray = bridge.samples_chunk(0, old_count, old_rev)
+	var orig_mesh: Array = _mesh_buffers(str(fm.get("token", "")))
+	_check(orig_bytes.size() == old_count * 14 * 8 and orig_mesh.size() == 4 and (orig_mesh[0] as PackedByteArray).size() == 58 * 24 and (orig_mesh[1] as PackedByteArray).size() == 58 * 24 and (orig_mesh[2] as PackedByteArray).size() > 0 and (orig_mesh[3] as PackedByteArray).size() > 0, "captured full original samples + flight mesh buffers")
 	var bad := _json(str(bridge.session_action('{"type":"set_throw","angle":999}')))
 	_check(bad.get("ok", true) == false and bad.get("invalidated", false) == true, "action error during flight invalidates")
 	_check(bridge.samples_chunk(0, 1, old_rev).size() == 0 and _json(str(bridge.samples_meta())).get("ok", true) == false, "old sample token dead after failed action")
@@ -592,10 +768,12 @@ func _test_session_flight_error_recovery(dir: String) -> void:
 	_check(new_rev != "" and new_rev != old_rev and int(replay.get("sampleCount", 0)) == old_count, "replay_last re-emitted samples with fresh token: " + new_rev)
 	var bytes: PackedByteArray = bridge.samples_chunk(0, old_count, new_rev)
 	_check(bytes.size() == old_count * 14 * 8, "re-emitted samples byte length")
+	_check(bytes == orig_bytes, "replay_last re-emits byte-identical full sample buffer")
 	var rows: PackedFloat64Array = bytes.to_float64_array()
 	_check(rows.size() >= 14 and rows[0] == 0.0 and rows[2] == 1.5, "re-emitted sample row 0 real launch")
 	var fm2 := _json(str(bridge.flight_mesh(new_rev)))
 	_check(fm2.get("ok", false) and int(fm2.get("vertices", 0)) == 58 and bridge.mesh_vertices(str(fm2.get("token", ""))).size() == 58 * 24, "flight_mesh rebuilds exact mesh for re-emitted token")
+	_check(_mesh_buffers(str(fm2.get("token", ""))) == orig_mesh, "flight_mesh rebuilds byte-identical vertices/normals/indices/faceIDs")
 	# Settle after recovery records exactly one history row.
 	var settle := _json(str(bridge.session_action('{"type":"settle"}')))
 	_check(settle.get("ok", false) and int(settle.get("state", {}).get("history", []).size()) == 1, "settle after error recovery records once")
@@ -660,6 +838,11 @@ func _test_persistence_truth_and_recovery(dir: String) -> void:
 	_check(_json(str(bridge.session_action('{"type":"set_throw","angle":20,"speed":15}'))).get("ok", false), "p4 set_throw")
 	var thr := _json(str(bridge.session_action('{"type":"throw"}')))
 	_check(thr.get("ok", false) and str(thr.get("samplesRevision", "")) != "", "p4 throw active")
+	var thr_rev := str(thr.get("samplesRevision", ""))
+	var thr_bytes: PackedByteArray = bridge.samples_chunk(0, 76, thr_rev)
+	var orig_fm := _json(str(bridge.flight_mesh(thr_rev)))
+	var thr_mesh: Array = _mesh_buffers(str(orig_fm.get("token", "")))
+	_check(orig_fm.get("ok", false) and thr_bytes.size() == 76 * 14 * 8 and thr_mesh.size() == 4 and (thr_mesh[0] as PackedByteArray).size() == 58 * 24, "p4 throw captured full samples + flight mesh buffers")
 	var pre_settle_sha := _sha_of(main_path)
 	_check(FileAccess.file_exists(bak_path), "p4 backup exists before settle")
 
@@ -668,6 +851,7 @@ func _test_persistence_truth_and_recovery(dir: String) -> void:
 	var settle := _json(str(bridge.session_action('{"type":"settle"}')))
 	var p: Dictionary = settle.get("persistence", {})
 	var digest := str(p.get("entries_digest", ""))
+	_check(_is_hex64(digest), "unconfirmed entries_digest is non-empty 64-hex: " + digest)
 	_check(settle.get("ok", false) and str(settle.get("error", "")) == "", "unconfirmed settle is not reported as rollback error")
 	_check(str(settle.get("state", {}).get("screen", "")) == "result" and int(settle.get("state", {}).get("history", []).size()) == 1, "unconfirmed settle adopted result+history")
 	_check(settle.get("saved", true) == false and bool(settle.get("persistFrozen", false)) and bool(settle.get("needsRecovery", false)), "unconfirmed settle marks saved=false, frozen, needsRecovery")
@@ -675,6 +859,7 @@ func _test_persistence_truth_and_recovery(dir: String) -> void:
 	_check(str(p.get("error", "")).contains("回读") and str(settle.get("saveWarning", "")).contains("回读"), "unconfirmed error truthful about read-back")
 	var main_sha := _sha_of(main_path)
 	var bak_sha := _sha_of(bak_path)
+	_check(_is_hex64(main_sha) and _is_hex64(bak_sha) and _is_hex64(str(p.get("main_sha256", ""))) and _is_hex64(str(p.get("backup_sha256", ""))), "unconfirmed file hashes are 64-hex")
 	_check(main_sha == str(p.get("main_sha256", "")) and bak_sha == str(p.get("backup_sha256", "")), "unconfirmed result hashes match real disk")
 	_check(bak_sha == pre_settle_sha, "backup rotated to previous valid generation (pre-settle main)")
 	var disk_doc := _json(_read(main_path))
@@ -682,30 +867,42 @@ func _test_persistence_truth_and_recovery(dir: String) -> void:
 	_check(_history_records(disk_entries).size() == 1, "real disk main holds the published history record")
 	_check(_history_records(_json(str(bridge.session_storage())).get("entries", {})).size() == 1, "in-memory session storage holds the same single record")
 	_check(_json(str(bridge.store_set_fault(""))).get("ok", false), "p4 clear fault hook")
+	var storage_before_freeze := JSON.stringify(_json(str(bridge.session_storage())).get("entries", {}))
 
 	# 3) Second write attempts are refused while frozen; no auto-retry.
 	var direct := _json(str(bridge.store_save('{"x":"1"}')))
 	_check(direct.get("status", "") == "frozen" and direct.get("frozen", false) and direct.get("needs_recovery", false) and not direct.get("ok", true) and not direct.get("published", true), "direct store_save frozen refusal: " + str(direct))
-	_check(str(direct.get("entries_digest", "")) == digest, "frozen direct refusal carries expected digest")
+	_check(str(direct.get("entries_digest", "")) == digest and _is_hex64(str(direct.get("entries_digest", ""))), "frozen direct refusal carries expected digest")
 	_check(_sha_of(main_path) == main_sha and _sha_of(bak_path) == bak_sha, "frozen direct refusal left main+backup bytes unchanged")
 	# Duplicate settle via replay_last: same flight token re-emitted, no new record, no save.
 	var replay1 := _json(str(bridge.session_action('{"type":"replay_last"}')))
 	_check(replay1.get("ok", false) and str(replay1.get("samplesRevision", "")) != "" and int(replay1.get("sampleCount", 0)) > 0, "replay_last while frozen re-emits authoritative samples")
+	var replay1_rev := str(replay1.get("samplesRevision", ""))
+	_check(bridge.samples_chunk(0, 76, replay1_rev) == thr_bytes, "replay while frozen re-emits byte-identical full sample buffer")
+	var replay1_fm := _json(str(bridge.flight_mesh(replay1_rev)))
+	_check(replay1_fm.get("ok", false) and _mesh_buffers(str(replay1_fm.get("token", ""))) == thr_mesh, "replay while frozen re-builds byte-identical flight mesh buffers")
 	_check(bool(replay1.get("persistFrozen", false)) and (replay1.get("persistence", {}) as Dictionary).get("status", "") == "unconfirmed", "replay while frozen keeps structured frozen state")
 	var settle_dup := _json(str(bridge.session_action('{"type":"settle"}')))
 	_check(settle_dup.get("ok", false) and settle_dup.get("saved", true) == false and int(settle_dup.get("state", {}).get("history", []).size()) == 1, "duplicate settle adds no record and does not save")
 	_check(_sha_of(main_path) == main_sha and _sha_of(bak_path) == bak_sha, "duplicate settle left disk unchanged")
+	_check(JSON.stringify(_json(str(bridge.session_storage())).get("entries", {})) == storage_before_freeze, "duplicate settle kept full session storage snapshot identical")
 	# A new flight while frozen: throw is non-dirty and allowed; settle is dirty → rejected and rolled back.
 	var pa := _json(str(bridge.session_action('{"type":"play_again"}')))
 	_check(pa.get("ok", false) and bool(pa.get("persistFrozen", false)) and (pa.get("persistence", {}) as Dictionary).get("status", "") == "unconfirmed", "play_again while frozen stays frozen")
 	var thr2 := _json(str(bridge.session_action('{"type":"throw"}')))
 	_check(thr2.get("ok", false) and str(thr2.get("state", {}).get("screen", "")) == "flight", "second throw while frozen active (non-dirty)")
+	var thr2_rev := str(thr2.get("samplesRevision", ""))
+	var thr2_bytes: PackedByteArray = bridge.samples_chunk(0, 76, thr2_rev)
+	var thr2_fm := _json(str(bridge.flight_mesh(thr2_rev)))
+	var thr2_mesh: Array = _mesh_buffers(str(thr2_fm.get("token", "")))
+	_check(thr2_bytes.size() == 76 * 14 * 8 and thr2_mesh.size() == 4 and (thr2_mesh[0] as PackedByteArray).size() == 58 * 24, "second throw captured full samples + flight mesh buffers")
 	var frozen := _json(str(bridge.session_action('{"type":"settle"}')))
 	var fp: Dictionary = frozen.get("persistence", {})
 	_check(frozen.get("ok", true) == false and frozen.get("invalidated", false) and str(frozen.get("error", "")).contains("冻结") and str(frozen.get("error", "")).contains("回滚"), "dirty settle while frozen rejected+rollback: " + str(frozen))
 	_check(bool(frozen.get("persistFrozen", false)) and bool(frozen.get("needsRecovery", false)) and fp.get("status", "") == "frozen" and fp.get("frozen", false) and fp.get("needs_recovery", false), "frozen error carries structured persistence: " + str(fp))
 	_check(_sha_of(main_path) == main_sha and _sha_of(bak_path) == bak_sha, "frozen settle left main+backup untouched")
 	_check(_history_records(_json(str(bridge.session_storage())).get("entries", {})).size() == 1, "frozen settle rolled back in-memory storage to 1 record")
+	_check(JSON.stringify(_json(str(bridge.session_storage())).get("entries", {})) == storage_before_freeze, "frozen settle rolled back full session storage snapshot")
 
 	# 4) Reload mismatch: tampered but valid main keeps the freeze and preserves evidence.
 	var orig_bytes := FileAccess.get_file_as_bytes(main_path)
@@ -733,12 +930,18 @@ func _test_persistence_truth_and_recovery(dir: String) -> void:
 	# 5) After recovery: replay the second flight, settle it → confirmed save (history 2), backup rotates.
 	var replay2 := _json(str(bridge.session_action('{"type":"replay_last"}')))
 	_check(replay2.get("ok", false) and str(replay2.get("samplesRevision", "")) != "" and int(replay2.get("sampleCount", 0)) > 0, "replay after recovery re-emits real samples")
+	var replay2_rev := str(replay2.get("samplesRevision", ""))
+	_check(bridge.samples_chunk(0, 76, replay2_rev) == thr2_bytes, "replay after recovery re-emits byte-identical full sample buffer")
+	var replay2_fm := _json(str(bridge.flight_mesh(replay2_rev)))
+	_check(replay2_fm.get("ok", false) and _mesh_buffers(str(replay2_fm.get("token", ""))) == thr2_mesh, "replay after recovery rebuilds byte-identical flight mesh buffers")
 	var settle2 := _json(str(bridge.session_action('{"type":"settle"}')))
 	var sp2: Dictionary = settle2.get("persistence", {})
 	_check(settle2.get("ok", false) and bool(settle2.get("saved", false)) and int(settle2.get("state", {}).get("history", []).size()) == 2, "post-recovery settle saved with 2 records")
 	_check(sp2.get("status", "") == "saved" and sp2.get("ok", false) and sp2.get("published", false) and sp2.get("confirmed", false) and not bool(sp2.get("frozen", false)), "post-recovery save structured saved+confirmed: " + str(sp2))
 	var main2_sha := _sha_of(main_path)
+	_check(_is_hex64(str(sp2.get("entries_digest", ""))) and str(sp2.get("main_sha256", "")) == main2_sha and str(sp2.get("backup_sha256", "")) == main_sha and _is_hex64(main2_sha), "post-recovery save digest+hashes match disk")
 	_check(main2_sha != main_sha and _sha_of(bak_path) == main_sha, "post-recovery save rotated unconfirmed main into backup")
+	var storage_after_rec := JSON.stringify(_json(str(bridge.session_storage())).get("entries", {}))
 	var disk2: Dictionary = _json(_read(main_path)).get("entries", {})
 	var recs2 := _history_records(disk2)
 	_check(recs2.size() == 2 and str(recs2[0].get("id", "")) != str(recs2[1].get("id", "")), "disk main has 2 unique record ids")
@@ -746,10 +949,12 @@ func _test_persistence_truth_and_recovery(dir: String) -> void:
 	_check(_json(str(bridge.session_action('{"type":"replay_last"}'))).get("ok", false), "replay settled flight again")
 	var settle_dup2 := _json(str(bridge.session_action('{"type":"settle"}')))
 	_check(settle_dup2.get("ok", false) and settle_dup2.get("saved", true) == false and int(settle_dup2.get("state", {}).get("history", []).size()) == 2, "duplicate settle after recovery no record/no save")
-	_check(_sha_of(main_path) == main2_sha, "duplicate settle after recovery left disk unchanged")
+	_check(_sha_of(main_path) == main2_sha and _sha_of(bak_path) == main_sha, "duplicate settle after recovery left main+backup unchanged")
+	_check(JSON.stringify(_json(str(bridge.session_storage())).get("entries", {})) == storage_after_rec, "duplicate settle after recovery kept full session storage snapshot identical")
 
 	# 6) Restart consistency: fresh store + session see exactly the 2 persisted records.
 	bridge.store_close()
+	_check(_sha_of(main_path) == main2_sha and _sha_of(bak_path) == main_sha, "restart disk main+backup full SHA match last confirmed writes")
 	var o2 := _json(str(bridge.store_open(dir)))
 	var entries2: Dictionary = o2.get("entries", {})
 	var recs_restart := _history_records(entries2)
@@ -867,8 +1072,12 @@ func _test_daily_challenge_bridge(dir: String) -> void:
 	var sha_after_better := _sha_of(main_path)
 	var rp := _sact({"type": "replay_last"})
 	_check(rp.get("ok", false) and str(rp.get("samplesRevision", "")) != "", "replay last daily flight re-emits samples")
+	var bak_after_better := _sha_of(bak_path_for(main_path))
+	_check(_is_hex64(sha_after_better) and _is_hex64(bak_after_better), "daily better-save disk hashes are 64-hex")
+	var snap_after_better := JSON.stringify(_json(str(bridge.session_storage())).get("entries", {}))
 	var rdu := _sact({"type": "settle"})
 	_check(rdu.get("ok", false) and rdu.get("saved", true) == false and int(rdu.get("state", {}).get("history", []).size()) == 3 and _sha_of(main_path) == sha_after_better, "duplicate daily settle writes nothing")
+	_check(_sha_of(bak_path_for(main_path)) == bak_after_better and JSON.stringify(_json(str(bridge.session_storage())).get("entries", {})) == snap_after_better, "duplicate daily settle left backup SHA + full snapshot unchanged")
 	# --- Event 2: accuracy (lower is better), 2026-12-25. ---
 	_check(_daily_set_clock("2026-12-25T10:00:00Z").get("ok", false), "daily clock set 2026-12-25")
 	var od2 := _sact({"type": "open_daily"})
@@ -899,18 +1108,27 @@ func _test_daily_challenge_bridge(dir: String) -> void:
 	_check(_sact({"type": "set_throw", "angle": 20.0, "speed": 15.0}).get("ok", false), "duration throw params")
 	_check(_sact({"type": "throw"}).get("ok", false), "duration throw active")
 	var disk_before_fail := _sha_of(main_path)
+	var bak_before_fail := _sha_of(bak_path_for(main_path))
+	var entries_before_fail := JSON.stringify(_json(str(bridge.session_storage())).get("entries", {}))
+	_check(_is_hex64(disk_before_fail) and _is_hex64(bak_before_fail), "daily pre-failure main+backup hashes are 64-hex")
 	_check(_set_mode(dir, "500"), "daily chmod 500 succeeded")
 	var settle_fail := _sact({"type": "settle"})
 	_check(_set_mode(dir, "700"), "daily chmod 700 restored")
 	_check(settle_fail.get("ok", true) == false and settle_fail.get("invalidated", false) and str(settle_fail.get("error", "")).contains("回滚") and str(settle_fail.get("persistence", {}).get("status", "")) == "failed", "daily settle disk failure rolled back with structured failed persistence")
-	_check(_sha_of(main_path) == disk_before_fail, "failed daily settle left disk unchanged")
+	_check(_sha_of(main_path) == disk_before_fail and _sha_of(bak_path_for(main_path)) == bak_before_fail, "failed daily settle left main+backup unchanged (full SHA)")
 	var snap_fail: Dictionary = _json(str(bridge.session_storage())).get("entries", {})
 	_check(int(_history_records(snap_fail).size()) == 6 and str(snap_fail.get("foldfly-daily-best-2026-12-24", "")) == "2.0000", "failed daily settle rolled back PB + history atomically (old PB intact)")
+	_check(JSON.stringify(snap_fail) == entries_before_fail, "failed daily settle rolled back full session storage snapshot")
 	var retry := _json(str(bridge.session_action('{"type":"settle"}')))
 	var retry_res: Dictionary = retry.get("state", {}).get("dailyRun", {}).get("result", {})
 	_check(retry.get("ok", false) and bool(retry.get("saved", false)) and bool(retry_res.get("newBest", false)) and str(retry_res.get("scoreDisplay", "")) == "3.0445 s", "daily settle retry succeeds after disk restored and beats old PB")
 	var entries_after: Dictionary = _json(str(bridge.session_storage())).get("entries", {})
 	_check(_history_records(entries_after).size() == 7 and str(entries_after.get("foldfly-daily-best-2026-12-24", "")) == "3.0445", "retry saved history + PB together")
+	var retryp: Dictionary = retry.get("persistence", {})
+	var retry_main_sha := _sha_of(main_path)
+	var retry_bak_sha := _sha_of(bak_path_for(main_path))
+	_check(_is_hex64(str(retryp.get("entries_digest", ""))) and str(retryp.get("main_sha256", "")) == retry_main_sha and str(retryp.get("backup_sha256", "")) == disk_before_fail and retry_main_sha != disk_before_fail and retry_bak_sha == disk_before_fail, "daily retry persistence digest+main/backup SHA match disk and rotated backup")
+	_check(_json(_read(main_path)).get("entries", {}).get("foldfly-daily-best-2026-12-24", "") == "3.0445" and int(_history_records(_json(_read(main_path)).get("entries", {})).size()) == 7, "daily retry disk main holds PB + 7 history records")
 	# Worse duration flight (2.7551 s) does not beat 3.0445 s; better (3.9326 s) updates PB.
 	_sact({"type": "play_again"})
 	var dw := _daily_throw_settle(20.0, 10.0)
@@ -948,8 +1166,12 @@ func _test_daily_challenge_bridge(dir: String) -> void:
 	_check(str(offer5.get("date", "")) == "2027-01-01" and str(offer5.get("event", "")) == "duration" and not bool(offer5.get("bestPresent", true)) and str(offer5.get("windText", "")) == "无顺逆风 · 左侧风 0.5 m/s", "next-day switch offer: " + str(offer5.get("date", "")) + " " + str(offer5.get("windText", "")))
 	_check(_json(str(bridge.session_storage())).get("entries", {}).get("foldfly-daily-best-2026-12-31", "") != "", "next-day switch kept prior day's PB")
 	# --- Restart: close store, reopen from disk; PB keys + daily history preserved. ---
+	var final_main_sha := _sha_of(main_path)
+	var final_bak_sha := _sha_of(bak_path_for(main_path))
+	_check(_is_hex64(final_main_sha) and _is_hex64(final_bak_sha) and final_main_sha != final_bak_sha, "daily final main+backup disk hashes are distinct 64-hex")
 	bridge.store_close()
 	var o2 := _json(str(bridge.store_open(dir)))
+	_check(_sha_of(main_path) == final_main_sha and _sha_of(bak_path_for(main_path)) == final_bak_sha, "daily reopen left disk main+backup bytes unchanged")
 	var disk_entries: Dictionary = o2.get("entries", {})
 	_check(str(disk_entries.get("foldfly-daily-best-2026-12-26", "")) == "26.4596" and str(disk_entries.get("foldfly-daily-best-2026-12-25", "")) == "1.1624" and str(disk_entries.get("foldfly-daily-best-2026-12-24", "")) == "3.9326" and str(disk_entries.get("foldfly-daily-best-2026-12-31", "")) != "" and str(disk_entries.get("foldfly-daily-best-2026-12-26.corrupt.1", "")) == "bad-record!", "restart disk preserves daily PBs + corrupt archive")
 	var recs_disk := _history_records(disk_entries)
@@ -1111,6 +1333,14 @@ func _test_pending_marker_external_accept_bridge(dir: String) -> void:
 	_check(_sact({"type": "open_plane", "planeId": "dart"}).get("ok", false), "open plane after accept")
 	var after := _sact({"type": "begin_fold"})
 	_check(after.get("ok", false) and bool(after.get("saved", false)) and not bool(after.get("persistFrozen", false)), "save works after accept_store")
+	var after_p: Dictionary = after.get("persistence", {})
+	var after_disk: Dictionary = _json(_read(main_path)).get("entries", {})
+	_check(str(after_disk.get("external", "")) == "payload" and str(after_disk.get("foldfly-workshop-draft-v1", "")) != "", "post-accept save preserved external payload and wrote draft")
+	_check(_is_hex64(str(after_p.get("entries_digest", ""))) and str(after_p.get("main_sha256", "")) == _sha_of(main_path) and str(after_p.get("backup_sha256", "")) == ext_sha and _sha_of(bak_path) == ext_sha, "post-accept save digest+hashes match disk, external main rotated into backup")
+	bridge.store_close()
+	var o3 := _json(str(bridge.store_open(dir)))
+	var e3: Dictionary = o3.get("entries", {})
+	_check(o3.get("ok", false) and not bool(o3.get("frozen", false)) and str(e3.get("external", "")) == "payload" and str(e3.get("foldfly-workshop-draft-v1", "")) != "", "reopen after accept+save preserves external payload and draft")
 	bridge.store_close()
 	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
 
@@ -1134,6 +1364,7 @@ func _test_marker_dir_sync_bridge(dir: String) -> void:
 	_check(not FileAccess.file_exists(marker_path), "markersync setup marker absent")
 	var main_sha := _sha_of(main_path)
 	var bak_sha := _sha_of(bak_path)
+	_check(_is_hex64(main_sha) and _is_hex64(bak_sha) and main_sha != bak_sha, "markersync baseline main+backup are distinct 64-hex SHAs")
 	# 1) marker_dir_sync fails after replace, cleanup succeeds -> plain failure.
 	_check(_json(str(bridge.store_set_fault("marker_dir_sync"))).get("ok", false), "markersync arm dir sync")
 	var fail1 := _sact({"type": "fold_next"})
@@ -1150,16 +1381,17 @@ func _test_marker_dir_sync_bridge(dir: String) -> void:
 	# 2) marker_dir_sync + cleanup dir sync failure -> frozen with marker evidence.
 	var main2_sha := _sha_of(main_path)
 	var bak2_sha := _sha_of(bak_path)
+	_check(_is_hex64(main2_sha) and _is_hex64(bak2_sha), "markersync post-retry main+backup hashes are 64-hex")
 	_check(_json(str(bridge.store_set_fault("marker_dir_sync+marker_clear_dir_sync"))).get("ok", false), "markersync arm combo fault")
 	var fail2 := _sact({"type": "fold_next"})
 	var fp2: Dictionary = fail2.get("persistence", {})
 	_check(fail2.get("ok", true) == false and fail2.get("invalidated", false) and str(fail2.get("error", "")).contains("回滚"), "markersync cleanup sync failure reports rollback error")
 	_check(bool(fail2.get("persistFrozen", false)) and bool(fail2.get("needsRecovery", false)) and fp2.get("status", "") == "frozen" and fp2.get("frozen", false) and fp2.get("needs_recovery", false), "markersync cleanup sync failure freezes session: " + str(fp2))
 	_check(str(fp2.get("error", "")).contains("标记证据"), "markersync freeze error explains evidence retention")
-	_check(FileAccess.file_exists(marker_path), "markersync cleanup sync failure leaves marker on disk")
+	_check(FileAccess.file_exists(marker_path) and bool(_file_state(marker_path).get("regular", false)) and _is_hex64(_sha_of(marker_path)), "markersync cleanup sync failure leaves readable marker file on disk (full SHA)")
 	_check(_sha_of(main_path) == main2_sha and _sha_of(bak_path) == bak2_sha, "markersync cleanup sync failure left main+backup unchanged")
 	var frozen_digest := str(fp2.get("entries_digest", ""))
-	_check(frozen_digest != "", "markersync frozen result carries pending digest")
+	_check(_is_hex64(frozen_digest), "markersync frozen result carries 64-hex pending digest")
 	_check(_json(str(bridge.store_set_fault(""))).get("ok", false), "markersync clear combo fault")
 	# Non-dirty action keeps advertising frozen; dirty action refused without write.
 	var nav := _sact({"type": "open_history"})
@@ -1255,6 +1487,10 @@ func _test_cross_store_bridge(dir: String) -> void:
 	var bm := _json(str(bridge.fold_mesh('{"planeId":"dart","paperId":"a4"}')))
 	var b_mesh_tok := str(bm.get("token", ""))
 	_check(bm.get("ok", false) and b_mesh_tok != "" and bridge.mesh_vertices(b_mesh_tok).size() > 0, "crossstore B cached mesh")
+	var bfl := _json(str(bridge.fly('{"planeId":"dart","paperId":"a4","gsm":80,"grade":"copy","angle":20,"speed":15}')))
+	var b_sample_tok := str(bfl.get("samplesToken", ""))
+	_check(bfl.get("ok", false) and b_sample_tok != "" and bridge.samples_chunk(0, 1, b_sample_tok).size() > 0, "crossstore B filled its own flight samples cache")
+	_check(bridge.mesh_vertices(a_mesh_tok).size() == 0 and bridge.samples_chunk(0, 1, a_sample_rev).size() == 0 and bridge.samples_chunk(0, 1, b_sample_tok).size() > 0, "crossstore B cache fill never revives A old mesh/sample tokens")
 	# Close store: session + caches gone; direct/action writes rejected.
 	var cl := _json(str(bridge.store_close()))
 	_check(cl.get("ok", false) and bool(cl.get("session_invalidated", false)) and int(cl.get("store_generation", 0)) > gen_b, "crossstore StoreClose invalidates session + advances generation")
@@ -1280,6 +1516,7 @@ func _test_cross_store_bridge(dir: String) -> void:
 	# Reopen A: its original draft/bytes are intact and readable.
 	var oa2 := _json(str(bridge.store_open(dir_a)))
 	_check(oa2.get("ok", false) and oa2.get("locked", false) and _sha_of(a_main) == a_before and str(oa2.get("entries", {}).get("foldfly-workshop-draft-v1", "")) != "", "crossstore reopen A sees original bytes/draft")
+	_check(bridge.mesh_vertices(b_mesh_tok).size() == 0 and bridge.samples_chunk(0, 1, b_sample_tok).size() == 0, "crossstore B mesh/sample tokens dead after reopening A")
 	var sa2 := _json(str(bridge.session_new(JSON.stringify(oa2.get("entries", {})))))
 	_check(sa2.get("ok", false) and str(sa2.get("state", {}).get("planeId", "")) == "dart", "crossstore reopened A session valid")
 	bridge.store_close()

@@ -14,6 +14,9 @@ const Tokens = preload("res://scripts/theme_tokens.gd")
 
 const ROW_WIDTH := 14
 const VISUAL_SCALE := 4.0
+# Largest finite IEEE-754 binary32 value: Vector3 components are float32 in
+# standard Godot builds, so a finite float64 beyond this narrows to ±INF.
+const FLOAT32_MAX := 3.4028234663852886e38
 
 var _vp: SubViewport
 var _world: Node3D
@@ -219,11 +222,28 @@ func _mat(color: Color, roughness: float) -> StandardMaterial3D:
 ## buffers. Passing the same token reuses the existing mesh (no rebuild).
 func apply_mesh(vertices: PackedFloat64Array, normals: PackedFloat64Array, indices: PackedInt32Array, token: String) -> Dictionary:
 	if token != "" and token == _mesh_token and _plane.mesh != null:
-		return {"reused": true, "token": _mesh_token, "vertices": _vertex_count, "triangles": _tri_count, "bbox": _bbox}
-	_vertex_count = vertices.size() / 3
-	_tri_count = indices.size() / 3
-	if _vertex_count == 0 or _tri_count == 0:
-		return {"ok": false, "error": "empty mesh buffers"}
+		# 008-1 P1-1: the reuse path returns the same shape as the rebuild path
+		# (ok + flat 6-element bbox) so callers can treat both identically.
+		return {"ok": true, "reused": true, "token": _mesh_token, "vertices": _vertex_count, "triangles": _tri_count, "bbox": _bbox_array()}
+	# U09: validate lengths, index bounds and finiteness BEFORE touching any
+	# cached mesh state; malformed buffers return ok=false and keep the old mesh.
+	if vertices.size() == 0 or vertices.size() % 3 != 0 or indices.size() == 0 or indices.size() % 3 != 0:
+		return {"ok": false, "error": "empty or misaligned mesh buffers"}
+	if normals.size() != vertices.size():
+		return {"ok": false, "error": "normals length must equal vertices length"}
+	var vertex_count := vertices.size() / 3
+	var tri_count := indices.size() / 3
+	for i in vertices.size():
+		if not _fits_float32(vertices[i]):
+			return {"ok": false, "error": "mesh vertices contain non-finite or float32-overflow values"}
+	for i in normals.size():
+		if not _fits_float32(normals[i]):
+			return {"ok": false, "error": "mesh normals contain non-finite or float32-overflow values"}
+	for idx in indices:
+		if idx < 0 or idx >= vertex_count:
+			return {"ok": false, "error": "mesh index out of range: %d" % idx}
+	_vertex_count = vertex_count
+	_tri_count = tri_count
 	var arr := []
 	arr.resize(Mesh.ARRAY_MAX)
 	var min_p := Vector3(INF, INF, INF)
@@ -264,34 +284,65 @@ func apply_mesh(vertices: PackedFloat64Array, normals: PackedFloat64Array, indic
 	_plane.mesh = mesh
 	_mesh_token = token
 	_apply_plane_transform(Vector3.ZERO, 0.0, 0.0, 0.0, true)
-	return {"ok": true, "reused": false, "token": _mesh_token, "vertices": _vertex_count, "triangles": _tri_count, "bbox": [min_p.x, min_p.y, min_p.z, max_p.x, max_p.y, max_p.z]}
+	return {"ok": true, "reused": false, "token": _mesh_token, "vertices": _vertex_count, "triangles": _tri_count, "bbox": _bbox_array()}
 
 func clear_mesh() -> void:
 	_plane.mesh = null
 	_mesh_token = ""
 	_vertex_count = 0
 	_tri_count = 0
+	# 008-1 P1-3: never report a stale bounding box after the mesh is gone.
+	_bbox = AABB()
+	_mesh_center = Vector3.ZERO
+
+func _bbox_array() -> Array:
+	if _vertex_count == 0:
+		return []
+	return [_bbox.position.x, _bbox.position.y, _bbox.position.z, _bbox.end.x, _bbox.end.y, _bbox.end.z]
+
+func _fits_float32(v: float) -> bool:
+	return not is_nan(v) and not is_inf(v) and absf(v) <= FLOAT32_MAX
 
 func mesh_token() -> String:
 	return _mesh_token
 
 func mesh_summary() -> Dictionary:
-	return {"token": _mesh_token, "vertices": _vertex_count, "triangles": _tri_count, "bbox": _bbox}
+	return {"token": _mesh_token, "vertices": _vertex_count, "triangles": _tri_count, "bbox": _bbox_array()}
 
 # --- flight samples (authoritative Go trajectory) --------------------------
 
-func set_flight(samples: PackedFloat64Array, row_width: int, revision: String, duration: float) -> void:
+func set_flight(samples: PackedFloat64Array, row_width: int, revision: String, duration: float) -> Dictionary:
+	# U08: reading always uses ROW_WIDTH=14; reject a mismatched row width or a
+	# partial trailing row without polluting the previously valid flight.
+	if row_width != ROW_WIDTH:
+		return {"ok": false, "error": "row_width mismatch: %d != %d" % [row_width, ROW_WIDTH]}
+	if samples.size() % ROW_WIDTH != 0:
+		return {"ok": false, "error": "samples length not a multiple of row width"}
+	# 008-1 P1-5: reject non-finite duration/samples BEFORE touching cached
+	# flight state, so a malformed payload never poisons the previous flight.
+	if not _fits_float32(duration):
+		return {"ok": false, "error": "duration must be finite"}
+	for i in samples.size():
+		if not _fits_float32(samples[i]):
+			return {"ok": false, "error": "samples contain non-finite or float32-overflow values"}
 	_rows = samples
-	_sample_count = samples.size() / row_width if row_width > 0 else 0
+	_sample_count = samples.size() / ROW_WIDTH
 	_flight_revision = revision
 	_duration = maxf(0.0, duration)
 	_trail_idx = -1
+	# 008-1 P1-2: a new flight never shows the previous trajectory trail.
+	if _trail_mesh != null:
+		_trail_mesh.clear_surfaces()
+	# U10: entering flight mode drops any in-progress showcase drag.
+	cancel_drag()
 	_camera_mode = "flight"
-	_marker.visible = true
 	if _sample_count > 0:
+		_marker.visible = true
 		set_time(0.0)
 	else:
+		_marker.visible = false
 		_pose = {}
+	return {"ok": true, "rowWidth": ROW_WIDTH, "sampleCount": _sample_count, "revision": _flight_revision}
 
 func clear_flight() -> void:
 	_rows = PackedFloat64Array()
@@ -316,9 +367,11 @@ func duration() -> float:
 ## pose_at linearly interpolates the authoritative samples at time t. The
 ## returned pose is presentation data; kernel samples remain untouched.
 func pose_at(t: float) -> Dictionary:
-	if _sample_count == 0:
+	if _sample_count == 0 or is_nan(t) or is_inf(t):
 		return {}
-	var clamped := clampf(t, 0.0, _duration if _duration > 0.0 else _row_time(_sample_count - 1))
+	var last_t := _row_time(_sample_count - 1)
+	var end_t := _duration if (_duration > 0.0 and not is_nan(_duration) and not is_inf(_duration)) else last_t
+	var clamped := clampf(t, 0.0, end_t)
 	if _row_time(0) >= clamped:
 		return _pose_from_row(0)
 	if _row_time(_sample_count - 1) <= clamped:
@@ -341,17 +394,23 @@ func pose_at(t: float) -> Dictionary:
 	var va: Vector3 = a["vel"]
 	var vb: Vector3 = b["vel"]
 	var pos := pa.lerp(pb, alpha)
+	var vel := va.lerp(vb, alpha)
 	return {
 		"time": clamped,
 		"pos": pos,
-		"pitch": lerpf(float(a["pitch"]), float(b["pitch"]), alpha),
-		"psi": lerpf(float(a["psi"]), float(b["psi"]), alpha),
-		"phi": lerpf(float(a["phi"]), float(b["phi"]), alpha),
-		"vel": va.lerp(vb, alpha),
-		"speed": va.lerp(vb, alpha).length(),
+		# 008-2 #5: Euler angles interpolate along the shortest arc so a pose
+		# crossing ±π does not spin through 0.
+		"pitch": _lerp_angle(float(a["pitch"]), float(b["pitch"]), alpha),
+		"psi": _lerp_angle(float(a["psi"]), float(b["psi"]), alpha),
+		"phi": _lerp_angle(float(a["phi"]), float(b["phi"]), alpha),
+		"vel": vel,
+		"speed": vel.length(),
 		"row": lo,
 		"alpha": alpha,
 	}
+
+func _lerp_angle(a: float, b: float, alpha: float) -> float:
+	return wrapf(a + wrapf(b - a, -PI, PI) * alpha, -PI, PI)
 
 func _row_time(i: int) -> float:
 	return _rows[i * ROW_WIDTH]
@@ -368,6 +427,8 @@ func _pose_from_row(i: int) -> Dictionary:
 		"phi": _rows[base + 6],
 		"vel": vel,
 		"speed": vel.length(),
+		"row": i,
+		"alpha": 0.0,
 	}
 
 func set_time(t: float) -> Dictionary:
@@ -378,7 +439,10 @@ func set_time(t: float) -> Dictionary:
 	var pos: Vector3 = pose["pos"]
 	_apply_plane_transform(pos, float(pose["pitch"]), float(pose["psi"]), float(pose["phi"]), false)
 	_update_trail(clampf(float(pose["time"]), 0.0, _duration))
-	_update_camera(pos)
+	# 008-2 #3: only flight mode moves the camera; calling _update_camera in
+	# showcase mode re-entered showcase() and reset plane/trail behind the pose.
+	if _camera_mode == "flight":
+		_update_camera(pos)
 	_marker.position = Vector3(pos.x, 1.1, pos.z)
 	return pose
 
@@ -390,19 +454,24 @@ func _apply_plane_transform(pos: Vector3, pitch: float, psi: float, phi: float, 
 	if showcase_origin:
 		target = Vector3(0, 1.35, 0)
 	_plane.position = target
-	_plane.scale = Vector3.ONE * VISUAL_SCALE
-	_plane.basis = Basis.from_euler(Vector3(phi, -psi, pitch))
+	# U07: set the basis FIRST and apply the 4× display scale to it. Assigning
+	# _plane.scale before _plane.basis let the basis assignment reset scale to 1.
+	_plane.basis = Basis.from_euler(Vector3(phi, -psi, pitch)).scaled(Vector3.ONE * VISUAL_SCALE)
 
 func _update_trail(t: float) -> void:
+	if _trail_mesh == null or _sample_count == 0:
+		return
 	var count := 0
 	while count < _sample_count and _row_time(count) <= t + 1e-12:
 		count += 1
-	if count < 1:
-		count = 1
 	if count == _trail_idx:
 		return
 	_trail_idx = count
 	_trail_mesh.clear_surfaces()
+	# 008-2 #4: a LINE_STRIP needs at least two vertices; 0 or 1 samples draw
+	# nothing and never index out of bounds.
+	if count < 2:
+		return
 	_trail_mesh.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
 	for i in count:
 		_trail_mesh.surface_add_vertex(Vector3(_rows[i * ROW_WIDTH + 1], _rows[i * ROW_WIDTH + 2], _rows[i * ROW_WIDTH + 3]))
@@ -433,6 +502,8 @@ func showcase() -> void:
 # Trackpad / mouse drag orbits the showcase camera (launch preview only).
 func _gui_input(event: InputEvent) -> void:
 	if _camera_mode != "showcase":
+		# U10: never leave a stale drag held across a mode switch.
+		_dragging = false
 		return
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
@@ -452,14 +523,23 @@ func cancel_drag() -> void:
 
 # --- launch preview (non-committing Go samples) ---------------------------
 func set_preview_path(points: Array) -> void:
-	_preview_count = points.size()
+	# U10 contract: preview_point_count() is the number of valid finite numeric
+	# points; fewer than 2 valid points builds no surface. (008-2 #1: the earlier
+	# comment claimed a 1-point input reported 0, which the count never did.)
+	var valid: Array[Vector3] = []
+	for p in points:
+		if typeof(p) != TYPE_ARRAY or p.size() < 3:
+			continue
+		if not _is_finite_number(p[0]) or not _is_finite_number(p[1]) or not _is_finite_number(p[2]):
+			continue
+		valid.append(Vector3(float(p[0]), float(p[1]), float(p[2])))
+	_preview_count = valid.size()
 	_preview_mesh.clear_surfaces()
-	if points.size() < 2:
+	if valid.size() < 2:
 		return
 	_preview_mesh.surface_begin(Mesh.PRIMITIVE_LINE_STRIP)
-	for p in points:
-		if typeof(p) == TYPE_ARRAY and p.size() >= 3:
-			_preview_mesh.surface_add_vertex(Vector3(float(p[0]), float(p[1]), float(p[2])))
+	for v in valid:
+		_preview_mesh.surface_add_vertex(v)
 	_preview_mesh.surface_end()
 
 func clear_preview() -> void:
@@ -474,11 +554,25 @@ func preview_point_count() -> int:
 func plane_world_position() -> Vector3:
 	return _plane.position if _plane != null else Vector3.ZERO
 
+func _is_finite_number(v) -> bool:
+	if typeof(v) != TYPE_FLOAT and typeof(v) != TYPE_INT:
+		return false
+	var f := float(v)
+	return not is_nan(f) and not is_inf(f)
+
+## plane_forward / plane_up return unit direction vectors in world space
+## (008-2 #2). The 4× display scale lives on the basis axes, not on direction.
 func plane_forward() -> Vector3:
-	return _plane.basis * Vector3.RIGHT if _plane != null else Vector3.RIGHT
+	if _plane == null:
+		return Vector3.RIGHT
+	var v := _plane.basis.x
+	return v.normalized() if v.length() > 0.0 else Vector3.RIGHT
 
 func plane_up() -> Vector3:
-	return _plane.basis * Vector3.UP if _plane != null else Vector3.UP
+	if _plane == null:
+		return Vector3.UP
+	var v := _plane.basis.y
+	return v.normalized() if v.length() > 0.0 else Vector3.UP
 
 func camera_position() -> Vector3:
 	return _cam.position if _cam != null else Vector3.ZERO

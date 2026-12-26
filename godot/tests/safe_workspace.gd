@@ -22,7 +22,11 @@ static func _uid() -> int:
 	var r := _exec("/usr/bin/id", ["-u"])
 	if int(r.code) != 0:
 		return -1
-	return int(str(r.text))
+	# 013-1: empty/non-numeric output must never coerce to uid 0 (root).
+	var t := str(r.text)
+	if t == "" or not t.is_valid_int():
+		return -1
+	return int(t)
 
 static func _is_link(path: String) -> bool:
 	if path == "":
@@ -43,6 +47,9 @@ static func _realpath(path: String) -> String:
 	return str(r.text)
 
 static func _parse_octal(text: String) -> int:
+	# 013-1: an empty mode field is unparsable, never mode 0.
+	if text == "":
+		return -1
 	var v := 0
 	for i in range(text.length()):
 		var ch := text.substr(i, 1)
@@ -102,8 +109,20 @@ static func private_base() -> Dictionary:
 		return {"ok": false, "error": "TMPDIR 权限过宽（需仅当前用户可访问）: %o" % int(st.get("mode", 0))}
 	return {"ok": true, "base": real}
 
+static func _tag_valid(tag: String) -> bool:
+	# 013-1: restrict tags to a short safe ASCII alphabet (no control chars,
+	# whitespace, path separators or excessive length).
+	if tag == "" or tag.length() > 40:
+		return false
+	for i in range(tag.length()):
+		var c := tag.unicode_at(i)
+		var ok := (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 45
+		if not ok:
+			return false
+	return true
+
 static func create(tag: String) -> Dictionary:
-	if tag == "" or tag.contains("/") or tag.contains(".."):
+	if not _tag_valid(tag):
 		return {"ok": false, "error": "非法测试标签"}
 	var b := private_base()
 	if not bool(b.get("ok", false)):
@@ -161,7 +180,13 @@ static func validate_for_removal(path: String, expected_real: String, expected_t
 	return _validate_for_removal(path, expected_real, expected_token)
 
 static func _read_json(path: String) -> Dictionary:
+	# Reject FIFO/socket/device BEFORE FileAccess.open: opening a FIFO for read
+	# with blocking semantics would hang the test process. test -f is true only
+	# for a regular file (and false for symlinks to files because of the link
+	# check above / -L rejection).
 	if _is_link(path) or not FileAccess.file_exists(path):
+		return {}
+	if int(_exec("/bin/test", ["-f", path]).code) != 0:
 		return {}
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null:
@@ -192,59 +217,26 @@ static func _validate_for_removal(path: String, expected_real: String, expected_
 	var real := _realpath(path)
 	if real == "" or real != expected_real or real == base or not real.begins_with(base + "/"):
 		return {"ok": false, "error": "目标真实路径与预期不一致: " + real}
+	# 013-1: only direct children of the controlled private TMPDIR are deletable.
+	if real.get_base_dir() != base or path != real:
+		return {"ok": false, "error": "目标必须是受控 TMPDIR 的直接子目录（拒绝嵌套/非规范路径）: " + path}
+	var uid := _uid()
+	if uid < 0:
+		return {"ok": false, "error": "无法确定当前用户 uid，拒绝删除"}
 	var marker := _read_json(real.path_join(MARKER_NAME))
 	if marker.is_empty():
 		return {"ok": false, "error": "目标缺少测试目录标记（拒绝删除既有任意目录）"}
 	if str(marker.get("token", "")) != expected_token or \
 		str(marker.get("root", "")) != real or \
 		int(marker.get("pid", -1)) != OS.get_process_id() or \
-		str(marker.get("base", "")) != base:
-		return {"ok": false, "error": "测试目录标记 token/pid/root 不匹配当前进程"}
-	var uid := _uid()
+		str(marker.get("base", "")) != base or \
+		int(marker.get("version", -1)) != 1 or \
+		int(marker.get("uid", -1)) != uid:
+		return {"ok": false, "error": "测试目录标记 token/pid/root/version/uid 不匹配当前进程"}
 	var st := _stat(real)
 	if not bool(st.get("ok", false)) or int(st.get("uid", -1)) != uid or str(st.get("type", "")) != "Directory" or (int(st.get("mode", 0)) & 0x3F) != 0:
 		return {"ok": false, "error": "测试目录所有权/权限校验失败，拒绝删除"}
 	return {"ok": true, "root": real, "base": base}
-
-static func _remove_contents(dir_path: String, root_real: String, depth: int) -> Dictionary:
-	if depth > 64:
-		return {"ok": false, "error": "目录深度超限"}
-	if _is_link(dir_path) or not _is_dir(dir_path):
-		return {"ok": false, "error": "拒绝进入符号链接/非目录: " + dir_path}
-	var real_dir := _realpath(dir_path)
-	if real_dir != root_real and not real_dir.begins_with(root_real + "/"):
-		return {"ok": false, "error": "路径逃逸受控测试目录: " + real_dir}
-	var d := DirAccess.open(dir_path)
-	if d == null:
-		return {"ok": false, "error": "无法打开目录: " + dir_path}
-	d.include_hidden = true
-	var names: Array[String] = []
-	d.list_dir_begin()
-	var n := d.get_next()
-	while n != "":
-		if n != "." and n != "..":
-			names.append(n)
-		n = d.get_next()
-	d.list_dir_end()
-	for name in names:
-		if name == "" or name.contains("/") or name == ".." or name == ".":
-			return {"ok": false, "error": "非法目录项: " + name}
-		var child := dir_path.path_join(name)
-		if _is_link(child):
-			# Remove ONLY the symlink itself; never recurse into or follow it.
-			var ur := _exec("/bin/unlink", [child])
-			if int(ur.code) != 0 or _is_link(child):
-				return {"ok": false, "error": "无法移除符号链接: " + child + " (" + str(ur.text) + ")"}
-		elif _is_dir(child):
-			var r := _remove_contents(child, root_real, depth + 1)
-			if not bool(r.get("ok", false)):
-				return r
-			if DirAccess.remove_absolute(child) != OK:
-				return {"ok": false, "error": "无法移除子目录: " + child}
-		else:
-			if DirAccess.remove_absolute(child) != OK:
-				return {"ok": false, "error": "无法移除文件: " + child}
-	return {"ok": true}
 
 static func remove_tree(path: String, expected_real: String, expected_token: String) -> Dictionary:
 	var v := _validate_for_removal(path, expected_real, expected_token)
@@ -255,7 +247,7 @@ static func remove_tree(path: String, expected_real: String, expected_token: Str
 	# O_DIRECTORY|O_NOFOLLOW and re-verify marker token/pid/root/ownership/mode
 	# through that EXACT opened dir_fd BEFORE deleting any child entry, closing
 	# the pathname-reopen root-replacement race.
-	var py_src := "import json, os, stat, sys\nroot, tok, exp_pid, exp_base, exp_uid = sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6])\ndef rm_dir_fd(dir_fd, depth):\n    if depth > 64:\n        raise RuntimeError('depth limit exceeded')\n    for name in os.listdir(dir_fd):\n        if name in ('.', '..'):\n            continue\n        if '/' in name or name == '':\n            raise RuntimeError('invalid dir entry: ' + name)\n        st = os.lstat(name, dir_fd=dir_fd)\n        if stat.S_ISLNK(st.st_mode):\n            os.unlink(name, dir_fd=dir_fd)\n        elif stat.S_ISDIR(st.st_mode):\n            sub_fd = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dir_fd)\n            try:\n                rm_dir_fd(sub_fd, depth + 1)\n            finally:\n                os.close(sub_fd)\n            os.rmdir(name, dir_fd=dir_fd)\n        else:\n            os.unlink(name, dir_fd=dir_fd)\ndflags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)\nparent, leaf = os.path.split(root)\npfd = os.open(parent, dflags)\ntry:\n    dir_fd = os.open(leaf, dflags, dir_fd=pfd)\n    try:\n        dst = os.fstat(dir_fd)\n        if dst.st_uid != exp_uid or (dst.st_mode & 0o077) != 0:\n            raise RuntimeError('root fd ownership/mode mismatch')\n        mfd = os.open('.foldfly-test-root.json', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dir_fd)\n        try:\n            mst = os.fstat(mfd)\n            if not stat.S_ISREG(mst.st_mode):\n                raise RuntimeError('marker not regular file')\n            raw = os.read(mfd, 65536)\n        finally:\n            os.close(mfd)\n        m = json.loads(raw.decode('utf-8'))\n        if m.get('token') != tok or m.get('root') != root or int(m.get('pid', -1)) != exp_pid or m.get('base') != exp_base:\n            raise RuntimeError('marker identity mismatch on opened fd')\n        rm_dir_fd(dir_fd, 0)\n        lst = os.lstat(leaf, dir_fd=pfd)\n        if lst.st_dev != dst.st_dev or lst.st_ino != dst.st_ino:\n            raise RuntimeError('root replaced before final rmdir')\n    finally:\n        os.close(dir_fd)\n    os.rmdir(leaf, dir_fd=pfd)\nfinally:\n    os.close(pfd)\n"
+	var py_src := "import json, os, stat, sys\nroot, tok, exp_pid, exp_base, exp_uid = sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6])\ndef rm_dir_fd(dir_fd, depth):\n    if depth > 64:\n        raise RuntimeError('depth limit exceeded')\n    for name in os.listdir(dir_fd):\n        if name in ('.', '..'):\n            continue\n        if '/' in name or name == '':\n            raise RuntimeError('invalid dir entry: ' + name)\n        st = os.lstat(name, dir_fd=dir_fd)\n        if stat.S_ISLNK(st.st_mode):\n            os.unlink(name, dir_fd=dir_fd)\n        elif stat.S_ISDIR(st.st_mode):\n            sub_fd = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dir_fd)\n            try:\n                rm_dir_fd(sub_fd, depth + 1)\n            finally:\n                os.close(sub_fd)\n            os.rmdir(name, dir_fd=dir_fd)\n        else:\n            os.unlink(name, dir_fd=dir_fd)\ndflags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)\nparent, leaf = os.path.split(root)\npfd = os.open(parent, dflags)\ntry:\n    dir_fd = os.open(leaf, dflags, dir_fd=pfd)\n    try:\n        dst = os.fstat(dir_fd)\n        if dst.st_uid != exp_uid or (dst.st_mode & 0o077) != 0:\n            raise RuntimeError('root fd ownership/mode mismatch')\n        mfd = os.open('.foldfly-test-root.json', os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dir_fd)\n        try:\n            mst = os.fstat(mfd)\n            if not stat.S_ISREG(mst.st_mode):\n                raise RuntimeError('marker not regular file')\n            raw = os.read(mfd, 65536)\n        finally:\n            os.close(mfd)\n        m = json.loads(raw.decode('utf-8'))\n        if m.get('token') != tok or m.get('root') != root or int(m.get('pid', -1)) != exp_pid or m.get('base') != exp_base:\n            raise RuntimeError('marker identity mismatch on opened fd')\n        rm_dir_fd(dir_fd, 0)\n        lst = os.lstat(leaf, dir_fd=pfd)\n        if lst.st_dev != dst.st_dev or lst.st_ino != dst.st_ino:\n            raise RuntimeError('root replaced before final rmdir')\n        # T12 POSIX boundary (documented): rmdir(2) is atomic only w.r.t. emptiness.\n        # The lstat immediately above keeps the check->rmdir window to one syscall;\n        # holding dir_fd open cannot make lstat+rmdir atomic (POSIX has no rmdir-by-fd\n        # with inode verification). A non-empty substitute directory renamed into\n        # leaf in that window fails with ENOTEMPTY and is preserved untouched; an\n        # EMPTY substitute could still be removed by the kernel (POSIX limit).\n        if os.environ.get('FOLDFLY_TEST_SAFE_WS_REPLACE_ROOT') == '1':\n            sub = leaf + '.sub'\n            os.mkdir(sub, 0o700, dir_fd=pfd)\n            sfd = os.open(sub, dflags, dir_fd=pfd)\n            try:\n                wfd = os.open('keep.txt', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=sfd)\n                os.write(wfd, b'keep')\n                os.close(wfd)\n            finally:\n                os.close(sfd)\n            os.rename(leaf, leaf + '.old', src_dir_fd=pfd, dst_dir_fd=pfd)\n            os.rename(sub, leaf, src_dir_fd=pfd, dst_dir_fd=pfd)\n        try:\n            os.rmdir(leaf, dir_fd=pfd)\n        except OSError as e:\n            raise RuntimeError('final rmdir refused (substitute directory preserved): ' + str(e))\n    finally:\n        os.close(dir_fd)\nfinally:\n    os.close(pfd)\n"
 	var b64 := Marshalls.utf8_to_base64(py_src)
 	var r := _exec("/usr/bin/python3", ["-c", "import base64,sys;exec(base64.b64decode(sys.argv[1]).decode('utf-8'))", b64, root, expected_token, str(OS.get_process_id()), str(v.get("base", "")), str(_uid())])
 	if int(r.code) != 0:

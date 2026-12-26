@@ -737,19 +737,6 @@ func TestTransactionRollbackWithPersistFailure(t *testing.T) {
 	}
 }
 
-func decodeStoredEnvelope(t *testing.T, entries map[string]string) map[string]any {
-	t.Helper()
-	raw, ok := entries[historyCurrentKey()]
-	if !ok {
-		t.Fatal("history key missing")
-	}
-	var m map[string]any
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		t.Fatalf("history envelope invalid: %v", err)
-	}
-	return m
-}
-
 func TestFrozenHistoryReplayGeometryTrimAndABCD(t *testing.T) {
 	s := NewSession(nil)
 	s.SetClock(fixedClock(t))

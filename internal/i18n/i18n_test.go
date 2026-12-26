@@ -3,10 +3,10 @@ package i18n
 import "testing"
 
 func TestDictionaryParity(t *testing.T) {
-	if got := len(Keys(ZH)); got != 778 {
+	if got := len(Keys(ZH)); got != 763 {
 		t.Fatalf("zh key count %d", got)
 	}
-	if got := len(Keys(EN)); got != 778 {
+	if got := len(Keys(EN)); got != 763 {
 		t.Fatalf("en key count %d", got)
 	}
 	if problems := Validate(); len(problems) > 0 {

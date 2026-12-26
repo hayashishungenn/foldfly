@@ -1,22 +1,13 @@
-node_modules/
-dist/
 .DS_Store
 *.log
 .env
 .env.*
-
-# Go wasm 构建产物：CI 重新构建，不进仓（vendor/three.*.js 文本桥除外）
-*.wasm
-
-# G0 明确不迁移的临时脚本与调试用例（见 docs/GO-REWRITE-PLAN.md 非目标）
 _tmp_*
-e2e/_tmp_debug.spec.ts
 
-# macOS desktop build outputs / generated app assets / local evidence
-build/desktop-macos/
-cmd/foldflyapp/web/vendor/
-test-results/
-out/
-
-# Generated local godot-go patch workspace (scripts/prepare-godot-go-patched.sh)
-build/go.work
+# Desktop exports, generated bridges and local validation output
+/build/desktop-macos/
+/build/desktop/
+/build/bridge/
+/build/go.work
+/foldflygodot
+/out/

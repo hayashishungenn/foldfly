@@ -101,7 +101,8 @@ func _probe_static() -> void:
 	for p in planes:
 		_check(int(p.get("stepCount", -1)) == p.get("steps", []).size(), "catalog %s steps==stepCount" % p.get("id", "?"))
 		if p.get("id", "") == "dart":
-			dart_ok = p.get("name", "") == "经典尖头机" and int(p.get("stepCount", 0)) == 6 and p.get("steps", [])[0].get("title", "") != ""
+			var steps: Array = p.get("steps", [])
+			dart_ok = p.get("name", "") == "经典尖头机" and int(p.get("stepCount", 0)) == 6 and steps.size() > 0 and typeof(steps[0]) == TYPE_DICTIONARY and str(steps[0].get("title", "")) != ""
 	_check(dart_ok, "catalog dart metadata + step titles")
 	_check(cat.get("papers", []).size() == 7, "catalog papers=7")
 	_check(cat.get("grades", []).size() == 8, "catalog grades=8")
@@ -136,6 +137,7 @@ func _probe_legacy() -> void:
 	b.set_sample_count(239)
 	var summary = b.get_mesh_summary()
 	_check(summary.size() == 2 and int(summary[0]) == 2 and int(summary[1]) == 7, "legacy mesh summary [2,7]")
+	_check(b.get_mesh_revision() == "s3|lay1|face2|v7", "legacy mesh revision [s3|lay1|face2|v7]")
 	_check(int(b.get_sample_count()) == 239, "legacy sample count 239")
 	b.free()
 
@@ -154,7 +156,8 @@ func _probe_fold_state() -> void:
 	# Adjustment changes the geometry digest at the same step count.
 	var base := _json(b.fold_state('{"planeId":"dart","paperId":"a4","upToStep":3}'))
 	var adj := _json(b.fold_state('{"planeId":"dart","paperId":"a4","upToStep":3,"adjustments":{"2:0":{"ax":0.008,"ay":0,"bx":0.008,"by":0}}}'))
-	_check(adj.get("ok", false) == true and adj.get("digest", "") != base.get("digest", ""), "fold_state adjustment changes digest")
+	_check(base.get("ok", false) == true and base.get("digest", "") != "", "fold_state base digest valid before adjustment")
+	_check(adj.get("ok", false) == true and adj.get("digest", "") != "" and adj.get("digest", "") != base.get("digest", ""), "fold_state adjustment changes digest")
 	# All seven planes resolve at full program.
 	for id in PLANES:
 		var st := _json(b.fold_state('{"planeId":"%s","paperId":"a4"}' % id))
@@ -180,7 +183,16 @@ func _probe_mesh() -> void:
 	_check(meta.get("stateDigest", "") != "", "dart mesh state digest")
 	_check(b.get_mesh_revision() == rev, "legacy mesh revision mirrors mesh rev")
 	var summary = b.get_mesh_summary()
-	_check(int(summary[0]) == 16 and int(summary[1]) == 58, "legacy mesh summary after fold_mesh")
+	_check(summary.size() == 2 and int(summary[0]) == 16 and int(summary[1]) == 58, "legacy mesh summary after fold_mesh")
+	# C12: a legacy W1 SetMeshSummary write must never corrupt the real cached
+	# mesh metadata, revision, buffers or token.
+	b.set_mesh_summary("s3|lay1|face2|v7", 2, 7)
+	_check(b.get_mesh_revision() == rev, "C12 legacy set_mesh_summary keeps real mesh revision")
+	var summary_c12 = b.get_mesh_summary()
+	_check(summary_c12.size() == 2 and int(summary_c12[0]) == 16 and int(summary_c12[1]) == 58, "C12 legacy set_mesh_summary keeps real mesh summary")
+	var mm_c12 := _json(b.mesh_meta())
+	_check(mm_c12.get("ok", false) == true and mm_c12.get("token", "") == token and mm_c12.get("rev", "") == rev, "C12 legacy set_mesh_summary keeps real mesh_meta")
+	_check(b.mesh_vertices(token).size() == 58 * 24, "C12 legacy set_mesh_summary keeps real mesh buffers")
 	var mm := _json(b.mesh_meta())
 	_check(mm.get("token", "") == token and mm.get("stateDigest", "") == meta.get("stateDigest", ""), "mesh_meta matches uploaded token/digest")
 
@@ -216,7 +228,8 @@ func _probe_mesh() -> void:
 			finite = false
 	for i in range(0, normals.size(), 3):
 		var l := sqrt(normals[i] * normals[i] + normals[i + 1] * normals[i + 1] + normals[i + 2] * normals[i + 2])
-		if absf(l - 1.0) > 1e-9:
+		# K00209 #1: NaN comparisons are false, so test finiteness explicitly.
+		if is_nan(l) or is_inf(l) or is_nan(normals[i]) or is_nan(normals[i + 1]) or is_nan(normals[i + 2]) or absf(l - 1.0) > 1e-9:
 			unit = false
 	_check(finite, "mesh vertices all finite")
 	_check(unit, "mesh normals all unit length")
@@ -242,23 +255,26 @@ func _probe_mesh() -> void:
 	# Adjustment changes real vertices and the revision.
 	var adj := _json(b.fold_mesh('{"planeId":"dart","paperId":"a4","adjustments":{"2:0":{"ax":0.008,"ay":0,"bx":0.008,"by":0}}}'))
 	var adj_token: String = adj.get("token", "")
-	_check(adj.get("ok", false) == true and adj.get("rev", "") != rev, "adjusted mesh has new revision")
+	_check(adj.get("ok", false) == true and adj.get("rev", "") != rev and adj_token != "", "adjusted mesh has new revision")
+	_check(int(adj.get("vertices", 0)) > 0 and b.mesh_vertices(adj_token).size() == int(adj.get("vertices", 0)) * 24, "adjusted mesh token readable")
 	_check(b.mesh_vertices(token2).size() == 0, "pre-adjust token dead after adjusted upload")
-	_check(b.mesh_vertices(adj_token) != vbytes, "adjusted mesh vertices changed")
+	_check(adj_token != token2 and b.mesh_vertices(adj_token) != vbytes, "adjusted mesh vertices changed")
 
 	# All seven planes produce real meshes with consistent buffers.
 	for id in PLANES:
 		var m := _json(b.fold_mesh('{"planeId":"%s","paperId":"a4"}' % id))
 		var mtok: String = m.get("token", "")
-		var ok: bool = m.get("ok", false) == true and int(m.get("faces", 0)) > 0 and int(m.get("vertices", 0)) > 0
+		var ok: bool = m.get("ok", false) == true and mtok != "" and int(m.get("faces", 0)) > 0 and int(m.get("vertices", 0)) > 0 and int(m.get("triangles", 0)) > 0 and m.get("stateDigest", "") != ""
 		if ok:
 			ok = b.mesh_vertices(mtok).size() == int(m.get("vertices", 0)) * 24 and b.mesh_normals(mtok).size() == int(m.get("vertices", 0)) * 24
-			ok = ok and b.mesh_indices(mtok).size() == int(m.get("triangles", 0)) * 12
+			ok = ok and b.mesh_indices(mtok).size() == int(m.get("triangles", 0)) * 12 and b.mesh_face_ids(mtok).size() == int(m.get("vertices", 0)) * 4
 		_check(ok, "mesh buffers consistent for " + id)
 	# fold_state invalidates the mesh cache.
 	var last_meta := _json(b.fold_mesh(DART_MESH))
 	var last_token: String = last_meta.get("token", "")
-	var _st = b.fold_state('{"planeId":"dart","paperId":"a4","upToStep":2}')
+	_check(last_meta.get("ok", false) == true and last_token != "" and b.mesh_vertices(last_token).size() == 58 * 24, "mesh setup readable before fold_state invalidation")
+	var _st = _json(b.fold_state('{"planeId":"dart","paperId":"a4","upToStep":2}'))
+	_check(_st.get("ok", false) == true, "fold_state step2 ok before cache invalidation")
 	_check(b.mesh_vertices(last_token).size() == 0, "fold_state clears cached mesh")
 	var no_mesh := _json(b.mesh_meta())
 	_check(no_mesh.get("ok", true) == false, "mesh_meta errors when no mesh cached")
@@ -280,7 +296,7 @@ func _probe_flight() -> void:
 	_check(res.get("landed", false) == true, "fly landed")
 	_check(int(res.get("sampleCount", 0)) == DART_SAMPLES, "fly sampleCount=76")
 	_check(int(res.get("sampleRowWidth", 0)) == ROW_WIDTH, "fly rowWidth=14")
-	_check(float(res.get("seed", -1)) == 0.0, "fly gust seed pinned to 0")
+	_check((typeof(res.get("seed", null)) == TYPE_INT or typeof(res.get("seed", null)) == TYPE_FLOAT) and float(res.get("seed", -1)) == 0.0, "fly gust seed pinned to 0")
 	_check_near(float(res.get("distance", 0)), DART_DISTANCE, 1e-8, "fly distance vs frozen baseline")
 	_check_near(float(res.get("duration", 0)), DART_DURATION, 1e-8, "fly duration vs frozen baseline")
 	_check_near(float(res.get("height", 0)), DART_HEIGHT, 1e-8, "fly height vs frozen baseline")
@@ -400,6 +416,7 @@ func _probe_strict_json() -> void:
 	for c in fold_bad:
 		var m := _json(b.fold_mesh(DART_MESH))
 		var tok: String = m.get("token", "")
+		_check(m.get("ok", false) == true and tok != "" and b.mesh_vertices(tok).size() == 58 * 24, "fold_mesh setup token valid before " + c[1])
 		var r := _json(b.fold_mesh(c[0]))
 		_check(r.get("ok", true) == false and r.get("error", "") != "", "fold_mesh rejects " + c[1])
 		_check(r.get("invalidated", false) == true, "fold_mesh rejection invalidates (%s)" % c[1])
@@ -417,10 +434,13 @@ func _probe_strict_json() -> void:
 		['{"planeId":"dart","paperId":"a4","gsm":75,"angle":20,"speed":15}', "unsupported gsm 75"],
 	]
 	for c in fly_bad:
-		var _m := _json(b.fold_mesh(DART_MESH))
+		var m_setup := _json(b.fold_mesh(DART_MESH))
+		var m_setup_tok: String = m_setup.get("token", "")
 		var ok_res := _json(b.fly(DART_REQ))
 		var srev: String = _json(b.samples_meta()).get("revision", "")
-		_check(ok_res.get("ok", false) == true and srev != "", "setup flight before bad case")
+		_check(m_setup.get("ok", false) == true and m_setup_tok != "" and b.mesh_vertices(m_setup_tok).size() == 58 * 24, "setup mesh readable before bad fly case")
+		_check(ok_res.get("ok", false) == true and srev != "" and b.samples_chunk(0, 1, srev).size() == ROW_WIDTH * 8, "setup flight before bad case")
+		_check(_json(b.mesh_meta()).get("ok", false) == true, "setup mesh_meta ok before bad fly case")
 		var r := _json(b.fly(c[0]))
 		_check(r.get("ok", true) == false and r.get("error", "") != "", "fly rejects " + c[1])
 		_check(r.get("invalidated", false) == true, "fly rejection invalidates (%s)" % c[1])
@@ -445,13 +465,13 @@ func _probe_identity() -> void:
 	var f1 := _json(b.fly(DART_REQ))
 	var sm1 := _json(b.samples_meta())
 	var s1t: String = sm1.get("revision", "")
-	_check(m1.get("ok", false) == true and f1.get("ok", false) == true, "identity setup mesh+fly")
-	_check(sm1.get("geometryDigest", "") == m1d and sm1.get("meshRevision", "") == m1t, "identity: same geometry binds mesh+flight")
+	_check(m1.get("ok", false) == true and f1.get("ok", false) == true and m1d != "" and m1t != "" and s1t != "", "identity setup mesh+fly with non-empty digest/tokens")
+	_check(sm1.get("geometryDigest", "") != "" and sm1.get("geometryDigest", "") == m1d and sm1.get("meshRevision", "") == m1t, "identity: same geometry binds mesh+flight")
 	_check(b.mesh_vertices(m1t).size() == 58 * 24 and b.samples_chunk(0, 5, s1t).size() == 5 * ROW_WIDTH * 8, "identity: both tokens readable")
 	# 2. New mesh (suzanne) kills both old mesh and old flight tokens.
 	var m2 := _json(b.fold_mesh('{"planeId":"suzanne","paperId":"a4"}'))
 	var m2t: String = m2.get("token", "")
-	_check(m2.get("ok", false) == true and m2t != m1t, "identity: suzanne mesh has new token")
+	_check(m2.get("ok", false) == true and m2t != "" and m2.get("stateDigest", "") != "" and m2t != m1t, "identity: suzanne mesh has new token")
 	_check(b.mesh_vertices(m1t).size() == 0, "identity: old mesh token dead after new mesh")
 	_check(b.samples_chunk(0, 5, s1t).size() == 0 and _json(b.samples_meta()).get("ok", true) == false, "identity: successful fold_mesh clears old flight")
 	_check(b.mesh_vertices(m2t).size() == int(m2.get("vertices", 0)) * 24, "identity: new mesh token readable")
@@ -459,15 +479,15 @@ func _probe_identity() -> void:
 	var f2 := _json(b.fly('{"planeId":"suzanne","paperId":"a4","gsm":80,"grade":"copy","angle":28,"speed":20}'))
 	var sm2 := _json(b.samples_meta())
 	var s2t: String = sm2.get("revision", "")
-	_check(f2.get("ok", false) == true and sm2.get("geometryDigest", "") == m2.get("stateDigest", ""), "identity: suzanne flight matches mesh digest")
+	_check(f2.get("ok", false) == true and sm2.get("geometryDigest", "") != "" and sm2.get("geometryDigest", "") == m2.get("stateDigest", ""), "identity: suzanne flight matches mesh digest")
 	_check(sm2.get("meshRevision", "") == m2t and b.mesh_vertices(m2t).size() > 0, "identity: suzanne mesh kept for same geometry")
 	_check(s2t != s1t and b.samples_chunk(0, 5, s2t).size() == 5 * ROW_WIDTH * 8, "identity: new flight token readable")
 	# 4. Fly dart again (different geometry from cached suzanne mesh): mesh dropped, flight token valid.
 	var f3 := _json(b.fly(DART_REQ))
 	var sm3 := _json(b.samples_meta())
 	var s3t: String = sm3.get("revision", "")
-	_check(f3.get("ok", false) == true and sm3.get("geometryDigest", "") == m1d, "identity: dart flight geometry digest returns")
-	_check(sm3.get("geometryDigest", "") != m2.get("stateDigest", ""), "identity: suzanne vs dart geometry differ")
+	_check(f3.get("ok", false) == true and sm3.get("geometryDigest", "") != "" and sm3.get("geometryDigest", "") == m1d, "identity: dart flight geometry digest returns")
+	_check(m2.get("stateDigest", "") != "" and sm3.get("geometryDigest", "") != m2.get("stateDigest", ""), "identity: suzanne vs dart geometry differ")
 	_check(b.mesh_vertices(m2t).size() == 0 and _json(b.mesh_meta()).get("ok", true) == false, "identity: mismatched mesh dropped by flight")
 	_check(b.samples_chunk(0, 5, s2t).size() == 0 and b.samples_chunk(0, 5, s3t).size() == 5 * ROW_WIDTH * 8, "identity: old flight token dead, new token readable")
 	# 5. Metadata/bytes coherence: meta token is the only token that reads bytes.
@@ -517,8 +537,10 @@ func _probe_reset_cancel() -> void:
 	var b := _new_bridge()
 	var m := _json(b.fold_mesh(DART_MESH))
 	var mtok: String = m.get("token", "")
-	var _f := _json(b.fly(DART_REQ))
+	var f := _json(b.fly(DART_REQ))
 	var srev: String = _json(b.samples_meta()).get("revision", "")
+	_check(m.get("ok", false) == true and mtok != "" and b.mesh_vertices(mtok).size() == 58 * 24, "reset/cancel setup mesh readable")
+	_check(f.get("ok", false) == true and srev != "" and b.samples_chunk(0, 1, srev).size() == ROW_WIDTH * 8, "reset/cancel setup flight readable")
 	var c := _json(b.cancel())
 	_check(c.get("ok", false) == true and c.get("cancelled", false) == true, "cancel ok")
 	_check(c.get("synchronous", false) == true and c.get("inFlight", true) == false, "cancel reports synchronous (Go calls are not interruptible)")
@@ -590,21 +612,30 @@ func _probe_stress() -> void:
 			var t_chunk := Time.get_ticks_usec()
 			var bytes: PackedByteArray = b.samples_chunk(0, n, rev)
 			chunk_ms.append(float(Time.get_ticks_usec() - t_chunk) / 1000.0)
-			if sm.get("ok", false) != true or rev == "" or sm.get("geometryDigest", "") != m.get("stateDigest", ""):
+			# V00583 #1: missing/zero fields must fail, never compare 0 == 0.
+			if n <= 0 or int(m.get("vertices", 0)) <= 0 or mtok == "" or m.get("stateDigest", "") == "":
+				bad += 1
+			if sm.get("ok", false) != true or rev == "" or sm.get("geometryDigest", "") == "" or sm.get("geometryDigest", "") != m.get("stateDigest", ""):
 				bad += 1
 			if bytes.size() != n * ROW_WIDTH * 8 or b.mesh_vertices(mtok).size() != int(m.get("vertices", 0)) * 24:
 				bad += 1
 			if b.samples_chunk(0, n, "stale").size() != 0:
 				bad += 1
 		if i % 10 == 0:
-			b.reset()
-			b.cancel()
+			# V00583 #4: reset/cancel are asserted, not fire-and-forget.
+			var rr := _json(b.reset())
+			if rr.get("ok", false) != true or int(rr.get("resets", 0)) < 1:
+				bad += 1
+			var cc := _json(b.cancel())
+			if cc.get("ok", false) != true or b.mesh_vertices(mtok).size() != 0 or b.get_launch().size() != 8:
+				bad += 1
 		b.free()
 	fly_ms.sort()
 	chunk_ms.sort()
 	mesh_ms.sort()
 	inst_ms.sort()
 	_check(bad == 0, "stress %d rounds with zero bridge errors (bad=%d)" % [rounds, bad])
+	_check(fly_ms.size() == rounds and chunk_ms.size() == rounds and mesh_ms.size() == rounds and inst_ms.size() == rounds, "stress timing arrays complete (fly=%d chunk=%d)" % [fly_ms.size(), chunk_ms.size()])
 	var b2 := _new_bridge()
 	var final := _json(b2.fly(DART_REQ))
 	_check(final.get("ok", false) == true and absf(float(final.get("distance", 0)) - DART_DISTANCE) <= 1e-8, "post-stress fresh bridge baseline distance")
@@ -612,17 +643,20 @@ func _probe_stress() -> void:
 	b2.free()
 	var pre_stats := _json(_stats_pre)
 	var post_stats := _json(_stats_post)
+	# V00583 #2: validate stats payloads BEFORE deriving deltas from defaults.
+	var stats_ok: bool = pre_stats.get("ok", false) == true and post_stats.get("ok", false) == true and pre_stats.has("heapAlloc") and post_stats.has("heapAlloc") and pre_stats.has("goroutines") and post_stats.has("goroutines")
+	_check(stats_ok, "runtime_stats ok before/after with heapAlloc and goroutines present")
 	var heap_delta := int(post_stats.get("heapAlloc", 0)) - int(pre_stats.get("heapAlloc", 0))
-	_check(pre_stats.get("ok", false) == true and post_stats.get("ok", false) == true, "runtime_stats ok before/after")
-	_check(heap_delta < 64 * 1024 * 1024, "Go heap bounded across 100 rounds (delta=%d bytes)" % heap_delta)
-	_check(int(post_stats.get("goroutines", 999)) <= int(pre_stats.get("goroutines", 0)) + 8, "Go goroutines bounded across 100 rounds")
+	if stats_ok:
+		_check(heap_delta < 64 * 1024 * 1024, "Go heap bounded across 100 rounds (delta=%d bytes)" % heap_delta)
+		_check(int(post_stats.get("goroutines", 999)) <= int(pre_stats.get("goroutines", 0)) + 8, "Go goroutines bounded across 100 rounds")
 	print("GOHEAP before_alloc=%d before_sys=%d before_goroutines=%d after_alloc=%d after_sys=%d after_goroutines=%d total_alloc=%d num_gc=%d go=%s" % [
 		int(pre_stats.get("heapAlloc", 0)), int(pre_stats.get("heapSys", 0)), int(pre_stats.get("goroutines", 0)),
 		int(post_stats.get("heapAlloc", 0)), int(post_stats.get("heapSys", 0)), int(post_stats.get("goroutines", 0)),
 		int(post_stats.get("totalAlloc", 0)), int(post_stats.get("numGC", 0)), str(post_stats.get("goVersion", "?"))])
 	print("PERF rounds=%d fly_avg_ms=%.3f fly_p50_ms=%.3f fly_p95_ms=%.3f fly_max_ms=%.3f chunk_avg_ms=%.3f chunk_p50_ms=%.3f chunk_p95_ms=%.3f mesh_avg_ms=%.3f mesh_p50_ms=%.3f mesh_p95_ms=%.3f instantiate_avg_ms=%.3f instantiate_p50_ms=%.3f instantiate_p95_ms=%.3f" % [
 		rounds,
-		_mean(fly_ms), _percentile(fly_ms, 0.50), _percentile(fly_ms, 0.95), fly_ms[fly_ms.size() - 1],
+		_mean(fly_ms), _percentile(fly_ms, 0.50), _percentile(fly_ms, 0.95), (fly_ms[fly_ms.size() - 1] if not fly_ms.is_empty() else 0.0),
 		_mean(chunk_ms), _percentile(chunk_ms, 0.50), _percentile(chunk_ms, 0.95),
 		_mean(mesh_ms), _percentile(mesh_ms, 0.50), _percentile(mesh_ms, 0.95),
 		_mean(inst_ms), _percentile(inst_ms, 0.50), _percentile(inst_ms, 0.95),

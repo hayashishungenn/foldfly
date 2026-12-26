@@ -16,6 +16,21 @@ const DART_DURATION := 2.405608508139446
 const DART_HEIGHT := 3.237054191591182
 const ROW_WIDTH := 14
 
+class _StubBridge extends RefCounted:
+	var open_resp := ""
+	var session_resp := ""
+	var action_resp := ""
+	var calls: Array[String] = []
+	func store_open(_dir: String) -> String:
+		calls.append("store_open")
+		return open_resp
+	func session_new(_entries: String) -> String:
+		calls.append("session_new")
+		return session_resp
+	func session_action(action: String) -> String:
+		calls.append(action)
+		return action_resp
+
 var _fails: Array[String] = []
 var _checks := 0
 var main: Node = null
@@ -79,6 +94,71 @@ func _press(name: String) -> bool:
 	await process_frame
 	return true
 
+func _is_hex64(s: String) -> bool:
+	if s.length() != 64:
+		return false
+	for i in range(64):
+		var c := s.unicode_at(i)
+		if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+			return false
+	return true
+
+func _pid_alive(pid: int) -> bool:
+	var out: Array = []
+	return OS.execute("/bin/ps", ["-p", str(pid), "-o", "pid="], out, true) == 0
+
+# Exited children may linger as zombies until Godot reaps them; a zombie is
+# no longer running and must not be reported as alive.
+func _pid_running(pid: int) -> bool:
+	var out: Array = []
+	if OS.execute("/bin/ps", ["-p", str(pid), "-o", "state="], out, true) != 0 or out.is_empty():
+		return false
+	var st := str(out[0]).strip_edges()
+	return st != "" and not st.begins_with("Z")
+
+func _poll_file(path: String, timeout_ms: int) -> bool:
+	var deadline := Time.get_ticks_msec() + timeout_ms
+	while Time.get_ticks_msec() < deadline:
+		if FileAccess.file_exists(path):
+			var text := FileAccess.get_file_as_string(path)
+			if text != "":
+				var parsed = JSON.parse_string(text)
+				if typeof(parsed) == TYPE_DICTIONARY and not (parsed as Dictionary).is_empty():
+					return true
+		OS.delay_msec(20)
+	return false
+
+# T15: input-level click through the viewport (real hit-testing), not emit_signal.
+func _click_button(name: String) -> bool:
+	await process_frame
+	var b := _btn(name)
+	if b == null:
+		_check(false, "click button missing: " + name)
+		return false
+	if not b.is_visible_in_tree():
+		_check(false, "click button not visible: " + name)
+		return false
+	if b.disabled:
+		_check(false, "click button disabled: " + name)
+		return false
+	var center: Vector2 = b.get_global_rect().get_center()
+	var down := InputEventMouseButton.new()
+	down.button_index = MOUSE_BUTTON_LEFT
+	down.pressed = true
+	down.position = center
+	down.global_position = center
+	main.get_viewport().push_input(down, true)
+	await process_frame
+	var up := InputEventMouseButton.new()
+	up.button_index = MOUSE_BUTTON_LEFT
+	up.pressed = false
+	up.position = center
+	up.global_position = center
+	main.get_viewport().push_input(up, true)
+	await process_frame
+	await process_frame
+	return true
+
 func _set_slider(name: String, v: float) -> void:
 	var s := _slider(name)
 	if s == null:
@@ -89,6 +169,8 @@ func _set_slider(name: String, v: float) -> void:
 	await process_frame
 
 func _fresh_main() -> void:
+	# Fault-injection env is cleared by _run_test before each test; a test that
+	# arms it (e.g. daily clock) keeps it armed across its own restarts.
 	if main != null:
 		root.remove_child(main)
 		main.free()
@@ -118,33 +200,42 @@ func _continue_fold_to_completion() -> void:
 	_check(bool(_st().get("foldComplete", false)), "fold reached completion via FoldNextButton")
 	_check(_btn("FoldNextButton").visible == false and _btn("ToLaunchButton").visible == true and not _btn("ToLaunchButton").disabled, "complete fold controls state")
 
+# 012-6: fault-injection env is cleared before every test so an early abort in
+# one test can never leave FOLDFLY_ALLOW_FAULT_INJECTION armed for later ones.
+func _run_test(test: Callable) -> void:
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+	await test.call()
+
 func _run() -> void:
 	await process_frame
 	print("FoldFly playthrough starting, save_dir=", save_dir)
 	await _fresh_main()
-	await _test_initial_home()
-	await _test_dart_full_flow()
-	await _test_replay_natural_end()
-	await _test_reopen_history_and_clear()
-	await _test_draft_lifecycle()
-	await _test_classic_planes()
-	await _test_all_planes_fold_and_mesh()
-	await _test_keyboard_and_invalid_actions()
-	await _test_flight_error_recovery_ui()
-	await _test_history_mesh_identity_ui()
-	await _test_fold_drag_undo_redo_ui()
-	await _test_fold_animation_and_auto_cancel_ui()
-	await _test_launch_trim_preview_charge_ui()
-	await _test_accessibility_focus_contrast_layout()
-	await _test_daily_ui()
-	await _test_persistence_fault_ui()
-	await _test_post_publish_corruption_ui()
-	await _test_pending_marker_accept_ui()
-	await _test_readonly_invalid_store_ui()
-	await _test_persistence_fail_closed_ui()
-	await _test_payload_validation_ui()
-	await _test_hundred_rounds()
-	await _test_corrupt_and_lock_main_level()
+	await _run_test(_test_initial_home)
+	await _run_test(_test_dart_full_flow)
+	await _run_test(_test_replay_natural_end)
+	await _run_test(_test_reopen_history_and_clear)
+	await _run_test(_test_draft_lifecycle)
+	await _run_test(_test_classic_planes)
+	await _run_test(_test_all_planes_fold_and_mesh)
+	await _run_test(_test_keyboard_and_invalid_actions)
+	await _run_test(_test_input_level_hit_regression)
+	await _run_test(_test_flight_error_recovery_ui)
+	await _run_test(_test_history_mesh_identity_ui)
+	await _run_test(_test_fold_drag_undo_redo_ui)
+	await _run_test(_test_fold_animation_and_auto_cancel_ui)
+	await _run_test(_test_launch_trim_preview_charge_ui)
+	await _run_test(_test_accessibility_focus_contrast_layout)
+	await _run_test(_test_daily_ui)
+	await _run_test(_test_persistence_fault_ui)
+	await _run_test(_test_post_publish_corruption_ui)
+	await _run_test(_test_pending_marker_accept_ui)
+	await _run_test(_test_readonly_invalid_store_ui)
+	await _run_test(_test_readonly_pending_recovery_ui)
+	await _run_test(_test_u07_u18_targeted_ui)
+	await _run_test(_test_persistence_fail_closed_ui)
+	await _run_test(_test_payload_validation_ui)
+	await _run_test(_test_hundred_rounds)
+	await _run_test(_test_corrupt_and_lock_main_level)
 	await _close_main()
 	var cleanup: Dictionary = SafeWorkspace.remove_tree(save_dir, _ws_real, _ws_token)
 	_check(bool(cleanup.get("ok", false)), "safe workspace cleanup removed only own marked playthrough root: " + str(cleanup.get("error", "")))
@@ -312,7 +403,7 @@ func _test_dart_full_flow() -> void:
 	st = _st()
 	_check(st.get("screen", "") == "flight" and _panel("FlightPanel").visible, "throw -> flight screen")
 	snap = _snap()
-	_check(bool(snap.get("play_active", true)) == true, "playback active on flight entry")
+	_check(snap.has("play_active") and typeof(snap.get("play_active")) == TYPE_BOOL and bool(snap.get("play_active")) == true, "playback active on flight entry (explicit bool field)")
 	_check(int(snap.get("flight_mesh", {}).get("vertices", 0)) == 58, "flight view carries real folded mesh")
 	_check(str(snap.get("play_revision", "")).contains("#s"), "flight samples token from session bridge")
 	_check(int(st.get("lastFlight", {}).get("sampleCount", 0)) == 76, "76 authoritative samples")
@@ -321,6 +412,8 @@ func _test_dart_full_flow() -> void:
 	await _set_slider("PlaybackSlider", 0.0)
 	snap = _snap()
 	var start_pose: Dictionary = snap.get("flight_pose", {})
+	_check(typeof(snap.get("flight_pose")) == TYPE_DICTIONARY and not start_pose.is_empty() and typeof(start_pose.get("pos")) == TYPE_VECTOR3, "flight pose present at 0% scrub")
+	var n_rows: int = main._play_rows.size() / ROW_WIDTH
 	if not start_pose.is_empty():
 		_near(float(start_pose["time"]), 0.0, 1e-9, "scrub 0% pose time = 0")
 		var p0: Vector3 = start_pose["pos"]
@@ -334,7 +427,8 @@ func _test_dart_full_flow() -> void:
 		var rows: PackedFloat64Array = main._play_rows
 		_check(rows.size() == 76 * ROW_WIDTH, "rows decoded from bridge chunk: %d" % rows.size())
 		_check(absf(rows[0]) == 0.0 and rows[2] == 1.5 and absf(rows[1]) == 0.0, "raw row 0 matches kernel launch")
-		var last_base := 75 * ROW_WIDTH
+		_check(rows.size() % ROW_WIDTH == 0 and rows.size() / ROW_WIDTH == n_rows and n_rows >= 2, "sample rows integral and at least 2: %d" % n_rows)
+		var last_base := (n_rows - 1) * ROW_WIDTH
 		_near(rows[last_base], DART_DURATION, 1e-12, "raw last sample t=duration")
 		_near(rows[last_base + 1], DART_DISTANCE, 1e-9, "raw last sample x=distance")
 		_near(rows[last_base + 2], 0.0, 1e-9, "raw last sample y=0")
@@ -351,7 +445,7 @@ func _test_dart_full_flow() -> void:
 	# Replay restarts from 0 and plays.
 	await _press("ReplayButton")
 	var replaying: Dictionary = _snap()
-	_check(bool(replaying.get("playing", false)) == true and float(replaying.get("play_time", 9.0)) < paused_time + 0.05, "replay restarts playhead")
+	_check(bool(replaying.get("playing", false)) == true and float(replaying.get("play_time", 9.0)) <= 0.08 and float(replaying.get("play_time", 9.0)) < paused_time, "replay resets playhead near 0 and restarts")
 	await _press("PauseButton")
 	# Scrub to 50%: pose must equal linear interpolation of kernel rows.
 	await _set_slider("PlaybackSlider", 50.0)
@@ -359,9 +453,10 @@ func _test_dart_full_flow() -> void:
 	var mid_pose: Dictionary = mid.get("flight_pose", {})
 	_check(absf(float(mid_pose.get("time", 0.0)) - DART_DURATION * 0.5) < 0.02, "scrub 50% time ≈ duration/2")
 	var rows2: PackedFloat64Array = main._play_rows
+	_check(rows2.size() == n_rows * ROW_WIDTH, "replay rows keep full sample buffer")
 	var want_t := DART_DURATION * 0.5
 	var lo := 0
-	while lo < 75 and rows2[(lo + 1) * ROW_WIDTH] < want_t:
+	while lo < n_rows - 1 and rows2[(lo + 1) * ROW_WIDTH] < want_t:
 		lo += 1
 	var t0 := rows2[lo * ROW_WIDTH]
 	var t1 := rows2[(lo + 1) * ROW_WIDTH]
@@ -494,8 +589,13 @@ func _test_draft_lifecycle() -> void:
 	for i in 3:
 		await _press("FoldNextButton")
 	_check(int(_st().get("step", 0)) == 3 and _st().get("planeId", "") == "suzanne", "suzanne draft at step 3")
+	var draft_save_path := save_dir.path_join("foldfly_save.json")
+	var draft_bytes_before := FileAccess.get_file_as_bytes(draft_save_path)
+	_check(draft_bytes_before.size() > 0 and FileAccess.get_file_as_string(draft_save_path).contains("suzanne"), "draft persisted to disk before close")
 	await _close_main()
+	_check(FileAccess.get_file_as_bytes(draft_save_path) == draft_bytes_before, "draft disk bytes unchanged after closing scene")
 	await _fresh_main()
+	_check(FileAccess.get_file_as_bytes(draft_save_path) == draft_bytes_before, "draft disk bytes unchanged on reopen")
 	_check(_panel("DraftBanner").visible, "draft banner visible after reopen")
 	var dl := _label("DraftLabel").text
 	_check(dl.contains("Suzanne") and dl.contains("3 / 11") and dl.contains("100 gsm"), "draft banner text: " + dl)
@@ -605,8 +705,16 @@ func _test_keyboard_and_invalid_actions() -> void:
 	await _set_slider("AngleSlider", 20.0)
 	await _set_slider("SpeedSlider", 15.0)
 	await _press("ThrowButton")
+	# T16: reject an invalid action while the flight is still active (in flight).
+	var bad_inflight: Dictionary = main._act({"type": "set_throw", "angle": 120.0})
+	_check(bad_inflight.get("ok", true) == false and str(bad_inflight.get("error", "")).contains("发射台"), "in-flight invalid action rejected by Go with explicit error: " + str(bad_inflight.get("error", "")))
+	_check(_st().get("screen", "") == "flight", "in-flight rejection keeps flight screen for recovery")
+	await _press("ReplayButton")
 	var old_rev: String = str(_snap().get("play_revision", ""))
+	_check(old_rev != "" and main.bridge.samples_chunk(0, 1, old_rev).size() > 0, "recovered flight has live samples before cancel")
 	await _press("CancelFlightButton")
+	_check(main.bridge.samples_meta().contains("\"ok\":false"), "cancel invalidates bridge samples_meta independently")
+	_check(main.bridge.samples_chunk(0, 1, old_rev).size() == 0, "cancel drops stale trajectory samples independently")
 	var bad: Dictionary = main._act({"type": "set_throw", "angle": 120.0})
 	_check(bad.get("ok", true) == false and str(bad.get("error", "")) != "", "invalid set_throw rejected")
 	_check(_status_text_contains("角度") and str(_snap().get("status_tone", "")) == "bad", "invalid action shows error notice")
@@ -626,6 +734,40 @@ func _test_keyboard_and_invalid_actions() -> void:
 	await _press("CancelFlightButton")
 	await _close_main()
 
+
+func _test_input_level_hit_regression() -> void:
+	await _fresh_main()
+	_check(_st().get("screen", "") == "home", "hit regression starts on home")
+	# A real mouse press/release through the viewport must hit-test and trigger
+	# the button handler (emit_signal bypass used by _press cannot catch layout
+	# or hit-rect regressions).
+	await _click_button("PlaneButton_dart")
+	_check(_st().get("screen", "") == "paper" and _st().get("planeId", "") == "dart", "real mouse click through viewport hits PlaneButton_dart: " + str(_st().get("screen", "")))
+	# Disabled button must ignore real mouse input.
+	var begin := _btn("BeginFoldButton")
+	_check(begin != null, "begin fold button exists")
+	begin.disabled = true
+	await process_frame
+	var center: Vector2 = begin.get_global_rect().get_center()
+	var down := InputEventMouseButton.new()
+	down.button_index = MOUSE_BUTTON_LEFT
+	down.pressed = true
+	down.position = center
+	down.global_position = center
+	main.get_viewport().push_input(down, true)
+	await process_frame
+	var up := InputEventMouseButton.new()
+	up.button_index = MOUSE_BUTTON_LEFT
+	up.pressed = false
+	up.position = center
+	up.global_position = center
+	main.get_viewport().push_input(up, true)
+	await process_frame
+	await process_frame
+	_check(_st().get("screen", "") == "paper", "disabled button ignores real mouse click")
+	begin.disabled = false
+	await _close_main()
+	await _reset_save_to_empty()
 
 func _drive_current_main(plane: String, paper: String, gsm: String, grade: String, angle: float, speed: float) -> void:
 	await _press("PlaneButton_" + plane)
@@ -755,9 +897,10 @@ func _test_history_mesh_identity_ui() -> void:
 	_check(lr != null and lr.disabled == true and lr.text == "只读", "legacy history replay button disabled/read-only")
 	_check(_label("HistoryTitle_0").text.contains("旧版只读"), "legacy row labelled read-only")
 	_check(_btn("ClearHistoryButton").disabled == true, "clear disabled when only legacy rows exist")
-	_check(FileAccess.get_file_as_string(save_path) == save_text, "loading legacy history does not rewrite save file")
+	_check(FileAccess.get_file_as_bytes(save_path) == save_text.to_utf8_buffer(), "loading legacy history does not rewrite save file")
 	await _press("BackFromHistoryButton")
 	await _close_main()
+	_check(FileAccess.get_file_as_bytes(save_path) == save_text.to_utf8_buffer(), "legacy save bytes unchanged after closing scene")
 	# Re-seed a clean save for the following tests.
 	var clean := {"schema": 1, "savedAt": "2026-12-24T03:00:00Z", "entries": {}}
 	var cf := FileAccess.open(save_path, FileAccess.WRITE)
@@ -777,6 +920,7 @@ func _test_hundred_rounds() -> void:
 	var rounds := 100
 	var t0 := Time.get_ticks_msec()
 	var ok := 0
+	var save_failed_rounds := 0
 	for i in rounds:
 		await _press("ThrowButton")
 		if _st().get("screen", "") != "flight":
@@ -784,6 +928,8 @@ func _test_hundred_rounds() -> void:
 		await _press("SkipButton")
 		if _st().get("screen", "") != "result":
 			break
+		if bool(_snap().get("save_failed", true)):
+			save_failed_rounds += 1
 		if i % 5 == 0:
 			await _press("ReplayLastButton")
 			await _press("CancelFlightButton")
@@ -791,13 +937,15 @@ func _test_hundred_rounds() -> void:
 			await _press("PlayAgainButton")
 		if _st().get("screen", "") != "launch":
 			break
+		if bool(_snap().get("save_failed", true)):
+			save_failed_rounds += 1
 		ok += 1
 	var elapsed := Time.get_ticks_msec() - t0
 	var st := _st()
 	_check(ok == rounds, "100 repeated throw/settle/play-again rounds completed (%d)" % ok)
 	_check(int(st.get("history", []).size()) == 20, "history capped at 20 after 100 rounds")
 	_check(st.get("screen", "") == "launch", "back on launch after 100 rounds")
-	_check(bool(_snap().get("save_failed", true)) == false, "no save failures during 100 rounds")
+	_check(save_failed_rounds == 0 and bool(_snap().get("save_failed", true)) == false, "no save failures in any of the 100 rounds (accumulated=%d)" % save_failed_rounds)
 	var save_size := FileAccess.get_file_as_string(save_dir.path_join("foldfly_save.json")).length()
 	print("STRESS 100 rounds elapsed_ms=%d history=%d save_bytes=%d" % [elapsed, int(st.get("history", []).size()), save_size])
 	_check(save_size > 1000 and save_size < 4 * 1024 * 1024, "save file size sane: %d" % save_size)
@@ -869,10 +1017,20 @@ func _test_corrupt_and_lock_main_level() -> void:
 	var sf := FileAccess.open(stop, FileAccess.WRITE)
 	sf.store_string("go")
 	sf.close()
-	OS.delay_msec(250)
-	# 3. After holder releases, a fresh main acquires the lock and can save.
-	await _fresh_main()
-	_check(bool(_snap().get("read_only", true)) == false, "lock acquired after holder exit")
+	# Poll reopening until the holder has released the OS lock (no fixed sleep).
+	var released := false
+	var release_deadline := Time.get_ticks_msec() + 5000
+	var attempts := 0
+	while Time.get_ticks_msec() < release_deadline and attempts < 250:
+		attempts += 1
+		await _fresh_main()
+		if bool(_snap().get("read_only", true)) == false:
+			released = true
+			break
+		await _close_main()
+		OS.delay_msec(20)
+	_check(released, "lock acquired after holder exit (polled %d attempts)" % attempts)
+	# 3. A fresh writable main can save after the holder released the lock.
 	await _press("PlaneButton_dart")
 	await _press("BeginFoldButton")
 	_check(_st().get("screen", "") == "fold" and _panel("FoldPanel").visible, "writable after lock released")
@@ -1012,7 +1170,11 @@ func _test_fold_drag_undo_redo_ui() -> void:
 	var adj: Dictionary = _st().get("adjustments", {})
 	_check(adj.has("2:0"), "sub-op miss stored as real crease offset key 2:0: " + str(adj.keys()))
 	var digest_with_adj := str(_snap().get("fold_layers_report", {}).get("digest", ""))
-	_check(digest_with_adj.length() == 64, "digest available after adjusted fold")
+	_check(_is_hex64(digest_with_adj), "digest available after adjusted fold")
+	var no_adj_req := {"planeId": str(_st().get("planeId", "")), "paperId": str(_st().get("paperId", "")), "upToStep": int(_st().get("step", 0)), "subOp": int(_st().get("subOp", 0))}
+	var no_adj_state := _json_local(str(main.bridge.fold_state(JSON.stringify(no_adj_req))))
+	var no_adj_digest := str(no_adj_state.get("digest", ""))
+	_check(no_adj_state.get("ok", false) == true and _is_hex64(no_adj_digest) and no_adj_digest != digest_with_adj, "crease offset changes real Go geometry digest vs no-offset baseline (%s vs %s)" % [no_adj_digest, digest_with_adj])
 	# 7) Undo removes the offset sub-op; redo restores cursor + offset + digest.
 	await _press("FoldUndoButton")
 	_check(int(_st().get("subOp", -1)) == 0 and not (_st().get("adjustments", {}) as Dictionary).has("2:0"), "undo reverts subOp and drops its offset")
@@ -1067,10 +1229,8 @@ func _test_fold_animation_and_auto_cancel_ui() -> void:
 	await create_timer(0.32).timeout
 	var mid_prog := float(_snap().get("fold_anim_progress", 0.0))
 	_check(mid_prog > 0.15 and mid_prog < 0.85, "animation progress mid-way: %.2f" % mid_prog)
-	var waited := 0
-	while bool(_snap().get("fold_animating", false)) and waited < 1800:
+	while bool(_snap().get("fold_animating", false)) and Time.get_ticks_msec() - t0 < 2500:
 		await process_frame
-		waited += 10
 	var elapsed := Time.get_ticks_msec() - t0
 	_check(bool(_snap().get("fold_animating", true)) == false, "animation completes")
 	_check(elapsed >= 650 and elapsed <= 1300, "800ms animation real duration ~0.8s: %d ms" % elapsed)
@@ -1146,8 +1306,9 @@ func _test_launch_trim_preview_charge_ui() -> void:
 	var rec: Dictionary = _json_local(str(_snap_entries().get("foldfly-flight-history-v1-f6-a7", "{}"))).get("records", [])[0]
 	_check(float(rec.get("trim", {}).get("dihedralLeft", 0)) == 10.0 and float(rec.get("trim", {}).get("winglet", 0)) == 15.0, "history record freezes trim")
 	await _press("HistoryFromResultButton")
+	var trim_before_replay: Dictionary = (_st().get("trim", {}) as Dictionary).duplicate()
 	await _press("HistoryReplay_0")
-	_check(float(_st().get("trim", {}).get("winglet", 0)) == 15.0, "history replay restores frozen trim")
+	_check(float(_st().get("trim", {}).get("winglet", 0)) == 15.0 and _st().get("trim", {}) == trim_before_replay, "history replay restores frozen trim and keeps active trim unchanged")
 	await _press("PauseButton")
 	await _set_slider("PlaybackSlider", 100.0)
 	var ep: Vector3 = (_snap().get("flight_pose", {}) as Dictionary).get("pos", Vector3.ZERO)
@@ -1226,6 +1387,10 @@ func _test_accessibility_focus_contrast_layout() -> void:
 	await _close_main()
 
 func _sha_file(path: String) -> String:
+	# 012-4 #5: a missing/unreadable file must never hash as empty bytes and
+	# compare equal to another missing file.
+	if not FileAccess.file_exists(path):
+		return "missing:" + path
 	var ctx := HashingContext.new()
 	ctx.start(HashingContext.HASH_SHA256)
 	ctx.update(FileAccess.get_file_as_bytes(path))
@@ -1303,6 +1468,8 @@ func _test_persistence_fault_ui() -> void:
 	_check(str(snap.get("error", "")) == "" and p.get("status", "") == "unconfirmed" and p.get("published", false) and p.get("needs_recovery", false) and p.get("frozen", false), "UI gets structured unconfirmed persistence without rollback error: " + str(p))
 	_check(_status_text_contains("回读") and str(snap.get("status_tone", "")) == "warn", "unconfirmed read-back warning shown: " + str(snap.get("status", "")))
 	_check(main_sha == str(p.get("main_sha256", "")) and bak_sha == str(p.get("backup_sha256", "")) and bak_sha == pre_settle_sha, "unconfirmed UI hashes match disk; backup = pre-settle main")
+	_check(_is_hex64(main_sha) and _is_hex64(bak_sha) and _is_hex64(str(p.get("entries_digest", ""))) and _is_hex64(str(p.get("main_sha256", ""))) and _is_hex64(str(p.get("backup_sha256", ""))), "unconfirmed persistence carries non-empty 64-hex hashes/digest")
+
 	var disk_doc := _json_local(_read_text(main_path))
 	var hist := _json_local(str(disk_doc.get("entries", {}).get("foldfly-flight-history-v1-f6-a7", "{}")))
 	_check(int(hist.get("records", []).size()) == 1, "real disk main holds published record")
@@ -1341,6 +1508,7 @@ func _test_persistence_fault_ui() -> void:
 	var rp: Dictionary = snap.get("persistence", {})
 	_check(str(snap.get("error", "")) == "" and not bool(snap.get("persist_frozen", true)) and not bool(snap.get("reload_button_visible", true)) and not bool(snap.get("frozen_badge_visible", true)), "successful reload clears frozen UI/badges/button")
 	_check(rp.get("status", "") == "recovered" and rp.get("recovered", false) and rp.get("ok", false) and rp.get("entries_digest", "") == str(frozen_p.get("entries_digest", "")), "UI gets structured recovered persistence + digest")
+	_check(_is_hex64(str(rp.get("entries_digest", ""))) and _is_hex64(str(rp.get("main_sha256", ""))) and _is_hex64(str(rp.get("backup_sha256", ""))) and str(rp.get("main_sha256", "")) == _sha_file(main_path), "recovered persistence carries real 64-hex digests/hashes matching disk")
 	_check(_status_text_contains("核对摘要一致") and str(snap.get("status_tone", "")) == "good", "recovery notice shown as good: " + str(snap.get("status", "")))
 	_check(int(_st().get("history", []).size()) == 1, "history still 1 after recovery")
 	# Replay the pending second flight from authoritative session samples, then settle → real confirmed save (history 2).
@@ -1354,6 +1522,7 @@ func _test_persistence_fault_ui() -> void:
 	_check(p2.get("status", "") == "saved" and p2.get("confirmed", false) and not bool(snap.get("persist_frozen", true)), "post-recovery save structured saved+confirmed")
 	var main2_sha := _sha_file(main_path)
 	_check(main2_sha != main_sha and _sha_file(bak_path) == main_sha, "post-recovery save rotated prior unconfirmed main into backup")
+	_check(_is_hex64(str(p2.get("entries_digest", ""))) and _is_hex64(str(p2.get("main_sha256", ""))) and str(p2.get("main_sha256", "")) == main2_sha and str(p2.get("backup_sha256", "")) == main_sha, "post-recovery saved persistence carries real hashes/digest")
 	var disk2 := _json_local(_read_text(main_path))
 	var recs2: Array = _json_local(str(disk2.get("entries", {}).get("foldfly-flight-history-v1-f6-a7", "{}"))).get("records", [])
 	_check(recs2.size() == 2 and str(recs2[0].get("id", "")) != str(recs2[1].get("id", "")), "disk main holds 2 unique record ids")
@@ -1366,6 +1535,25 @@ func _test_persistence_fault_ui() -> void:
 	# Restart the app scene: state reloads from disk with 2 unique records.
 	await _fresh_main()
 	_check(_st().get("screen", "") == "home" and int(_st().get("history", []).size()) == 2, "restart loads 2 records from disk")
+	var restart_recs: Array = _st().get("history", [])
+	var disk_restart: Array = _json_local(str(_json_local(_read_text(main_path)).get("entries", {}).get("foldfly-flight-history-v1-f6-a7", "{}"))).get("records", [])
+	_check(disk_restart.size() == 2 and restart_recs.size() == 2, "restart history and disk records both 2")
+	if disk_restart.size() == 2 and restart_recs.size() == 2:
+		var same_ids := true
+		var same_content := true
+		for i in 2:
+			var dr: Dictionary = disk_restart[i]
+			var rr: Dictionary = restart_recs[i]
+			if str(dr.get("id", "")) == "" or str(dr.get("id", "")) != str(rr.get("id", "")):
+				same_ids = false
+			for field in ["planeId", "paperId", "grade", "createdAt"]:
+				if str(dr.get(field, "")) != str(rr.get(field, "")):
+					same_content = false
+			for field in ["distance", "duration", "height", "drift", "gsm"]:
+				if float(dr.get(field, -1)) != float(rr.get(field, -2)):
+					same_content = false
+		_check(same_ids, "restart history ids match disk records one-to-one")
+		_check(same_content, "restart history content matches disk records")
 	await _press("HistoryButton")
 	_check(main.find_child("HistoryReplay_0", true, false) != null and main.find_child("HistoryReplay_1", true, false) != null, "restarted history shows 2 rows")
 	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
@@ -1497,13 +1685,14 @@ func _test_post_publish_corruption_ui() -> void:
 	_check(p.get("status", "") == "unconfirmed" and p.get("published", false) and not p.get("confirmed", true) and p.get("needs_recovery", false) and p.get("frozen", false), "postpub ui structured unconfirmed persistence")
 	_check(_status_text_contains("回读") and str(snap.get("status_tone", "")) == "warn", "postpub ui shows read-back warning: " + str(snap.get("status", "")))
 	_check(_sha_file(bak_path) == pre_main_sha and str(p.get("backup_sha256", "")) == pre_main_sha, "postpub ui backup is previous valid main")
-	_check(str(p.get("main_sha256", "")) == _sha_file(main_path) and str(p.get("entries_digest", "")) != "", "postpub ui hashes/digest match real disk")
+	_check(_is_hex64(str(p.get("main_sha256", ""))) and _is_hex64(str(p.get("backup_sha256", ""))) and _is_hex64(str(p.get("entries_digest", ""))) and str(p.get("main_sha256", "")) == _sha_file(main_path) and str(p.get("backup_sha256", "")) == pre_main_sha, "postpub ui carries non-empty 64-hex hashes/digest matching real disk")
 	var saves_before := int(snap.get("save_count", 0))
+	var corrupt_bytes := FileAccess.get_file_as_bytes(main_path)
 	await _press("FoldNextButton")
 	snap = _snap()
 	_check(_status_text_contains("冻结") and str(snap.get("status_tone", "")) == "bad" and int(_st().get("step", -1)) == 2, "postpub ui second dirty action rejected frozen and rolled back")
 	_check(bool(snap.get("persist_frozen", false)) and int(snap.get("save_count", 0)) == saves_before, "postpub ui no retry/save counted")
-	_check(_read_text(main_path) == corrupt_raw and _sha_file(bak_path) == pre_main_sha, "postpub ui frozen rejection left disk untouched")
+	_check(FileAccess.get_file_as_bytes(main_path) == corrupt_bytes and _sha_file(bak_path) == pre_main_sha, "postpub ui frozen rejection left disk bytes untouched")
 	await _press("FoldNextButton") # frozen again before reload check (button still enabled; Go refuses)
 	await _press("ReloadStoreButton")
 	snap = _snap()
@@ -1528,11 +1717,18 @@ func _test_post_publish_corruption_ui() -> void:
 	await _press("AcceptCurrentStoreButton")
 	snap = _snap()
 	_check(str(snap.get("store_choice_armed", "")) == "accept" and _btn("AcceptCurrentStoreButton").text.contains("再次点击确认"), "postpub ui accept current requires explicit second click")
-	_check(_read_text(main_path) == corrupt_raw and bool(snap.get("persist_frozen", false)), "postpub ui first accept click changed nothing")
+	# U12: frozen metadata change (different digest) disarms a pending confirmation.
+	main._apply_persistence({"persistence": {"status": "unconfirmed", "ok": false, "confirmed": false, "needs_recovery": true, "frozen": true, "entries_digest": "1111111111111111111111111111111111111111111111111111111111111111", "error": "changed"}, "persistFrozen": true, "needsRecovery": true})
+	_check(str(_snap().get("store_choice_armed", "")) == "" and _btn("AcceptCurrentStoreButton").text == "接受当前主档", "U12 frozen metadata change resets armed store choice")
+	main._apply_persistence({"persistence": p, "persistFrozen": true, "needsRecovery": true})
+	snap = _snap()
+	_check(str(snap.get("store_choice_armed", "")) == "", "U12 armed choice remains reset after metadata restored")
+	_check(_read_text(main_path) == corrupt_raw and bool(snap.get("persist_frozen", false)), "postpub ui re-arm accept click changed nothing")
 	await _press("AcceptCurrentStoreButton")
 	snap = _snap()
 	_check(_status_text_contains("解析") and bool(snap.get("persist_frozen", false)) and _read_text(main_path) == corrupt_raw, "postpub ui accept current refuses corrupt main and stays frozen")
 	# Restore verified backup requires two clicks, then reloads session home.
+	var saves_after_restart := int(_snap().get("save_count", -1))
 	await _press("RestoreBackupStoreButton")
 	snap = _snap()
 	_check(str(snap.get("store_choice_armed", "")) == "restore" and _btn("RestoreBackupStoreButton").text.contains("再次点击确认"), "postpub ui restore backup requires explicit second click")
@@ -1549,7 +1745,7 @@ func _test_post_publish_corruption_ui() -> void:
 	dd.list_dir_begin()
 	var fnm := dd.get_next()
 	while fnm != "":
-		if fnm.begins_with("foldfly_save.conflict-") and _read_text(save_dir.path_join(fnm)) == corrupt_raw:
+		if fnm.begins_with("foldfly_save.conflict-") and FileAccess.get_file_as_bytes(save_dir.path_join(fnm)) == corrupt_bytes:
 			conflict_ok = true
 		if fnm.begins_with("foldfly_save.pending-restored-"):
 			resolved_ok = true
@@ -1559,7 +1755,10 @@ func _test_post_publish_corruption_ui() -> void:
 	await _press("PlaneButton_dart")
 	await _press("BeginFoldButton")
 	snap = _snap()
-	_check(_st().get("screen", "") == "fold" and not bool(snap.get("persist_frozen", true)) and int(snap.get("save_count", 0)) >= 1, "postpub ui save works again after explicit restore backup")
+	_check(_st().get("screen", "") == "fold" and not bool(snap.get("persist_frozen", true)) and int(snap.get("save_count", -1)) == saves_after_restart + 1, "postpub ui save works again after explicit restore backup (one new confirmed save: %d -> %d)" % [saves_after_restart, int(snap.get("save_count", -1))])
+	await _close_main()
+	await _fresh_main()
+	_check(_st().get("screen", "") == "home" and _panel("DraftBanner").visible, "postpub ui reopen reads the save persisted after restore backup")
 	await _close_main()
 	await _reset_save_to_empty()
 	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
@@ -1600,7 +1799,7 @@ func _test_pending_marker_accept_ui() -> void:
 	snap = _snap()
 	_check(_st().get("screen", "") == "home" and not bool(snap.get("persist_frozen", true)) and not bool(snap.get("accept_button_visible", true)), "accept ui second click accepts and unfreezes")
 	_check(_status_text_contains("接受经校验的当前主档") and str(snap.get("status_tone", "")) == "good", "accept ui shows good accept notice: " + str(snap.get("status", "")))
-	_check(_sha_file(main_path) == ext_sha and _sha_file(bak_path) == bak_sha, "accept ui kept external main + backup bytes unchanged")
+	_check(_sha_file(main_path) == ext_sha and _sha_file(bak_path) == bak_sha and _is_hex64(ext_sha) and _is_hex64(bak_sha), "accept ui kept external main + backup bytes unchanged (full 64-hex SHA)")
 	_check(not FileAccess.file_exists(save_dir.path_join("foldfly_save.pending.json")), "accept ui cleared durable marker")
 	var resolved_ok := false
 	var dd := DirAccess.open(save_dir)
@@ -1612,9 +1811,15 @@ func _test_pending_marker_accept_ui() -> void:
 		fnm = dd.get_next()
 	dd.list_dir_end()
 	_check(resolved_ok, "accept ui archived resolved marker evidence")
+	var ext_save_bytes := FileAccess.get_file_as_bytes(main_path)
+	var ext_save_sha := _sha_text(ext_save_bytes.get_string_from_utf8())
 	await _press("PlaneButton_dart")
 	await _press("BeginFoldButton")
+	await _press("FoldNextButton")
 	_check(_st().get("screen", "") == "fold" and not bool(_snap().get("persist_frozen", true)), "accept ui save works after accept")
+	_check(FileAccess.get_file_as_bytes(main_path) != ext_save_bytes and _sha_file(main_path) != ext_save_sha, "accept ui subsequent save wrote new main bytes")
+	await _fresh_main()
+	_check(_st().get("screen", "") == "home" and _panel("DraftBanner").visible, "accept ui reopen reads the persisted save")
 	await _close_main()
 	await _reset_save_to_empty()
 	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
@@ -1645,6 +1850,125 @@ func _test_readonly_invalid_store_ui() -> void:
 	await _close_main()
 	await _reset_save_to_empty()
 
+# v0.7.3 F01 helper: deterministic fingerprint of every file in a directory
+# (sorted name:sha256), used to prove read-only UI actions never mutate disk.
+func _dir_fingerprint(dir: String) -> String:
+	var names: Array = []
+	var dd := DirAccess.open(dir)
+	if dd == null:
+		return "<unreadable>"
+	dd.list_dir_begin()
+	var fnm := dd.get_next()
+	while fnm != "":
+		if fnm != "." and fnm != "..":
+			names.append(fnm)
+		fnm = dd.get_next()
+	dd.list_dir_end()
+	names.sort()
+	var parts: Array = []
+	for n in names:
+		var p := dir.path_join(str(n))
+		if DirAccess.dir_exists_absolute(p):
+			parts.append(str(n) + ":<dir>")
+		elif SafeWorkspace._is_link(p):
+			parts.append(str(n) + ":<link>")
+		else:
+			var bytes := FileAccess.get_file_as_bytes(p)
+			if bytes.size() == 0:
+				parts.append(str(n) + ":" + "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+			else:
+				parts.append(str(n) + ":" + _sha_file(p))
+	return "|".join(parts)
+
+# v0.7.3 F01 UI acceptance: a competing process holds the OS lock with a real
+# durable pending marker; the main scene opens read-only. All three recovery
+# buttons must be visible but disabled, clicking them (and direct session
+# actions) must be refused read-only without changing a single byte, and only
+# after the holder exits may the holder instance explicitly reload and recover.
+func _test_readonly_pending_recovery_ui() -> void:
+	await _close_main()
+	var sub := save_dir.path_join("readonly_pending")
+	DirAccess.make_dir_recursive_absolute(sub)
+	var ctl := save_dir.path_join("readonly_ctl")
+	DirAccess.make_dir_recursive_absolute(ctl)
+	OS.set_environment("FOLDFLY_SAVE_DIR", sub)
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "1")
+	var script_path := ProjectSettings.globalize_path("res://tests/lock_holder.gd")
+	var project_path := ProjectSettings.globalize_path("res://")
+	var ready := ctl.path_join("ready")
+	var stop := ctl.path_join("stop")
+	var pid := OS.create_process(OS.get_executable_path(), ["--headless", "--path", project_path, "--script", script_path, "--", sub, ready, stop, "pending"])
+	_check(pid > 0, "readonly pending ui spawned lock holder with pending marker")
+	if pid > 0 and _poll_file(ready, 12000):
+		var info := _json_local(_read_text(ready))
+		_check(info.get("locked", false) == true and info.get("mode", "") == "pending" and info.get("seed_ok", false) == true and info.get("hook_ok", false) == true and info.get("pending_ok", true) == false and info.get("pending_status", "") == "unconfirmed" and info.get("pending_frozen", false) == true, "readonly pending ui holder holds lock with real pending marker: " + str(info))
+		var main_path := sub.path_join("foldfly_save.json")
+		var bak_path := sub.path_join("foldfly_save.json.bak")
+		var marker_path := sub.path_join("foldfly_save.pending.json")
+		_check(FileAccess.file_exists(main_path) and FileAccess.file_exists(bak_path) and FileAccess.file_exists(marker_path), "readonly pending ui holder left main + backup + durable marker")
+		var fp_before := _dir_fingerprint(sub)
+		await _fresh_main()
+		var snap := _snap()
+		_check(bool(snap.get("read_only", false)) == true and bool(snap.get("persist_frozen", false)) == true, "readonly pending ui contender starts read-only and frozen: " + str(snap.get("status", "")))
+		_check(_label("ReadOnlyBadge").visible and bool(snap.get("frozen_badge_visible", false)), "readonly pending ui shows read-only + frozen badges")
+		_check(bool(snap.get("reload_button_visible", false)) and bool(snap.get("accept_button_visible", false)) and bool(snap.get("restore_button_visible", false)), "readonly pending ui shows all three recovery buttons")
+		var rb := _btn("ReloadStoreButton")
+		var ab := _btn("AcceptCurrentStoreButton")
+		var rsb := _btn("RestoreBackupStoreButton")
+		_check(rb != null and ab != null and rsb != null and rb.disabled and ab.disabled and rsb.disabled, "readonly pending ui disables all three recovery buttons")
+		_check(_status_text_contains("只读") and _status_text_contains("冻结"), "readonly pending ui notice states read-only + frozen: " + str(snap.get("status", "")))
+		var saves_before := int(snap.get("save_count", -1))
+		rb.emit_signal("pressed")
+		ab.emit_signal("pressed")
+		rsb.emit_signal("pressed")
+		await process_frame
+		await process_frame
+		snap = _snap()
+		_check(str(snap.get("store_choice_armed", "x")) == "" and int(snap.get("save_count", -1)) == saves_before and bool(snap.get("persist_frozen", false)) and bool(snap.get("read_only", false)), "readonly pending ui disabled button signals are inert")
+		_check(_dir_fingerprint(sub) == fp_before, "readonly pending ui disabled button clicks left directory bytes unchanged")
+		var act_reload: Dictionary = main._act({"type": "reload_store"})
+		_check(act_reload.get("ok", true) == false and str(act_reload.get("error", "")).contains("只读"), "readonly pending ui direct reload_store refused read-only: " + str(act_reload.get("error", "")))
+		snap = _snap()
+		var p: Dictionary = snap.get("persistence", {})
+		_check(str(p.get("status", "")) == "read_only" and bool(p.get("frozen", false)) and bool(p.get("needs_recovery", false)) and bool(snap.get("persist_frozen", false)), "readonly pending ui surfaces structured read_only + frozen outcome: " + str(p))
+		_check(act_reload.get("recovered", false) == false and act_reload.get("confirmed", false) == false and act_reload.get("saved", false) == false, "readonly pending ui refusal never claims recovered/confirmed/saved")
+		for act_type in ["accept_store", "restore_backup_store"]:
+			var r2: Dictionary = main._act({"type": act_type})
+			_check(r2.get("ok", true) == false and str(r2.get("error", "")).contains("只读"), "readonly pending ui direct " + act_type + " refused read-only")
+		_check(_dir_fingerprint(sub) == fp_before, "readonly pending ui direct recovery refusals left directory bytes unchanged")
+		_check(bool(_snap().get("persist_frozen", false)) and _btn("ReloadStoreButton").disabled, "readonly pending ui stays frozen with disabled buttons after refusals")
+		await _close_main()
+		# Holder exits cleanly and releases the lock; the holder-side instance
+		# (now owning the lock) may explicitly reload and lift the freeze.
+		_write_text(stop, "go")
+		_check(_poll_file(stop + ".result", 8000), "readonly pending ui holder finished cleanly")
+		var wait_ms := 0
+		while wait_ms < 5000 and _pid_running(pid):
+			await process_frame
+			OS.delay_msec(20)
+			wait_ms += 20
+		_check(not _pid_running(pid), "readonly pending ui holder exited")
+		await _fresh_main()
+		snap = _snap()
+		_check(not bool(snap.get("read_only", true)) and bool(snap.get("persist_frozen", false)) and not _btn("ReloadStoreButton").disabled, "readonly pending ui holder release: opens writable and frozen")
+		await _press("ReloadStoreButton")
+		snap = _snap()
+		_check(not bool(snap.get("persist_frozen", true)) and str(snap.get("persistence", {}).get("status", "")) == "recovered", "readonly pending ui holder explicit reload recovers and unfreezes")
+		_check(_status_text_contains("重新加载") or _status_text_contains("恢复"), "readonly pending ui shows good recovery notice: " + str(snap.get("status", "")))
+		var save_count_before := int(_snap().get("save_count", -1))
+		await _press("PlaneButton_dart")
+		await _press("BeginFoldButton")
+		_check(_st().get("screen", "") == "fold" and not bool(_snap().get("persist_frozen", true)) and int(_snap().get("save_count", -1)) == save_count_before + 1, "readonly pending ui holder can save again after confirmed recovery")
+		await _close_main()
+	else:
+		_check(false, "readonly pending ui holder did not become ready")
+		if pid > 0:
+			OS.kill(pid)
+	OS.set_environment("FOLDFLY_SAVE_DIR", save_dir)
+	OS.set_environment("FOLDFLY_ALLOW_FAULT_INJECTION", "")
+	await _reset_save_to_empty()
+	print("READONLY pending recovery UI checks ok")
+
 # M7 UI: persistence confirmation must fail closed on missing/contradictory
 # response fields; only a fully confirmed recovered outcome clears the freeze.
 func _test_persistence_fail_closed_ui() -> void:
@@ -1670,6 +1994,44 @@ func _test_persistence_fail_closed_ui() -> void:
 	var good_digest := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	main._apply_persistence({"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": ""}, "persistFrozen": false, "needsRecovery": false})
 	_check(not bool(main._persist_frozen), "UI clears freeze only on fully confirmed recovered outcome")
+	# U12: "saved" must also require valid state dict + valid 64-hex digest to unfreeze.
+	var saved_good_digest := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": {"status": "saved", "ok": true, "confirmed": true, "entries_digest": saved_good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false})
+	_check(not bool(main._persist_frozen), "U12 saved unfreezes only with valid state dict + 64-hex digest")
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": {"status": "saved", "ok": true, "confirmed": true, "entries_digest": saved_good_digest, "error": ""}, "persistFrozen": false, "needsRecovery": false})
+	_check(bool(main._persist_frozen), "U12 saved without state dict keeps freeze")
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": {"status": "saved", "ok": true, "confirmed": true, "entries_digest": "", "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false})
+	_check(bool(main._persist_frozen), "U12 saved with empty digest keeps freeze")
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": {"status": "saved", "ok": true, "confirmed": true, "entries_digest": "xyz", "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false})
+	_check(bool(main._persist_frozen), "U12 saved with non-hex digest keeps freeze")
+	main._persist_frozen = true
+	main._apply_persistence({"persistence": {"status": "saved", "ok": true, "confirmed": true, "entries_digest": saved_good_digest, "error": ""}, "state": "not-a-dict", "persistFrozen": false, "needsRecovery": false})
+	_check(bool(main._persist_frozen), "U12 saved with non-dict state keeps freeze")
+	# T18: single-variable mutation of every confirmation field must stay frozen.
+	var good_base := {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false}
+	main._persist_frozen = true
+	main._apply_persistence(good_base)
+	_check(not bool(main._persist_frozen), "T18 fully confirmed recovered baseline unfreezes")
+	var mutations := {
+		"ok_false": {"persistence": {"status": "recovered", "ok": false, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"recovered_false": {"persistence": {"status": "recovered", "ok": true, "recovered": false, "confirmed": true, "entries_digest": good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"confirmed_false": {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": false, "entries_digest": good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"status_wrong": {"persistence": {"status": "saved", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"error_present": {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": "boom"}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"digest_empty": {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": "", "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"digest_bad": {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": "not-hex", "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"frozen_flag": {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": "", "frozen": true}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": false},
+		"top_frozen": {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": true, "needsRecovery": false},
+		"needs_recovery": {"persistence": {"status": "recovered", "ok": true, "recovered": true, "confirmed": true, "entries_digest": good_digest, "error": ""}, "state": {"screen": "home"}, "persistFrozen": false, "needsRecovery": true},
+	}
+	for label in mutations:
+		main._persist_frozen = true
+		main._apply_persistence(mutations[label])
+		_check(bool(main._persist_frozen), "T18 single-field mutation keeps freeze: " + label)
 	main._persist_frozen = false
 	main._save_warning = ""
 	main._reset_store_choice()
@@ -1704,3 +2066,412 @@ func _test_payload_validation_ui() -> void:
 	_check(not bool(mp_digest.get("ok", true)) and str(mp_digest.get("error", "")).contains("摘要"), "mesh payload rejects geometry digest mismatch")
 	await _close_main()
 	await _reset_save_to_empty()
+
+func _mouse_button_at(pos: Vector2, pressed: bool) -> InputEventMouseButton:
+	var ev := InputEventMouseButton.new()
+	ev.button_index = MOUSE_BUTTON_LEFT
+	ev.pressed = pressed
+	ev.position = pos
+	ev.global_position = pos
+	return ev
+
+func _mouse_motion_at(pos: Vector2) -> InputEventMouseMotion:
+	var ev := InputEventMouseMotion.new()
+	ev.position = pos
+	ev.global_position = pos
+	return ev
+
+# v0.7.3 M10.3: named red→green regressions for U07–U11 and U13–U18 (U12/T18
+# stay untouched in _test_persistence_fail_closed_ui). Each check is prefixed
+# with its U ID so a baseline run (pre-fix scripts) shows the exact failing IDs.
+func _test_u07_u18_targeted_ui() -> void:
+	await _u07_u10_view()
+	await _u17_u18_canvas()
+	await _u11_session_strict()
+	await _u13_home_fold()
+	await _u14_fold_guards()
+	await _u15_flight_recovery()
+	await _u16_catalog_mesh()
+	await _u18_slider_labels()
+	await _close_main()
+	await _reset_save_to_empty()
+	print("U07-U18 targeted UI checks ok")
+
+func _u07_u10_view() -> void:
+	var FV = load("res://scripts/flight_view_3d.gd")
+	var view = FV.new()
+	root.add_child(view)
+	await process_frame
+	await process_frame
+	view.showcase()
+	var fwd: Vector3 = view.plane_forward()
+	# 008-2 #2: plane_forward/plane_up are unit directions; the 4× display
+	# scale lives on the basis axes.
+	_near(fwd.length(), 1.0, 1e-3, "U07 plane_forward is unit length")
+	_near(view.plane_up().length(), 1.0, 1e-3, "U07 plane_up is unit length")
+	_near(view._plane.basis.x.length(), 4.0, 1e-3, "U07 showcase basis keeps 4x visual scale (forward axis length)")
+	_near(view._plane.scale.x, 4.0, 1e-3, "U07 showcase plane.scale.x == 4")
+	var rows := PackedFloat64Array()
+	rows.resize(28)
+	rows[0] = 0.0; rows[1] = 0.0; rows[2] = 1.5; rows[3] = 0.0
+	rows[14] = 1.0; rows[15] = 5.0; rows[16] = 1.2; rows[17] = 0.0
+	rows[18] = 0.1; rows[19] = 0.05; rows[20] = 0.02
+	rows[21] = 5.0; rows[22] = -0.3; rows[23] = 0.0
+	rows[24] = 0.0; rows[25] = 1.0
+	var r8 = view.set_flight(rows, 14, "rev-u08", 1.0)
+	_check(typeof(r8) == TYPE_DICTIONARY and bool(r8.get("ok", false)) == true and view.flight_revision() == "rev-u08" and view.sample_count() == 2, "U08 valid 14-wide rows accepted")
+	view.set_time(0.5)
+	_near(view.plane_forward().length(), 1.0, 1e-3, "U07 flight pose forward stays unit length")
+	_near(view._plane.basis.x.length(), 4.0, 1e-3, "U07 flight pose basis keeps 4x visual scale")
+	var bad_w = view.set_flight(rows, 13, "rev-bad-w", 1.0)
+	_check(typeof(bad_w) == TYPE_DICTIONARY and bad_w.get("ok", true) == false, "U08 mismatched row_width rejected")
+	_check(view.flight_revision() == "rev-u08" and view.sample_count() == 2, "U08 rejected row_width does not pollute prior flight")
+	var bad_partial = view.set_flight(rows.slice(0, 17), 14, "rev-bad-p", 1.0)
+	_check(typeof(bad_partial) == TYPE_DICTIONARY and bad_partial.get("ok", true) == false and view.flight_revision() == "rev-u08" and view.sample_count() == 2, "U08 partial trailing row rejected without pollution")
+	# U09: malformed mesh buffers are rejected and keep the previous valid mesh.
+	var verts := PackedFloat64Array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+	var norms := PackedFloat64Array([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+	var idx := PackedInt32Array([0, 1, 2])
+	var m_good: Dictionary = view.apply_mesh(verts, norms, idx, "tok-good")
+	_check(bool(m_good.get("ok", false)) == true and view.mesh_token() == "tok-good" and int(view.mesh_summary().get("vertices", 0)) == 3, "U09 valid mesh accepted")
+	var m_norm: Dictionary = view.apply_mesh(verts, PackedFloat64Array([0.0, 0.0, 1.0]), idx, "tok-bad-norm")
+	_check(m_norm.get("ok", true) == false and view.mesh_token() == "tok-good" and int(view.mesh_summary().get("triangles", 0)) == 1, "U09 normals length mismatch rejected, old mesh kept")
+	var m_idxlen: Dictionary = view.apply_mesh(verts, norms, PackedInt32Array([0, 1]), "tok-bad-idxlen")
+	_check(m_idxlen.get("ok", true) == false and view.mesh_token() == "tok-good", "U09 non-multiple-of-3 indices rejected")
+	var m_range: Dictionary = view.apply_mesh(verts, norms, PackedInt32Array([0, 1, 9]), "tok-bad-range")
+	_check(m_range.get("ok", true) == false and view.mesh_token() == "tok-good", "U09 out-of-range index rejected")
+	var nan_verts := verts.duplicate(); nan_verts[1] = NAN
+	var m_nan: Dictionary = view.apply_mesh(nan_verts, norms, idx, "tok-bad-nan")
+	_check(m_nan.get("ok", true) == false and view.mesh_token() == "tok-good", "U09 NaN vertex rejected")
+	var inf_norms := norms.duplicate(); inf_norms[0] = INF
+	var m_inf: Dictionary = view.apply_mesh(verts, inf_norms, idx, "tok-bad-inf")
+	_check(m_inf.get("ok", true) == false and view.mesh_token() == "tok-good", "U09 Inf normal rejected")
+	var m_empty: Dictionary = view.apply_mesh(PackedFloat64Array(), PackedFloat64Array(), PackedInt32Array(), "tok-bad-empty")
+	_check(m_empty.get("ok", true) == false and view.mesh_token() == "tok-good", "U09 empty buffers rejected, old mesh kept")
+	# 008-1 P1-4: finite float64 values beyond float32 range narrow to ±INF in
+	# Vector3; they must be rejected before touching the cached mesh.
+	var big_verts := verts.duplicate(); big_verts[0] = 1e40
+	var m_f32v: Dictionary = view.apply_mesh(big_verts, norms, idx, "tok-bad-f32v")
+	_check(m_f32v.get("ok", true) == false and view.mesh_token() == "tok-good", "U09 float32-overflow vertex rejected")
+	var big_norms := norms.duplicate(); big_norms[2] = -1e40
+	var m_f32n: Dictionary = view.apply_mesh(verts, big_norms, idx, "tok-bad-f32n")
+	_check(m_f32n.get("ok", true) == false and view.mesh_token() == "tok-good", "U09 float32-overflow normal rejected")
+	# 008-1 P1-1: cache-hit returns the same ok/bbox shape as the rebuild path.
+	var m_reuse: Dictionary = view.apply_mesh(verts, norms, idx, "tok-good")
+	_check(bool(m_reuse.get("ok", false)) == true and bool(m_reuse.get("reused", false)) == true and typeof(m_reuse.get("bbox")) == TYPE_ARRAY and (m_reuse["bbox"] as Array).size() == 6 and m_reuse["bbox"] == m_good.get("bbox"), "U09 cache-hit mesh reports ok and same 6-value bbox")
+	# 008-1 P1-3: clear_mesh resets bbox and centre so summary never lies.
+	view.clear_mesh()
+	var cleared_bbox = view.mesh_summary().get("bbox")
+	_check(typeof(cleared_bbox) == TYPE_ARRAY and (cleared_bbox as Array).is_empty() and view._bbox == AABB() and view._mesh_center == Vector3.ZERO, "U09 clear_mesh resets bbox and centre")
+	# U10: preview filters invalid points before counting; drag cleared on mode switch.
+	view.set_preview_path([[0.0, 0.0, 0.0], "junk", [NAN, 0.0, 0.0], [1.0, 2.0, 3.0]])
+	_check(view.preview_point_count() == 2 and view._preview_mesh.get_surface_count() == 1, "U10 preview counts only valid finite points")
+	view.set_preview_path([[0.0, 0.0, 0.0], [INF, 0.0, 0.0]])
+	_check(view.preview_point_count() == 1 and view._preview_mesh.get_surface_count() == 0, "U10 fewer than 2 valid points builds no surface")
+	view.set_preview_path([[INF, 0.0, 0.0], [0.0, NAN, 0.0]])
+	_check(view.preview_point_count() == 0 and view._preview_mesh.get_surface_count() == 0, "U10 all-invalid preview reports 0 points and no surface")
+	# 008-2 #1/#secondary: numeric strings are not coerced; count == valid points.
+	view.set_preview_path([["0", 0.0, 0.0], [1.0, 2.0, 3.0]])
+	_check(view.preview_point_count() == 1 and view._preview_mesh.get_surface_count() == 0, "U10 non-numeric preview coordinate is not coerced")
+	view.showcase()
+	view._gui_input(_mouse_button_at(Vector2(20, 20), true))
+	_check(view._dragging == true, "U10 showcase press starts drag")
+	view.set_flight(rows, 14, "rev-u10", 1.0)
+	_check(view._dragging == false and view._camera_mode == "flight", "U10 entering flight cancels showcase drag")
+	view._dragging = true
+	view._gui_input(_mouse_button_at(Vector2(20, 20), false))
+	_check(view._dragging == false, "U10 release outside showcase clears stale drag")
+	# 008-1 P1-2: a new flight clears the old trail; an empty flight hides the marker.
+	view.set_flight(rows, 14, "rev-trail-a", 1.0)
+	view.set_time(1.0)
+	_check(view._trail_mesh.get_surface_count() == 1, "U08 trail surface built for 2-sample flight")
+	view.set_flight(rows, 14, "rev-trail-b", 1.0)
+	_check(view._trail_mesh.get_surface_count() == 0, "U08 new flight clears previous trail")
+	var empty_fl = view.set_flight(PackedFloat64Array(), 14, "rev-empty", 0.0)
+	_check(bool(empty_fl.get("ok", false)) == true and view.sample_count() == 0 and view._marker.visible == false and view._trail_mesh.get_surface_count() == 0, "U08 empty flight hides marker and clears trail")
+	# 008-1 P1-5: non-finite samples/duration are rejected without pollution.
+	var rows_nan := rows.duplicate(); rows_nan[5] = NAN
+	var bad_nan = view.set_flight(rows_nan, 14, "rev-bad-nan", 1.0)
+	_check(typeof(bad_nan) == TYPE_DICTIONARY and bad_nan.get("ok", true) == false and view.flight_revision() == "rev-empty" and view.sample_count() == 0, "U08 NaN sample rejected without pollution")
+	var bad_dur = view.set_flight(rows, 14, "rev-bad-dur", INF)
+	_check(typeof(bad_dur) == TYPE_DICTIONARY and bad_dur.get("ok", true) == false and view.flight_revision() == "rev-empty", "U08 non-finite duration rejected")
+	var one := PackedFloat64Array(); one.resize(14); one[0] = 0.0; one[2] = 1.0
+	var one_res = view.set_flight(one, 14, "rev-one", 0.0)
+	view.set_time(0.0)
+	_check(bool(one_res.get("ok", false)) and view._trail_mesh.get_surface_count() == 0, "U08 single-sample trail draws no 1-vertex strip")
+	# 008-2 #4: empty samples never index out of bounds.
+	view.set_flight(PackedFloat64Array(), 14, "rev-zero", 0.0)
+	var zero_pose = view.set_time(0.5)
+	_check(typeof(zero_pose) == TYPE_DICTIONARY and (zero_pose as Dictionary).is_empty() and view._trail_mesh.get_surface_count() == 0, "U08 set_time on empty flight is a safe no-op")
+	# 008-2 #5: interpolation wraps across ±π instead of spinning through 0.
+	var wrap := PackedFloat64Array(); wrap.resize(28)
+	wrap[0] = 0.0; wrap[2] = 1.0; wrap[4] = 3.0; wrap[5] = 3.1
+	wrap[14] = 1.0; wrap[15] = 1.0; wrap[16] = 1.0; wrap[18] = -3.0; wrap[19] = -3.1
+	view.set_flight(wrap, 14, "rev-wrap", 1.0)
+	var mid: Dictionary = view.pose_at(0.5)
+	_check(absf(absf(float(mid.get("pitch", 0.0))) - PI) < 0.2 and absf(absf(float(mid.get("psi", 0.0))) - PI) < 0.2, "U08 pose_at interpolates Euler angles across ±π")
+	_check((view.pose_at(NAN) as Dictionary).is_empty() and (view.pose_at(INF) as Dictionary).is_empty(), "U08 pose_at rejects non-finite t")
+	_check(mid.has("row") and mid.has("alpha") and view._pose_from_row(0).has("row"), "U08 pose dictionaries share row/alpha shape")
+	# 008-2 #3: set_time in showcase mode keeps plane/trail/marker in sync and
+	# does not let showcase() reset them behind the pose.
+	view.showcase()
+	var cam_before: Vector3 = view.camera_position()
+	var show_pose: Dictionary = view.set_time(1.0)
+	var show_pos: Vector3 = show_pose["pos"]
+	_check(view._camera_mode == "showcase" and view.camera_position() == cam_before, "U08 showcase set_time leaves showcase camera untouched")
+	_check(view.plane_world_position().distance_to(show_pos) < 1e-4 and view._marker.visible == true and view._marker.position.distance_to(Vector3(show_pos.x, 1.1, show_pos.z)) < 1e-4 and view._trail_mesh.get_surface_count() == 1, "U08 showcase set_time keeps plane/trail/marker in sync with pose")
+	view.clear_flight()
+	root.remove_child(view)
+	view.free()
+	await process_frame
+
+
+func _u17_u18_canvas() -> void:
+	var PC = load("res://scripts/paper_canvas.gd")
+	var canvas = PC.new()
+	canvas.size = Vector2(420, 420)
+	root.add_child(canvas)
+	await process_frame
+	canvas.set_fold_data([], [], 0.21, 0.297, {}, "step")
+	var grab := Vector2(0.06, 0.12)
+	var targ := Vector2(0.15, 0.12)
+	canvas.set_target({"grabPoint": [grab.x, grab.y], "targetPoint": [targ.x, targ.y], "grabRadius": 0.03, "snapDistance": 0.02, "moving": [], "hint": "U17"})
+	var sr: Rect2 = canvas._sheet_rect()
+	var start_frac := Vector2(grab.x / 0.21, grab.y / 0.297)
+	var start_px: Vector2 = canvas.sheet_px_from_frac(start_frac)
+	var travel_px: float = (targ.x - grab.x) / 0.21 * sr.size.x
+	canvas._gui_input(_mouse_button_at(start_px, true))
+	_check(canvas.drag_active == true, "U17 press on grab point starts drag")
+	canvas._gui_input(_mouse_motion_at(start_px + Vector2(0.0, travel_px)))
+	_check(canvas.has_method("drag_progress") and canvas.drag_progress() < 0.05 and not canvas.drag_should_snap(), "U17 perpendicular drag at 1x travel does not light green")
+	canvas._gui_input(_mouse_motion_at(start_px - Vector2(travel_px, 0.0)))
+	_check(canvas.has_method("drag_progress") and canvas.drag_progress() < 0.05 and not canvas.drag_should_snap(), "U17 reverse drag at 1x travel does not light green")
+	canvas._gui_input(_mouse_motion_at(start_px + Vector2(travel_px * 0.3, 0.0)))
+	_check(canvas.has_method("drag_progress") and absf(canvas.drag_progress() - 0.3) < 0.04 and not canvas.drag_should_snap(), "U17 forward 0.3x progress ~0.3 and no green")
+	canvas._gui_input(_mouse_motion_at(start_px + Vector2(travel_px, 0.0)))
+	_check(canvas.has_method("drag_progress") and canvas.drag_progress() > 0.95 and canvas.drag_should_snap(), "U17 forward 1x progress ~1.0 and green")
+	# 010-2 #1/#2/#4: mirror Go EvaluateDrag in metres (wrong-direction veto,
+	# direct-progress blend, snapDistance in metres) and keep ring == predicate.
+	var cancelled := [0]
+	canvas.drag_cancelled.connect(func(): cancelled[0] += 1)
+	# short drag: 0.2× travel gives ~0.2 progress, not a distance-fallback 1.0.
+	canvas._gui_input(_mouse_motion_at(start_px + Vector2(travel_px * 0.2, 0.0)))
+	_check(absf(canvas.drag_progress() - 0.2) < 0.03 and not canvas.drag_should_snap(), "U17 short drag progress ~0.2 and not green")
+	# wrong direction just past 14% of travel is vetoed by the kernel formula.
+	canvas._gui_input(_mouse_motion_at(start_px - Vector2(travel_px * 0.2, 0.0)))
+	_check(canvas.drag_progress() == 0.0 and not canvas.drag_should_snap() and canvas.drag_wrong_direction(), "U17 reverse drag beyond -0.14 is wrong-direction vetoed")
+	# diagonal oblique drag: along 0.167 but perp > 0.72*travel → wrong-direction.
+	var oblique_px: Vector2 = start_px + Vector2(0.015 / 0.21 * sr.size.x, 0.07 / 0.297 * sr.size.y)
+	canvas._gui_input(_mouse_motion_at(oblique_px))
+	_check(canvas.drag_wrong_direction() and canvas.drag_progress() == 0.0 and not canvas.drag_should_snap(), "U17 oblique drag is wrong-direction vetoed")
+	# small travel + snap radius in metres: pointer within snapDistance but a
+	# reverse drag is still vetoed (Go returns ShouldCommit=false).
+	canvas.set_target({"grabPoint": [0.06, 0.12], "targetPoint": [0.09, 0.12], "grabRadius": 0.05, "snapDistance": 0.02, "moving": [], "hint": "U17b"})
+	var targ2_px: Vector2 = canvas.sheet_px_from_frac(Vector2(0.09 / 0.21, 0.12 / 0.297))
+	canvas._gui_input(_mouse_button_at(targ2_px, true))
+	canvas._gui_input(_mouse_motion_at(canvas.sheet_px_from_frac(Vector2(0.075 / 0.21, 0.12 / 0.297))))
+	_check(canvas.drag_wrong_direction() and not canvas.drag_should_snap() and canvas.drag_progress() == 0.0, "U17 reverse drag inside snap radius is vetoed like Go EvaluateDrag")
+	canvas._gui_input(_mouse_motion_at(targ2_px))
+	_check(not canvas.drag_wrong_direction() and canvas.drag_should_snap() and canvas.drag_progress() >= 0.68, "U17 pointer inside snap radius turns green")
+	# 010-1 #2: set_target and clear_data interrupt an active drag via drag_cancelled.
+	canvas.set_target({"grabPoint": [0.06, 0.12], "targetPoint": [0.15, 0.12], "grabRadius": 0.03, "snapDistance": 0.02, "moving": [], "hint": "U17c"})
+	cancelled[0] = 0
+	canvas._gui_input(_mouse_button_at(start_px, true))
+	_check(canvas.drag_active == true, "U17b drag restarted before set_target")
+	canvas.set_target({})
+	_check(canvas.drag_active == false and cancelled[0] == 1, "U17 set_target cancels active drag with drag_cancelled")
+	canvas.set_target({"grabPoint": [0.06, 0.12], "targetPoint": [0.15, 0.12], "grabRadius": 0.03, "snapDistance": 0.02, "moving": [], "hint": "U17d"})
+	canvas._gui_input(_mouse_button_at(start_px, true))
+	cancelled[0] = 0
+	canvas.clear_data()
+	_check(canvas.drag_active == false and cancelled[0] == 1, "U17 clear_data cancels active drag with drag_cancelled")
+	# 010-1 #4: empty anim frames keep anim_progress negative and inert.
+	canvas.set_anim_frames([])
+	_check(not canvas.is_animating() and canvas.anim_progress < 0.0, "U17 set_anim_frames([]) leaves anim_progress negative")
+	canvas.set_anim_progress(0.5)
+	_check(canvas.anim_progress < 0.0, "U17 set_anim_progress stays inert after empty frames")
+	# 010-1 #1/#3 + 010-2 minor: malformed crease, degenerate polygons and
+	# INF dimensions render without runtime errors and sanitise state.
+	canvas.set_fold_data([], [], INF, NAN, {"hasLine": true, "lineA": [0.5], "lineB": null}, "s")
+	_check(canvas.sheet_w == 0.21 and canvas.sheet_h == 0.297, "U17 non-finite sheet dimensions fall back to A4")
+	canvas.set_target({"grabPoint": ["0.1", 0.2], "targetPoint": [0.1], "grabRadius": "0.03"})
+	_check(canvas._target_point("grabPoint") == Vector2.ZERO and canvas._target_point("targetPoint") == Vector2.ZERO, "U17 non-numeric target coordinates fall back to origin")
+	canvas.clear_data()
+	var collinear := [{"x": 0.0, "y": 0.0}, {"x": 0.1, "y": 0.0}, {"x": 0.2, "y": 0.0}]
+	canvas.set_fold_data([collinear], [], 0.21, 0.297, {"hasLine": true, "lineA": [0.5], "lineB": null}, "s")
+	canvas.set_anim_frames([[{"points": [[0.0, 0.0], [0.1, 0.0], [0.2, 0.0]], "back": false, "opacity": 1.0}]])
+	canvas.set_anim_progress(0.5)
+	await process_frame
+	await process_frame
+	_check(canvas.is_animating(), "U17 degenerate animation frame renders without error")
+	canvas.clear_anim()
+	canvas.clear_data()
+	canvas.set_target({"grabPoint": [0.06, 0.12], "targetPoint": [0.15, 0.12], "grabRadius": 0.03, "snapDistance": 0.02, "moving": [], "hint": "U17e"})
+	canvas._gui_input(_mouse_button_at(start_px, true))
+	canvas._gui_input(_mouse_motion_at(start_px + Vector2(travel_px, 0.0)))
+	canvas.set_anim_frames([[{"points": [[0.0, 0.0], [0.1, 0.0], [0.05, 0.1]], "back": false, "opacity": 1.0}]])
+	_check(canvas.drag_active == false, "U17 set_anim_frames cancels active drag")
+	canvas.set_anim_progress(5.0)
+	_check(absf(canvas.anim_progress - 1.0) < 1e-6, "U18 anim progress clamps above 1.0")
+	canvas.set_anim_progress(-3.0)
+	_check(absf(canvas.anim_progress - 0.0) < 1e-6, "U18 anim progress clamps below 0.0")
+	canvas.clear_anim()
+	canvas.set_target({"grabPoint": [0.1], "targetPoint": []})
+	var tp_ok := false
+	if canvas.has_method("_target_point"):
+		var tp = canvas._target_point("targetPoint")
+		tp_ok = typeof(tp) == TYPE_VECTOR2 and tp == Vector2.ZERO
+	_check(tp_ok, "U17 malformed target arrays fall back to origin")
+	canvas.set_target({})
+	root.remove_child(canvas)
+	canvas.free()
+	await process_frame
+
+
+func _u11_session_strict() -> void:
+	var real_bridge: Object = main.bridge
+	var stub := _StubBridge.new()
+	stub.open_resp = '{"ok":true,"locked":true,"read_only":false,"entries":{}}'
+	stub.session_resp = '{"ok":"false","readOnly":0,"state":{"screen":"home"}}'
+	main.bridge = stub
+	main._read_only = false
+	main._persist_frozen = false
+	main._error = ""
+	main._init_session()
+	_check(bool(main._read_only) and bool(main._persist_frozen) and str(main._error).contains("类型无效"), "U11 string ok + numeric readOnly forced read-only+frozen")
+	stub.session_resp = '{"ok":true,"readOnly":0,"state":{"screen":"home"}}'
+	main._read_only = false
+	main._persist_frozen = false
+	main._error = ""
+	main._init_session()
+	_check(bool(main._read_only) and bool(main._persist_frozen), "U11 numeric readOnly forced read-only+frozen")
+	main.bridge = real_bridge
+	main._read_only = false
+	main._persist_frozen = false
+	main._error = ""
+	main._init_session()
+	await process_frame
+	_check(not bool(main._read_only) and not bool(main._persist_frozen), "U11 real session restored after stub checks")
+
+
+func _u13_home_fold() -> void:
+	main.state["dailyOffer"] = {"date": "2026-12-26", "eventName": "距离赛", "targetText": "t", "windText": "w", "bestDisplay": "b"}
+	main._update_home()
+	_check(_label("DailyEntryLabel").text.contains("2026-12-26") and not _btn("DailyChallengeButton").disabled, "U13 home shows daily offer when present")
+	main.state.erase("dailyOffer")
+	main._update_home()
+	_check(_label("DailyEntryLabel").text == "", "U13 empty dailyOffer clears stale home text")
+	_check(_btn("DailyChallengeButton").disabled == true, "U13 empty dailyOffer disables daily button")
+	main._init_session()
+	await process_frame
+	# Fold step 2 has opCount 2; advance to subOp 1 and check the displayed caption.
+	await _reset_save_to_empty()
+	await _press("PlaneButton_dart")
+	await _press("BeginFoldButton")
+	main._reduce_motion = true
+	await _press("FoldNextButton")
+	await _press("FoldNextButton")
+	await _press("FoldNextButton")
+	_check(int(_st().get("step", -1)) == 2 and int(_st().get("subOp", -1)) == 1, "U13 reached multi-subOp step 2 subOp 1")
+	_check(_label("FoldStepTitle").text.contains("（第 2/2 侧）"), "U13 fold title shows subOp 2/2")
+	_check(_label("FoldProgress").text.contains("子操作 2/2"), "U13 fold progress shows subOp 2/2")
+	var layer_label: String = str((_snap().get("fold_canvas", {}) as Dictionary).get("step_label", ""))
+	_check(layer_label.contains("子操作 2") and not layer_label.contains("子操作 1"), "U13 fold canvas caption uses 1-based subOp: " + layer_label)
+
+
+func _u14_fold_guards() -> void:
+	await _reset_save_to_empty()
+	await _press("PlaneButton_dart")
+	await _press("BeginFoldButton")
+	main._reduce_motion = true
+	main._fold_dragging = true
+	main._on_fold_auto()
+	_check(bool(_snap().get("auto_running", true)) == false and main._auto_timer.is_stopped(), "U14 auto demo refuses to start while fold drag active")
+	main._auto_running = true
+	var step_before_tick := int(_st().get("step", -1))
+	main._on_auto_tick()
+	_check(int(_st().get("step", -1)) == step_before_tick, "U14 auto tick does not advance while fold drag active")
+	main._fold_dragging = false
+	main._stop_auto()
+	main._cancel_fold_anim()
+	main._on_fold_drag_started(Vector2(0.5, 0.5))
+	_check(bool(main._fold_dragging) == true, "U14 drag started sets _fold_dragging")
+	await _press("HomeButton")
+	_check(_st().get("screen", "") == "home", "U14 left fold screen with drag active")
+	var step_before_end := int(_st().get("step", -1))
+	var rb14: Object = main.bridge
+	var stub14 := _StubBridge.new()
+	stub14.action_resp = '{"ok":false,"error":"injected fold_drag rejection"}'
+	main.bridge = stub14
+	main._error = ""
+	main._fold_dragging = true  # stale drag flag on a non-fold screen
+	main._on_fold_drag_ended(Vector2(0.2, 0.2))
+	_check(stub14.calls.is_empty() and int(_st().get("step", -1)) == step_before_end and bool(main._fold_dragging) == false, "U14 drag end after leaving fold dispatches nothing (bridge calls=" + str(stub14.calls) + ")")
+	main.bridge = rb14
+
+
+func _u15_flight_recovery() -> void:
+	await _reset_save_to_empty()
+	await _drive_current_main("dart", "a4", "80", "copy", 20.0, 15.0)
+	await _press("ThrowButton")
+	_check(_st().get("screen", "") == "flight" and bool(_snap().get("play_active", false)), "U15 flight screen active before injected settle failure")
+	var rb2: Object = main.bridge
+	var stub2 := _StubBridge.new()
+	stub2.action_resp = '{"ok":false,"error":"injected settle failure"}'
+	main.bridge = stub2
+	await _press("SkipButton")
+	_check(_st().get("screen", "") == "flight" and _label("FlightStatus").text.contains("操作失败") and _label("FlightStatus").text.contains("重播"), "U15 failed settle shows recovery guidance: " + _label("FlightStatus").text)
+	_check(not _btn("ReplayButton").disabled and not _btn("SkipButton").disabled and not _btn("CancelFlightButton").disabled and _btn("PauseButton").disabled, "U15 failed settle keeps replay/skip/cancel enabled, pause disabled")
+	main._playing = true
+	main._play_active = true
+	await _press("CancelFlightButton")
+	_check(_st().get("screen", "") == "flight" and _label("FlightStatus").text.contains("操作失败") and not _btn("ReplayButton").disabled, "U15 failed cancel keeps recovery controls")
+	main.bridge = rb2
+
+
+func _u16_catalog_mesh() -> void:
+	await _reset_save_to_empty()
+	var saved_planes: Dictionary = main._planes_by_id
+	main._planes_by_id = {}
+	main._error = ""
+	main._state_notice = ""
+	main._on_plane_pressed("dart")
+	_check(_st().get("screen", "") == "home" and _status_text_contains("目录为空"), "U16 empty catalog plane press refused with message")
+	main._on_daily_start("dart")
+	_check(_st().get("screen", "") == "home" and _status_text_contains("暂不可用"), "U16 empty catalog daily start refused with message")
+	main._planes_by_id = saved_planes
+	main.state.erase("dailyOffer")
+	main._error = ""
+	main._state_notice = ""
+	main._on_daily_start("dart")
+	_check(_st().get("screen", "") == "home" and _status_text_contains("暂不可用"), "U16 empty daily offer refused with message")
+	main._update_daily()
+	var dbtns = main.get("_daily_plane_buttons")
+	_check(dbtns != null and dbtns.size() == 7 and (dbtns[0] as Button).disabled == true, "U16 daily plane buttons disabled when offer empty")
+	var strict_meta: Dictionary = main._decode_mesh_payload({"ok": "true", "token": "t", "vertices": 1, "triangles": 1, "vertexBytes": 24, "normalBytes": 24, "indexBytes": 12, "stateDigest": "a"})
+	_check(not bool(strict_meta.get("ok", true)) and str(strict_meta.get("error", "")).contains("真实网格不可用"), "U16 mesh payload requires real boolean ok=true")
+	main._init_session()
+	await process_frame
+
+
+func _u18_slider_labels() -> void:
+	await _reset_save_to_empty()
+	# U18: labels must be initialised at construction, before the launch screen
+	# is ever visited (baseline left them empty until the first _update_launch).
+	_check(_label("Value_Angle").text == "20°", "U18 initial Angle label on fresh boot: " + _label("Value_Angle").text)
+	_check(_label("Value_Speed").text == "12 m/s", "U18 initial Speed label on fresh boot: " + _label("Value_Speed").text)
+	_check(_label("Value_Wind").text == "0 m/s", "U18 initial Wind label on fresh boot: " + _label("Value_Wind").text)
+	_check(_label("Value_Crosswind").text == "0 m/s", "U18 initial Crosswind label on fresh boot: " + _label("Value_Crosswind").text)
+	_check(_label("TrimValue_DihedralLeft").text == "0°" and _label("TrimValue_Winglet").text == "0°", "U18 initial trim labels on fresh boot")
+	await _press("PlaneButton_dart")
+	await _press("PaperButton_a4")
+	await _press("WeightButton_80")
+	await _press("GradeButton_copy")
+	await _press("BeginFoldButton")
+	await _continue_fold_to_completion()
+	await _press("ToLaunchButton")
+	_check(_label("Value_Angle").text == "20°", "U18 Angle label initialised with default: " + _label("Value_Angle").text)
+	_check(_label("Value_Speed").text == "12 m/s", "U18 Speed label initialised with default: " + _label("Value_Speed").text)
+	_check(_label("Value_Wind").text == "0 m/s", "U18 Wind label initialised with default: " + _label("Value_Wind").text)
+	_check(_label("Value_Crosswind").text == "0 m/s", "U18 Crosswind label initialised with default: " + _label("Value_Crosswind").text)
+	_check(_label("TrimValue_DihedralLeft").text == "0°" and _label("TrimValue_Winglet").text == "0°", "U18 trim labels initialised with 0°")

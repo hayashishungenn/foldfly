@@ -7,3 +7,5 @@ extensions/*.h
 extensions/*.so
 extensions/*.dylib
 extensions/foldfly.gdextension
+extensions/.bridge.lock/
+extensions/.testhooks-active

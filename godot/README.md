@@ -22,7 +22,7 @@ Desktop 会话控制器在 `internal/desktop`（屏幕状态机、光标子操�
 - `tests/lock_holder.gd` — 存储测试的持锁辅助场景
 - `extensions/` — GDExtension 桥（`*.dll` / `*.dylib` 与生成的 `foldfly.gdextension` 为构建产物，不进仓库）
 
-## macOS arm64（2026-12-24/25 阶段 1–7）
+## macOS arm64
 
 ```bash
 make godot-bridge-macos          # 正式 clean 桥（无测试钩子 + godot-go pinner 本地补丁，二进制门禁断言）
@@ -30,14 +30,16 @@ make godot-go-patched            # 在临时目录生成带补丁的 godot-go v0
 make godot-bridge-test-macos     # 测试桥（-tags foldfly_testhooks，仅测试目标使用）
 make godot-import-macos          # 安全导入入口（已有缓存备份/失败回滚；全新首次 134 如实报告）
 make godot-fresh-import-repro-macos  # 隔离 temp 目录复现 F4：首次 134、二次 0
-make godot-probe-macos           # 桥合约（345 断言 / 100 轮 / 性能 / Go 堆）
+make godot-probe-macos           # 桥合约（393 断言 / 100 轮 / 性能 / Go 堆）
 make godot-probe-main-macos      # 主场景启动探针（FOLDFLY_BRIDGE_PROBE=1）
-make godot-storage-test-macos    # 真实多进程/跨库会话身份/安全测试工作区/持久 marker 测试（469 断言）
-make godot-playthrough-macos     # 无头场景全流程（984 断言，FOLDFLY_REDUCE_MOTION=1）
+make godot-storage-test-macos    # 真实多进程/跨库会话身份/安全测试工作区/持久 marker 测试（545 断言）
+make godot-playthrough-macos     # 无头场景全流程（1152 断言，FOLDFLY_REDUCE_MOTION=1）
 make godot-test-macos            # 以上探针 + 场景测试
 make godot-export-macos          # build/desktop-macos/FoldFly.app（ad-hoc 签名）
-make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.4.0.dmg（含 Applications 链接）
+make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v0.8.0.dmg（含 Applications 链接）
 ```
+
+macOS 桥初始化时通过 `RTLD_NOLOAD` 为当前动态库保留一个进程级引用，避免 Godot 退出卸载扩展时 Go 后台线程仍执行库内代码。场景与存档资源仍按原流程释放。
 
 ## 桥契约（schema 4）与缓存身份
 
@@ -114,7 +116,7 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.4.
   SetHook/AcceptCurrent/RestoreBackup` 由互斥锁串行化；故障钩子在持锁状态下调用，禁止回调 Store 方法。
 - 当前版本键：草稿 `foldfly-workshop-draft-v1`，飞行历史 `foldfly-flight-history-v1-f6-a7`（最多 20 条，仅当前世代）。
   历史记录 schema v2 冻结机型/纸张/调整量/trim/模型/样本与摘要，可离线重放核对；旧 v1 与损坏条目只读展示/隔离保留，
-  不重写、不混入当前排名。浏览器 localStorage 与原生 `user://` 相互独立，未做自动迁移。
+  不重写、不混入当前排名。
 
 ## 操作与已知限制
 
@@ -124,7 +126,7 @@ make godot-dmg-macos             # build/desktop-macos/FoldFly-macOS-arm64-v1.4.
 - 键盘：折纸页 ←/→ 步进、空格下一步；发射台空格投掷；飞行页空格暂停/继续；Esc 返回上级。
 - 已接入每日挑战/PB：主菜单入口、挑战卡（日期/规则/事件/seed/风场/目标/今日最佳）、真实选纸→折纸→
   发射台（风场锁定）→试飞→结算成绩与最佳纪录、返回挑战卡/机库、刷新隔日挑战、损坏纪录提示。
-- 未接入：生涯、机库、自定义、分享入口（仅 Go 包实现，UI 未放假按钮）。
+- 未接入：生涯、机库、自定义（仅 Go 包实现，UI 未放假按钮）。
 - 无头测试环境使用 dummy 渲染器：布局/信号/姿态/数据全部真实执行，但**真实 GPU 画面、帧率与截图未验证**（需前台窗口，按约束未测）。
 - 正式安装到 `/Applications`、Developer ID 与公证未做（ad-hoc 签名）；Windows 锁运行时未在实机验证（仅 GOOS=windows 交叉编译）。
 - cgo/Pinner 崩溃根因与本地补丁（阶段 5）：godot-go v0.3.75 用 `cgo.NewHandle(inst)`（小整数，如 0x33）

@@ -40,14 +40,11 @@ func TestVersionTagsAreG11(t *testing.T) {
 	}
 }
 
-func TestTaggedKeySplitAndEncoding(t *testing.T) {
+func TestTaggedKeySplit(t *testing.T) {
 	key := game.TaggedKey("foldfly-ghost-v4-dart-distance-ea86ebc6", game.NextTags())
 	base, tags, ok := game.SplitTaggedKey(key)
 	if !ok || tags != game.NextTags() || !strings.HasSuffix(key, "-f6-a7") {
 		t.Fatalf("key parse failed: %q %+v %v", base, tags, ok)
-	}
-	if got := game.EncodeURIComponent("a b+c!/()*'"); got != "a%20b%2Bc!%2F()*'" {
-		t.Fatalf("encodeURIComponent = %s", got)
 	}
 }
 
@@ -56,7 +53,7 @@ func TestNoticesConsumedViaI18nMeta(t *testing.T) {
 		t.Fatalf("dictionary parity: %v", problems)
 	}
 	for _, key := range []string{
-		game.NoticeLegacyShare, game.NoticeOtherVersionResult, game.NoticeLegacyCareer,
+		game.NoticeLegacyDraft, game.NoticeOtherVersionResult, game.NoticeLegacyCareer,
 		game.NoticeQuarantined, game.NoticeFormatVersion,
 	} {
 		if i18n.T(i18n.EN, key) == "" {
@@ -68,7 +65,7 @@ func TestNoticesConsumedViaI18nMeta(t *testing.T) {
 	if got := i18n.TMeta(i18n.EN, consumed, ""); got != "3 quarantined saves not used for flight" {
 		t.Errorf("TMeta = %q", got)
 	}
-	if got := i18n.TWith(i18n.ZH, "", "这是旧版分享链接，折序是否一致无法验证。", nil); got == "" {
+	if got := i18n.TWith(i18n.ZH, "", "这是旧版草稿，无法验证折序是否一致。", nil); got == "" {
 		t.Error("TWith fallback empty")
 	}
 }

@@ -5,15 +5,7 @@ Independent of the frozen `tests/golden/v6` and `tests/golden/v7` fixtures. They
 - `samples.json`: fixed inputs covering a normal fold, an asymmetric crease offset (`2:0`), varied angles/speeds/sheets/grammage, and boundary launches (75°, 28 m/s, crosswind ±4 m/s).
 - `baseline-go.json`: Go `legacy-empirical-v7` summary recorded before the unification changes. It is a regression/cross-entry reference, not an independent physical oracle.
 
-Run the Go native side and the frozen TypeScript baseline:
-
-```powershell
-go run ./cmd/tools/sim-samples > go.json
-npx vite-node scripts/sim-samples.ts > ts.json
-node scripts/compare-sim-samples.cjs go.json ts.json 1e-8
-```
-
-`internal/flight` tests compare Go against `baseline-go.json` at `1e-8`. Browser WASM must produce the same values through the real `cmd/foldflyapp` entry; see `docs/2026-12-22-FoldFly-统一气动执行记录.md` for command outputs and differences. Invalid inputs (zero/negative speed, NaN/Inf, `|crosswind| > 4`) are rejected by unit tests in `internal/aero` and `internal/flight`, not stored in this JSON.
+Run `make test` to compare the native flight results against `baseline-go.json` at the frozen tolerance of `1e-8`. For inspection, `go run ./cmd/tools/sim-samples` prints the current samples. Invalid launches are tested in `internal/aero` and `internal/flight`.
 
 ## W3 case matrix (2026-12-23)
 
